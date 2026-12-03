@@ -588,24 +588,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** ★ 2.42.3：切换性能预算档位并把协商结果如实报给用户。 */
-    private void chooseQuality(String name) {
-        String eff = engine.setQualityPreset(name);
-        String msg;
-        if (!eff.equals(name)) {
-            msg = "已选「" + engine.qualityLabel(name) + "」；对端档位更低，协同生效「"
-                    + engine.qualityLabel(eff) + "」";
-        } else if ("smooth".equals(name)) {
-            msg = "已切到流畅：老机器/低配优先，CPU 占用最低";
-        } else if ("high".equals(name)) {
-            msg = "已切到高音质：音质优先，CPU 占用会上去";
-        } else {
-            msg = "已切回均衡（默认档）";
-        }
-        toast(msg);
-        refreshNow();
-    }
-
     /**
      * 刷新「送什么声音」那一块。
      *
@@ -1717,37 +1699,13 @@ public class MainActivity extends Activity {
         return box;
     }
 
-    /** 音质三档（从频道卡搬进来的）。 */
+    /** 音质：手机只显示「自动跟随电脑」的结果，不再提供手动三档。 */
     private View buildQualitySettings() {
         LinearLayout box = settingsSection("音质");
-        TextView desc = text("两端各自可设；不一致时按较低那档协商（省 CPU 的那档生效）。",
-                10.5f, DIM, false);
+        TextView desc = text("自动跟随电脑：电脑按 CPU、丢包、接收卡顿决定档位，"
+                + "手机这边只显示当前结果，不需要手选。", 10.5f, DIM, false);
         desc.setLineSpacing(dp(2), 1f);
         box.addView(desc, margins(MATCH, WRAP, 0, dpi(4), 0, dpi(6)));
-
-        final String[] names = {"smooth", "balanced", "high"};
-        final String[] labels = {"流畅", "均衡", "高音质"};
-        final TextView[] chips = new TextView[3];
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < names.length; i++) {
-            final int idx = i;
-            chips[i] = chip(labels[i]);
-            chips[i].setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    chooseQuality(names[idx]);
-                    for (int k = 0; k < names.length; k++) {
-                        styleChip(chips[k], k == idx, labels[k]);
-                    }
-                }
-            });
-            LinearLayout.LayoutParams lp = margins(0, dpi(40), i < names.length - 1 ? dpi(6) : 0, 0, 0, 0);
-            lp.weight = 1f;
-            row.addView(chips[i], lp);
-            styleChip(chips[i], names[i].equals(engine.qualityPreset()), labels[i]);
-        }
-        box.addView(row);
         qualityNow = text(engine.qualityStateText(), 11.5f, DIM, false);
         box.addView(qualityNow, margins(MATCH, WRAP, 0, dpi(6), 0, 0));
         return box;

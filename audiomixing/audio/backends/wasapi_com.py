@@ -782,6 +782,26 @@ class ISimpleAudioVolume(ComPtr):
     _proto_SetMute = ctypes.WINFUNCTYPE(HRESULT, c_void_p, ctypes.c_int, c_void_p)
 
 
+IID_IAudioEndpointVolume = "{5CDF2C82-841E-4546-9722-0CF74078229A}"
+
+
+class IAudioEndpointVolume(ComPtr):
+    """整块播放端点的静音开关（不是单个 App 会话）。
+
+    ★ 2.46.21：电脑「静音送音」用。实测 WASAPI 回环在端点静音后仍然有数据，
+    所以静音本机不会把送出去的音频也掐掉。方法顺序必须按 IDL 声明顺序。
+    """
+    _method_names = (
+        "RegisterControlChangeNotify", "UnregisterControlChangeNotify", "GetChannelCount",
+        "SetMasterVolumeLevel", "SetMasterVolumeLevelScalar", "GetMasterVolumeLevel",
+        "GetMasterVolumeLevelScalar", "SetChannelVolumeLevel", "SetChannelVolumeLevelScalar",
+        "GetChannelVolumeLevel", "GetChannelVolumeLevelScalar", "SetMute", "GetMute",
+        "SetVolumeRange", "GetVolumeRange",
+    )
+    _proto_GetMute = ctypes.WINFUNCTYPE(HRESULT, c_void_p, POINTER(ctypes.c_int))
+    _proto_SetMute = ctypes.WINFUNCTYPE(HRESULT, c_void_p, ctypes.c_int, c_void_p)
+
+
 class IAudioSessionManager2(ComPtr):
     _method_names = (
         "GetAudioSessionControl", "GetSimpleAudioVolume", "GetSessionEnumerator",

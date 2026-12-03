@@ -39,8 +39,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * 而且是可预期的。包真丢了就补静音，包晚到了就按序号放进缓冲（还没播到就还来得及）。
  *
  * <p><b>为什么不做 PING/PONG 时钟对齐</b>：设计文档里的 PING/PONG 是为了算两台设备的时钟偏差。
- * 但接收端现在是"按到达顺序 + 预缓冲"播放，局域网上时钟偏差远小于 100 毫秒的缓冲目标，
- * 拿它去做播放时刻判断反而会引入新的抖；两端的时钟漂移由缓冲深度自适应吸收。
+ * 但接收端现在是"按到达顺序 + 小预缓冲"播放，局域网上时钟偏差远小于 45 毫秒的缓冲目标，
+ * 拿它去做播放时刻判断反而会引入新的抖；两端的时钟漂移由"超过目标就丢旧帧"吸收。
  * 协议字段 {@code ts_ns} 照收，用来判断"这包在路上走了多久"。
  *
  * <p><b>不用 Opus</b>：手机端只有 PCM16（见设计文档第三节），收到别的 codec 直接丢并计数，
@@ -55,17 +55,27 @@ public final class AudioRecv {
 
     /** 一帧的字节数（480 帧 × 2 声道 × 2 字节）。 */
     public static final int FRAME_BYTES = Proto.FRAME_SAMPLES * Proto.CHANNELS * 2;
-    /** 抖动缓冲默认目标：120 毫秒（文档要求 100~200 之间）。 */
-    public static final int DEFAULT_TARGET_MS = 120;
-    public static final int MIN_TARGET_MS = 100;
-    public static final int MAX_TARGET_MS = 200;
+    /** 抖动缓冲默认目标：45 毫秒。缓冲是"上限"不是"开播门槛"：开播只等 20ms 音频或 10ms 墙钟。 */
+    public static final int DEFAULT_TARGET_MS = 45;
+    public static final int MIN_TARGET_MS = 30;
+    public static final int MAX_TARGET_MS = 120;
     /** 环形缓冲槽数，必须是 2 的幂（取模只花一次与运算）：32 槽 = 320 毫秒。 */
     private static final int SLOTS = 32;
     private static final int MASK = SLOTS - 1;
-    /** 缓冲积到"目标 + 80ms"就主动丢一帧把延迟拉回来（两端音频时钟有 ppm 级漂移，不校正会越积越多）。 */
-    private static final int DROP_ABOVE_EXTRA_MS = 80;
+    /** 开播预缓冲：攒到 30ms 音频，或从首包起最多等 15ms 墙钟，先到先播。 */
+    private static final int PREBUFFER_MS = 30;
+    private static final int PREBUFFER_MAX_WAIT_MS = 15;
+    /** ★ 2.46.23：一个网络缺口最多用 PLC 补这么多包；更长的断流补出来是瞎猜。 */
+    private static final int MAX_CONCEAL_PACKETS = 4;
+    /** 缓冲积到"目标 + 25ms"就主动丢帧把延迟拉回来（两端音频时钟有 ppm 级漂移，不校正会越积越多）。 */
+    private static final int DROP_ABOVE_EXTRA_MS = 25;
     /** 这么久没有新包就把这条流摘掉（对端关掉了/走了）。 */
     private static final int STREAM_IDLE_MS = 3000;
+    /**
+     * 浅缓冲下，连续丢几包时"手上没有更新的包"是常态，不能立刻当断流重置。
+     * 最后一条包在 200ms 内到达过，就按短缺口补静音、保留播放头；超过才真正重置。
+     */
+    private static final int GAP_RESET_MS = 200;
     /** 收包缓冲区：一包 28 + 1920 = 1948 字节，4096 留足余量。 */
     private static final int RECV_BUF = 4096;
     private static final float PEAK_DECAY = 0.82f;
@@ -204,6 +214,9 @@ public final class AudioRecv {
         public int bufferedMs;
         public float peak;
         public long ageMs;
+        /** ★ 2.31.13：用 in-band FEC 补回来的包数 / 用 PLC 补出来的包数。 */
+        public long fec;
+        public long plc;
     }
 
     // ══════════════════ ★ 同一台设备只让一条流出声（去重） ══════════════════
@@ -534,7 +547,7 @@ public final class AudioRecv {
         return gain;
     }
 
-    /** 抖动缓冲目标毫秒数（100~200）。 */
+    /** 抖动缓冲目标毫秒数（30~120）。 */
     public int targetBufferMs() {
         return targetMs;
     }
@@ -642,6 +655,8 @@ public final class AudioRecv {
             ss.bufferedMs = s.depthMs();
             ss.peak = s.peak;
             ss.ageMs = now - s.lastPacketMs;
+            ss.fec = s.fecRecovered;
+            ss.plc = s.plcFilled;
             if (ss.bufferedMs > maxBuf) {
                 maxBuf = ss.bufferedMs;
             }
@@ -884,7 +899,7 @@ public final class AudioRecv {
             bump(0);
             Stream opusStream = streamFor(host, pkt.ssrc);
             opusStream.storeOpus(pkt.payload, plen0, pkt.samples,
-                    (pkt.flags & Proto.FLAG_SILENCE) != 0);
+                    (pkt.flags & Proto.FLAG_SILENCE) != 0, pkt.seq);
             lastCodecSeen = "codec=3（Opus，已解码）";
             return;
         }
@@ -1223,7 +1238,8 @@ public final class AudioRecv {
                 if (!produced) {
                     // 没有任何流在播：不写 AudioTrack，省电也省 CPU。
                     idleTicks++;
-                    if (idleTicks == 30 && trackPlaying) {
+                    // 500ms 才 pause：短暂的停顿不值得重建 AudioTrack，重建后又要重新预缓冲。
+                    if (idleTicks == 50 && trackPlaying) {
                         pauseTrack();
                     }
                     sleepQuiet(10);
@@ -1409,6 +1425,11 @@ public final class AudioRecv {
         /** ★ 2.31.1（#3）：Opus 解码器（每路一个，状态不能混用）；null = 还没收到过 Opus。 */
         OpusPcmDecoder opus;
         int opusSeq;
+        /** ★ 2.46.23：上一包的**网络序号**和帧长，用来发现丢包并按正确帧长补 FEC/PLC。 */
+        int lastOpusSeq = -1;
+        int lastOpusFrames = Proto.FRAME_SAMPLES;
+        long fecRecovered;
+        long plcFilled;
         String opusError = "";
         int codec = -1;
         final byte[][] slots = new byte[SLOTS][FRAME_BYTES];
@@ -1440,6 +1461,8 @@ public final class AudioRecv {
             highestSeq = 0;
             playing = false;
             opusSeq = 0;
+            lastOpusSeq = -1;
+            lastOpusFrames = Proto.FRAME_SAMPLES;
             Arrays.fill(filled, false);
         }
 
@@ -1449,7 +1472,7 @@ public final class AudioRecv {
          * <p>为什么切块：手机播放线程固定每 10ms 取 480 帧；PC 的 Opus 包可能是
          * 480/960/2880 帧（均衡/流畅/高音质），不切开就会一半样本没机会播。
          */
-        void storeOpus(byte[] payload, int len, int frames, boolean silent) {
+        void storeOpus(byte[] payload, int len, int frames, boolean silent, int seq) {
             if (opus == null) {
                 try {
                     opus = new OpusPcmDecoder();
@@ -1458,19 +1481,58 @@ public final class AudioRecv {
                     return;
                 }
             }
+            // ★ 2.46.23：先按网络序号判断"这包是不是丢了/重复了/来晚了"。
+            //   编码刚从 PCM 切到 Opus 时必须先清状态，否则 lastOpusSeq 还是上一次
+            //   Opus 会话的旧值，会把这批新包全判成"太旧"直接丢掉（整条流不出声）。
+            int gap = 0;
+            synchronized (this) {
+                if (codec != Proto.CODEC_OPUS) {
+                    resetForCodec(Proto.CODEC_OPUS);
+                }
+                if (lastOpusSeq >= 0) {
+                    gap = (seq - lastOpusSeq) & 0xFFFF;
+                    if (gap == 0) {
+                        dup++;
+                        return;
+                    }
+                    if (gap >= 0x8000) {
+                        // 乱序旧包：解码器是有状态的，倒着解会把后面的声音弄坏，直接丢。
+                        late++;
+                        return;
+                    }
+                }
+            }
+            // 缺 1 包用下一包的 FEC 恢复（质量最好）；连丢几包用 PLC 逐包外推。
+            byte[] fecPcm = null;
+            byte[][] plcPcms = null;
+            int missing = gap > 0 ? gap - 1 : 0;
+            if (missing > 0 && missing <= MAX_CONCEAL_PACKETS) {
+                int lastFrames = lastOpusFrames > 0 ? lastOpusFrames : Proto.FRAME_SAMPLES;
+                if (missing == 1) {
+                    fecPcm = opus.decodeFec(payload, len, lastFrames);
+                    if (fecPcm.length <= 0) {
+                        fecPcm = null;
+                    }
+                }
+                if (fecPcm == null) {
+                    plcPcms = new byte[missing][];
+                    for (int i = 0; i < missing; i++) {
+                        byte[] plc = opus.conceal(lastFrames);
+                        if (plc.length <= 0) {
+                            plcPcms = null;
+                            break;
+                        }
+                        plcPcms[i] = plc;
+                    }
+                }
+            }
             byte[] pcm = opus.decode(payload, len, frames);
             if (pcm.length <= 0) {
                 opusError = "decode 返回空（codec=3）";
+                // 不更新 lastOpusSeq：下一包会把这一包当成"丢了"，用 FEC/PLC 补回来。
                 return;
             }
             int totalFrames = pcm.length / (Proto.CHANNELS * 2);
-            int chunks = (totalFrames + Proto.FRAME_SAMPLES - 1) / Proto.FRAME_SAMPLES;
-            if (chunks <= 0) {
-                return;
-            }
-            if (totalFrames % Proto.FRAME_SAMPLES != 0) {
-                pcm = Arrays.copyOf(pcm, chunks * FRAME_BYTES);
-            }
             long now = SystemClock.elapsedRealtime();
             lastPacketMs = now;
             received++;
@@ -1483,27 +1545,68 @@ public final class AudioRecv {
                     highestSeq = opusSeq;
                     prebufStartMs = now;
                 }
-                for (int i = 0; i < chunks; i++) {
-                    int seq = (opusSeq + i) & 0xFFFF;
-                    int idx = seq & MASK;
-                    if (filled[idx]) {
-                        dup++;
-                        continue;
+                // ★ 2.46.23：丢包后 opusSeq 会落在播放头后面，新音频被写进"过去"，
+                //   整条流会一直不出声。写之前先把它对齐到播放头。
+                if (playing) {
+                    int behind = (nextSeq - opusSeq) & 0xFFFF;
+                    if (behind != 0 && behind < 0x8000) {
+                        opusSeq = nextSeq;
                     }
-                    byte[] slot = slots[idx];
-                    if (silent) {
+                }
+                // 缺口如果已经被播放头当成静音播过去了，补了也听不到，只对齐不补。
+                boolean canFill = !playing || ((nextSeq - opusSeq) & 0xFFFF) == 0;
+                if (canFill && fecPcm != null) {
+                    writeOpusChunksLocked(fecPcm, silent);
+                    fecRecovered++;
+                }
+                if (canFill && plcPcms != null) {
+                    for (byte[] plc : plcPcms) {
+                        writeOpusChunksLocked(plc, silent);
+                    }
+                    plcFilled += plcPcms.length;
+                }
+                writeOpusChunksLocked(pcm, silent);
+                lastOpusSeq = seq;
+                lastOpusFrames = totalFrames > 0 ? totalFrames : Proto.FRAME_SAMPLES;
+            }
+        }
+
+        /** ★ 2.46.23：把一段 PCM16 按 480 帧切块写进环里，并推进 {@code opusSeq}。 */
+        private void writeOpusChunksLocked(byte[] pcm, boolean silent) {
+            int totalFrames = pcm.length / (Proto.CHANNELS * 2);
+            int chunks = (totalFrames + Proto.FRAME_SAMPLES - 1) / Proto.FRAME_SAMPLES;
+            if (chunks <= 0) {
+                return;
+            }
+            for (int i = 0; i < chunks; i++) {
+                int seq = (opusSeq + i) & 0xFFFF;
+                int idx = seq & MASK;
+                if (filled[idx]) {
+                    dup++;
+                    continue;
+                }
+                byte[] slot = slots[idx];
+                if (silent) {
+                    Arrays.fill(slot, (byte) 0);
+                } else {
+                    int off = i * FRAME_BYTES;
+                    int n = Math.min(FRAME_BYTES, pcm.length - off);
+                    if (n <= 0) {
                         Arrays.fill(slot, (byte) 0);
                     } else {
-                        System.arraycopy(pcm, i * FRAME_BYTES, slot, 0, FRAME_BYTES);
+                        System.arraycopy(pcm, off, slot, 0, n);
+                        if (n < FRAME_BYTES) {
+                            Arrays.fill(slot, n, FRAME_BYTES, (byte) 0);
+                        }
                         if (gain != 1f) {
                             scalePcm16(slot, slot, FRAME_BYTES, gain);
                         }
                     }
-                    filled[idx] = true;
                 }
-                opusSeq = (opusSeq + chunks) & 0xFFFF;
-                highestSeq = (opusSeq - 1) & 0xFFFF;
+                filled[idx] = true;
             }
+            opusSeq = (opusSeq + chunks) & 0xFFFF;
+            highestSeq = (opusSeq - 1) & 0xFFFF;
         }
 
         /** 收包线程调用：把这一包放进对应槽位。 */
@@ -1626,9 +1729,14 @@ public final class AudioRecv {
                 return 0;   // 还没收到第一包
             }
             if (!playing) {
+                // ★ 2.31.10：按"缓冲深度"开播，不再按墙钟等满整个目标。
+                //   过去 `now - prebufStartMs < targetMs` 会在局域网 5ms 就收齐的情况下
+                //   仍然硬等 120ms；断流恢复还要再等一次。现在攒到 20ms 音频就播，
+                //   最多只等 10ms 墙钟，剩下的抖动余量交给目标上限和丢旧帧控制。
                 int bufferedMs = depthMs();
-                if (now - prebufStartMs < targetMs && bufferedMs < (SLOTS - 4) * 10) {
-                    return 0;   // 先攒够再播：这一段不出声，换来后面不卡
+                if (bufferedMs < PREBUFFER_MS
+                        && now - prebufStartMs < PREBUFFER_MAX_WAIT_MS) {
+                    return 0;
                 }
                 playing = true;
             }
@@ -1676,11 +1784,12 @@ public final class AudioRecv {
                 peak = pf >= peak ? pf : peak * PEAK_DECAY;
             } else {
                 // 这一包没到：补静音（什么都不混就是静音）。不补的话整条流会往后错位。
-                lost++;
                 int ahead = (highestSeq - nextSeq) & 0xFFFF;
-                if (ahead == 0 || ahead >= 0x8000) {
-                    // 手上没有任何更新的包 —— 这不是丢包，是流断了（对端切后台 / Wi-Fi 打个嗝）。
+                if ((ahead == 0 || ahead >= 0x8000)
+                        && now - lastPacketMs > GAP_RESET_MS) {
+                    // 200ms 内一个更新的包都没有 —— 这不是丢包，是流断了（对端切后台 / Wi-Fi 打个嗝）。
                     // 回到预缓冲状态，等它恢复时重新攒一段再播；继续傻等会让序号错位到最后全变"迟到"。
+                    lost++;
                     playing = false;
                     nextSeq = -1;
                     prebufStartMs = now;
@@ -1692,6 +1801,9 @@ public final class AudioRecv {
                     //   流再也回不来（离线抖动缓冲测试抓到："断流 2.5s 后恢复：重新出声 0 帧"）。
                     return 0;
                 }
+                // 浅缓冲下的短缺口：保留播放头，补一个 tick 的静音。
+                // 这样连续丢 3 包不会被误判成断流、把后面迟到的包全扔掉。
+                lost++;
             }
             // 双保险：恢复分支把 nextSeq 置成 -1 之后，绝不能再自增（-1 是"等第一包"的哨兵值）。
             if (nextSeq < 0) {

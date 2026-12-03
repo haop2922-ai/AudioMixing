@@ -20,6 +20,10 @@ from typing import Any, Callable
 # A capture that has read nothing for this long, while a consumer waits, is stuck:
 # its reader thread is parked inside a source whose read() never returns.
 WEDGED_AFTER_S = 6.0
+# ★ 2.46.19：回环采集在"系统没在放声音"时本来就不出块，6 秒判死会把它
+#   每 6 秒重建一次（诊断包里 pad 就是这样循环）。给它两分钟；
+#   期间一旦有声音，read() 立刻出块，wedged 马上变 False。
+LOOPBACK_WEDGED_AFTER_S = 120.0
 
 # ★ 2026-11-06（第 3 条）：低于这个电平就当这一块是静音（16 位满量程约 -40dB）。
 SILENCE_PEAK = 0.01
@@ -74,7 +78,8 @@ class _Capture:
         """
         if self.consumers <= 0 or self.blocks_read > 0 or self.closed:
             return False
-        return ((now if now is not None else time.monotonic()) - self.created_at) > WEDGED_AFTER_S
+        limit = LOOPBACK_WEDGED_AFTER_S if self.spec.get("loopback") else WEDGED_AFTER_S
+        return ((now if now is not None else time.monotonic()) - self.created_at) > limit
 
     def _reader(self) -> None:
         try:

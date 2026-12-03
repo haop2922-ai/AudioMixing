@@ -36,6 +36,39 @@ public class JitterProbe {
     static final int MASK = SLOTS - 1;
     static final int FRAME_BYTES = 1920;
     static final float PEAK_DECAY = 0.82f;
+    /** 2.31.11 的低延迟开播：攒 30ms 音频或最多等 15ms 墙钟，先到先播。 */
+    static final int PREBUFFER_MS = 30;
+    static final int PREBUFFER_MAX_WAIT_MS = 15;
+    /** ★ 2.46.23：一个网络缺口最多补 4 包 PLC（与 AudioRecv 保持一致）。 */
+    static final int MAX_CONCEAL_PACKETS = 4;
+    /** 缓冲是上限：45ms 目标，超过目标 +25ms 才丢旧帧。 */
+    static final int TARGET_MS = 45;
+    static final int DROP_ABOVE_MS = TARGET_MS + 25;
+    /** 200ms 内没有更新的包才算断流；短缺口只补静音，不重置播放头。 */
+    static final int GAP_RESET_MS = 200;
+
+    /** Stream 类里 Opus 分支只做类型检查；这些负载在 JVM 上不参与抖动测试。 */
+    static final class Proto {
+        static final int CHANNELS = 2;
+        static final int FRAME_SAMPLES = 480;
+        static final int CODEC_PCM_S16 = 2;
+        static final int CODEC_OPUS = 3;
+    }
+
+    static final class OpusPcmDecoder {
+        byte[] decode(byte[] payload, int len, int frames) {
+            return new byte[0];
+        }
+
+        /** ★ 2.46.23：Stream 的丢包补偿分支要用到这两个入口，JVM 上只做类型检查。 */
+        byte[] decodeFec(byte[] payload, int len, int frames) {
+            return new byte[0];
+        }
+
+        byte[] conceal(int frames) {
+            return new byte[0];
+        }
+    }
 
     /** 可控的单调时钟：对应被测代码里的 SystemClock.elapsedRealtime()，单位毫秒。 */
     static long now = 10_000L;
@@ -90,7 +123,7 @@ public class JitterProbe {
     /** 播放线程跑一个 tick：返回 {是否在播, 取到的样本值(0 = 补的静音)}。 */
     static int[] tick(Stream s) {
         byte[] mix = new byte[FRAME_BYTES];
-        int r = s.pump(mix, now, 120, 200);
+        int r = s.pump(mix, now, TARGET_MS, DROP_ABOVE_MS);
         return new int[]{r, (short) ((mix[0] & 0xFF) | ((mix[1] & 0xFF) << 8))};
     }
 
@@ -134,8 +167,8 @@ public class JitterProbe {
                 }
                 now += 10;
             }
-            check(prebufTicks >= 10 && prebufTicks <= 14,
-                    "预缓冲 " + prebufTicks + " tick（约 " + prebufTicks * 10 + "ms，目标 120ms）");
+            check(prebufTicks >= 2 && prebufTicks <= 4,
+                    "预缓冲 " + prebufTicks + " tick（约 " + prebufTicks * 10 + "ms，30ms 音频即开播）");
             check(plays == 200 - prebufTicks, "顺序播出 " + plays + " 帧，期望 " + (200 - prebufTicks));
             check(mismatch == 0, "乱序/错位 " + mismatch + " 帧");
             check(silence == 0, "非丢包情况下补静音 " + silence + " 次（应为 0）");
@@ -167,7 +200,7 @@ public class JitterProbe {
                 now += 10;
             }
             check(silenceTicks == 3, "补静音 " + silenceTicks + " 次（应为 3；播放头滞后缓冲深度，"
-                    + "洞要过 ~120ms 才轮到播放头，所以不是「丢的那一刻」就静音）");
+                    + "洞要过 ~20-40ms 才轮到播放头，所以不是「丢的那一刻」就静音）");
             check(s.lost - lostBefore == 3, "lost 增加 " + (s.lost - lostBefore) + "（应为 3）");
             check(s.late - lateBefore == 0, "后续包被判迟到 " + (s.late - lateBefore) + " 个（应为 0）");
             int tailSilence = 0;
@@ -180,8 +213,8 @@ public class JitterProbe {
                 now += 10;
             }
             check(tailSilence == 0, "洞过去之后补静音 " + tailSilence + " 次（应为 0，丢包只影响那 30ms）");
-            check(s.depthMs() >= 100 && s.depthMs() <= 140,
-                    "稳态缓冲深度 " + s.depthMs() + "ms（应停在 ~120ms 目标附近）");
+            check(s.depthMs() >= 20 && s.depthMs() <= 40,
+                    "稳态缓冲深度 " + s.depthMs() + "ms（应停在 20-30ms 的低延迟深度）");
         }
 
         // ---- 3. seq 从 65535 回绕到 0 ----
@@ -268,11 +301,17 @@ public class JitterProbe {
             check(recoveries - recBefore >= 1, "计到 1 次恢复（recoveries=" + (recoveries - recBefore) + "）");
 
             int firstAfter = seq;
-            int expect = firstAfter, plays = 0, mismatch = 0, silence = 0;
+            int expect = firstAfter, plays = 0, mismatch = 0, silence = 0, resumeDelayTicks = 0;
+            boolean resumed = false;
             for (int i = 0; i < 60; i++) {
                 feed(s, seq);
                 int[] r = tick(s);
-                if (r[0] != 0) {
+                if (r[0] == 0) {
+                    if (!resumed) {
+                        resumeDelayTicks++;
+                    }
+                } else {
+                    resumed = true;
                     if (r[1] == 0) {
                         silence++;
                     } else if (r[1] == sampleOf(expect)) {
@@ -286,10 +325,11 @@ public class JitterProbe {
                 seq++;
                 now += 10;
             }
+            check(resumeDelayTicks <= 2, "断流恢复只等 " + resumeDelayTicks + " tick（应为 1-2，旧版要 12 tick）");
             check(plays > 40, "恢复后重新出声 " + plays + " 帧（修复前是 0 帧 = 一路静音回不来）");
             check(mismatch == 0, "恢复后错位 " + mismatch + " 帧");
             check(silence == 0, "恢复后补静音 " + silence + " 次（应为 0）");
-            check(s.depthMs() >= 100 && s.depthMs() <= 140, "恢复后缓冲深度回到 " + s.depthMs() + "ms");
+            check(s.depthMs() >= 20 && s.depthMs() <= 40, "恢复后缓冲深度 " + s.depthMs() + "ms");
         }
 
         // ---- 6. 对方发得比我们播得快：主动丢帧，缓冲不许无限涨 ----
@@ -311,7 +351,7 @@ public class JitterProbe {
                 }
                 now += 10;
             }
-            check(maxDepthPlaying <= 260, "开播后缓冲深度封顶 " + maxDepthPlaying + "ms（丢弃阈值 200ms）");
+            check(maxDepthPlaying <= 80, "开播后缓冲深度封顶 " + maxDepthPlaying + "ms（丢弃阈值 70ms）");
             check(maxDepth <= 320, "预缓冲阶段最深 " + maxDepth + "ms（不许超过 32 槽 = 320ms 的容量）");
             check(s.lost > 0, "过载时主动丢了 " + s.lost + " 帧把延迟压回来");
             for (int i = 0; i < 40; i++) {
@@ -319,7 +359,7 @@ public class JitterProbe {
                 tick(s);
                 now += 10;
             }
-            check(s.depthMs() <= 140, "过载结束后 400ms 内回落到 " + s.depthMs() + "ms（目标 120ms）");
+            check(s.depthMs() <= 60, "过载结束后 400ms 内回落到 " + s.depthMs() + "ms（目标 45ms）");
             check(s.received == 640, "收包计数 " + s.received + "（600 包过载 + 40 包回落 = 640）");
         }
 

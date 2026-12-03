@@ -7,6 +7,7 @@ import os
 import platform
 import socket
 import sys
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +18,11 @@ from .proto import LEGACY_PORT_DISCOVERY, PORT_BROADCAST, PORT_DISCOVERY
 from . import quality
 
 CONFIG_VERSION = 1
+# ★ 2026-11-29（审计第 4 轮）：save() 会被引擎线程、HTTP 线程、托盘同时调用，
+#   而它用固定的 `<config>.tmp` 做原子替换 —— 两个线程同时写同一个临时文件时，
+#   Windows 上 `tmp.replace(p)` 会因文件被占用抛错（non-strict 时被吞掉，
+#   这一次保存就丢了）。加一把进程内锁，保存串行化。
+_SAVE_LOCK = threading.Lock()
 
 
 # 作者：haop2922（HWHHYN）
@@ -180,6 +186,9 @@ class Config:
     #   老配置没有这个键 → 均衡（= 2.42.2 行为，音质与延迟都不变）。
     #   档位只影响本机的编码/缓冲/重采样开销；对端不一致时两端按较低那档协商。
     quality_preset: str = quality.DEFAULT
+    # ★ 2.46.13：默认由系统自动判定档位（quality_preset 只作为手动兜底）。
+    #   老配置没有这个键 → True：用户不用再手选，PCM16 下会自动停在均衡。
+    quality_auto: bool = True
     # ★ 2.46.12：手机网页版听众的音频质量（saver / balanced / quality）。
     #   只影响浏览器听众（WebSocket / HTTP PCM）的采样率与声道，不影响 App 的 RTP。
     #   saver=24kHz 单声道(~47KB/s) / balanced=48kHz 单声道(~94KB/s) /
@@ -236,9 +245,14 @@ class Config:
     broadcast_excluded: list[str] = field(default_factory=list)
     # Cushion for phone audio over Wi-Fi, in milliseconds. Deliberately separate from
     # jitter_ms above: that one is the network stream buffer between computers, this one
-    # is how long a phone's audio is held before it is played. Android coalesces its
-    # timers, so a phone sends in bursts and needs a bigger cushion than a PC does.
-    netmic_jitter_ms: int = 150
+    # is how long a phone's audio is held before it is played. 50ms matches a 20ms sender
+    # block; NetMic grows it automatically for an old phone that still sends 100ms blocks.
+    netmic_jitter_ms: int = 50
+    # ★ 2.46.21：电脑送声时静音本机（手机「静音档」的电脑版）。WASAPI 回环在端点
+    #   静音后仍有数据（实测 muted peak 0.80），所以本机不响、远端照常收。
+    send_muted: bool = False
+    # 崩溃恢复：我们静音过的端点 -> 它原来的静音状态（False = 原来没静音）。
+    send_mute_saved: dict[str, bool] = field(default_factory=dict)
     version: int = CONFIG_VERSION
 
     # -- persistence -------------------------------------------------------
@@ -263,12 +277,80 @@ class Config:
             if create:
                 cfg.save(p)
             return cfg
+        if not isinstance(raw, dict):
+            # ★ 2026-11-29（审计第 4 轮）：文件内容是合法 JSON 但不是对象
+            #   （被手工改成 `[]` / `"x"` / `null`，或被别的工具覆盖）。原来
+            #   直接 `raw.items()` → AttributeError，程序**启动即崩**，用户
+            #   只能看到窗口一闪而过。这里按"配置损坏"处理：先备份原件，
+            #   再用默认配置继续启动。
+            if create:
+                try:
+                    _backup_before_migration(p)
+                except OSError:
+                    pass
+            cfg = cls()
+            if create:
+                cfg.save(p)
+            return cfg
         cfg = cls()
         for key, value in raw.items():
             if hasattr(cfg, key):
                 setattr(cfg, key, value)
+        # ★ 2026-11-29（审计第 4 轮）：容器类型兜底。手工编辑/别的工具写坏时，
+        #   `"routes": null` 会让 load() 自己 `for rule in cfg.routes` 抛 TypeError，
+        #   同样是启动即崩。这里只修"形状"，不猜语义：非列表→空列表，
+        #   列表里非 dict/非字符串的项丢掉。
+        for key in ("routes", "manual_peers", "identity_merges",
+                    "relation_merges", "multi_out_devices"):
+            value = getattr(cfg, key, None)
+            if not isinstance(value, list):
+                setattr(cfg, key, [])
+            else:
+                setattr(cfg, key, [x for x in value if isinstance(x, dict)])
+        for key in ("alias_ids", "channel_sources", "smart_link", "bt_always",
+                    "broadcast_excluded"):
+            value = getattr(cfg, key, None)
+            if not isinstance(value, list):
+                setattr(cfg, key, [])
+            else:
+                setattr(cfg, key, [x.strip() for x in value
+                                   if isinstance(x, str) and x.strip()])
+        if not isinstance(getattr(cfg, "multi_lock_original", None), dict):
+            cfg.multi_lock_original = {}
+        # 端口必须是整数：字符串/None/布尔会让 socket.bind 抛 TypeError，
+        # 空字符串 int() 也会抛；非法值回落到默认。
+        for key, default in (("discovery_port", cls.discovery_port),
+                             ("audio_port", cls.audio_port),
+                             ("broadcast_port", cls.broadcast_port),
+                             ("web_port", cls.web_port)):
+            value = getattr(cfg, key, None)
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                number = None
+            if number is None or number <= 0 or number > 65535:
+                setattr(cfg, key, int(default))
+            else:
+                setattr(cfg, key, number)
         if not cfg.node_id:
             cfg.node_id = default_node_id()
+        # ★ 2.46.17：手机麦克风缓冲的旧默认 150ms 没有面板入口，属于内部默认而不是
+        #   用户选择。新默认 50ms；老配置里恰好是 150 的按旧默认迁移，否则升级后
+        #   手机→电脑仍然白送 150ms 延迟。
+        if int(getattr(cfg, "netmic_jitter_ms", 50) or 50) == 150:
+            cfg.netmic_jitter_ms = 50
+            if create:
+                try:
+                    cfg.save(p)
+                except OSError:
+                    pass
+        # ★ 2.46.21：崩溃恢复字段必须是 dict[str, bool]；坏值当空，不能带病启动。
+        raw_saved = getattr(cfg, "send_mute_saved", {}) or {}
+        cfg.send_mute_saved = (
+            {str(k): bool(v) for k, v in raw_saved.items() if str(k).strip()}
+            if isinstance(raw_saved, dict) else {}
+        )
+        cfg.send_muted = bool(getattr(cfg, "send_muted", False))
         # ★ 2026-11-04（B 第一阶段）身份迁移：
         #   ① 先备份（迁移失败/不想迁移就保留原配置，绝不删用户路由）；
         #   ② device_id 缺省 → 取 node_id（老路由、老设备立刻继续可用）；
@@ -453,6 +535,8 @@ class Config:
             "jitter_ms": self.jitter_ms,
             # ★ 2.42.3：三档性能预算（流畅/均衡/高音质）。
             "quality_preset": quality.normalize(self.quality_preset),
+            # ★ 2.46.13：自动判定（默认），quality_preset 只作为手动兜底。
+            "quality_auto": bool(self.quality_auto),
             # ★ 2.46.12：手机网页版听众音质（省电/均衡/音质）。
             "listen_quality": self.listen_quality if self.listen_quality in ("saver", "balanced", "quality") else "balanced",
             # ★ 2.46.4：点对点链路偏好（自动 / 有线 / Wi-Fi）。
@@ -470,6 +554,9 @@ class Config:
             "channel_sources": self.channel_sources,
             "smart_link": self.smart_link,
             "local": self.local,
+            # ★ 2.46.21：送声时静音本机 + 崩溃恢复标记。
+            "send_muted": bool(self.send_muted),
+            "send_mute_saved": dict(self.send_mute_saved or {}),
             "bt_always": self.bt_always,
             # 启动时顺手打开面板窗口。在详细版面板里可以勾选。
             "open_panel_on_start": self.open_panel_on_start,
@@ -483,8 +570,9 @@ class Config:
         }
         tmp = p.with_suffix(".tmp")
         try:
-            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(p)
+            with _SAVE_LOCK:
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(p)
         except Exception as exc:
             # 写不进去就跳过：启动时不能因为"存不了设置"而崩掉。
             # 用户主动保存（strict）则必须如实报错，不能假装成功。
@@ -518,6 +606,8 @@ class Config:
             "jitter_ms": self.jitter_ms,
             # ★ 2.42.3：三档性能预算（流畅/均衡/高音质）。
             "quality_preset": quality.normalize(self.quality_preset),
+            # ★ 2.46.13：自动判定（默认），quality_preset 只作为手动兜底。
+            "quality_auto": bool(self.quality_auto),
             # ★ 2.46.12：手机网页版听众音质（省电/均衡/音质）。
             "listen_quality": self.listen_quality if self.listen_quality in ("saver", "balanced", "quality") else "balanced",
             # ★ 2.46.4：点对点链路偏好（自动 / 有线 / Wi-Fi）。
@@ -534,6 +624,9 @@ class Config:
             "phone_silent_vol_policy": self.phone_silent_vol_policy,
             "channel_sources": self.channel_sources,
             "local": self.local,
+            # ★ 2.46.21：送声时静音本机 + 崩溃恢复标记。
+            "send_muted": bool(self.send_muted),
+            "send_mute_saved": dict(self.send_mute_saved or {}),
             "bt_always": self.bt_always,
             "open_panel_on_start": self.open_panel_on_start,
             "netmic_jitter_ms": self.netmic_jitter_ms,

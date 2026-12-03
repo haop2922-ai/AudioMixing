@@ -16,6 +16,7 @@ Two things matter here and both are easy to get wrong:
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 import threading
 import time
@@ -55,6 +56,151 @@ AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR = 0x4
 
 REFTIMES_PER_SEC = 10_000_000
 REFTIMES_PER_MS = 10_000
+# Shared-mode engine period. Windows 10/11 normally accepts 10 ms; a few OEM
+# drivers only take the old 20 ms default. Try the low-latency period first and
+# fall back rather than failing the device.
+ENGINE_BUFFER_MS = 10
+ENGINE_BUFFER_FALLBACK_MS = 20
+# Some OEM drivers reject an explicitly requested period unless it is aligned
+# to their engine period; Windows then returns this HRESULT. The standard fix is
+# to ask GetBufferSize() and reinitialize with the matching duration.
+AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED = 0x88890019
+
+
+def _hr_is_alignment(hr) -> bool:
+    try:
+        return (int(hr) & 0xFFFFFFFF) == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
+    except (TypeError, ValueError):
+        return False
+
+
+def _exc_is_alignment(exc: OSError) -> bool:
+    try:
+        return (int(getattr(exc, "winerror", 0) or 0) & 0xFFFFFFFF) == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
+    except (TypeError, ValueError):
+        return False
+
+
+def _aligned_duration(client, sample_rate) -> int:
+    try:
+        frames = int(client.get_buffer_size())
+    except Exception:
+        return 0
+    if frames <= 0 or not sample_rate:
+        return 0
+    return max(1, int(round(frames * 10_000_000 / float(sample_rate))))
+
+
+def _initialize_capture(client, flags: int, fmt_ptr: int, session_guid=None,
+                        sample_rate=None) -> int:
+    last = None
+    # 10ms -> 20ms -> let WASAPI choose (0). A few weird drivers reject both
+    # explicit periods but accept the default engine period.
+    for ms in (ENGINE_BUFFER_MS, ENGINE_BUFFER_FALLBACK_MS, 0):
+        try:
+            client.initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                flags,
+                ms * REFTIMES_PER_MS if ms else 0,
+                0,
+                fmt_ptr,
+                session_guid,
+            )
+            return ms or ENGINE_BUFFER_FALLBACK_MS
+        except OSError as exc:
+            last = exc
+            if _exc_is_alignment(exc):
+                aligned = _aligned_duration(client, sample_rate)
+                if aligned:
+                    try:
+                        client.initialize(
+                            AUDCLNT_SHAREMODE_SHARED, flags, aligned, 0,
+                            fmt_ptr, session_guid,
+                        )
+                        return max(1, int(round(aligned / float(REFTIMES_PER_MS))))
+                    except OSError as exc2:
+                        last = exc2
+    raise last
+
+
+def _initialize_render(client, fmt_ptr: int, sample_rate=None):
+    last = 0
+    for ms in (ENGINE_BUFFER_MS, ENGINE_BUFFER_FALLBACK_MS, 0):
+        hr = client.call(
+            "Initialize",
+            AUDCLNT_SHAREMODE_SHARED,
+            DWORD(AUDCLNT_STREAMFLAGS_NOPERSIST),
+            wc.REFERENCE_TIME(ms * REFTIMES_PER_MS if ms else 0),
+            wc.REFERENCE_TIME(0),
+            ctypes.c_void_p(fmt_ptr),
+            None,
+        )
+        if not wc.failed(hr):
+            return ms or ENGINE_BUFFER_FALLBACK_MS, hr
+        last = hr
+        if _hr_is_alignment(hr):
+            aligned = _aligned_duration(client, sample_rate)
+            if aligned:
+                hr2 = client.call(
+                    "Initialize",
+                    AUDCLNT_SHAREMODE_SHARED,
+                    DWORD(AUDCLNT_STREAMFLAGS_NOPERSIST),
+                    wc.REFERENCE_TIME(aligned),
+                    wc.REFERENCE_TIME(0),
+                    ctypes.c_void_p(fmt_ptr),
+                    None,
+                )
+                if not wc.failed(hr2):
+                    return max(1, int(round(aligned / float(REFTIMES_PER_MS)))), hr2
+                last = hr2
+    raise wc.win_error("IAudioClient::Initialize", last)
+
+
+def get_endpoint_mute(selector: str) -> bool | None:
+    """Read a render endpoint's mute state (None when it can't be opened)."""
+    _ensure_com()
+    try:
+        dev = _find_endpoint(selector, eRender, KIND_SINK)
+    except OSError:
+        return None
+    try:
+        volume = wc.IAudioEndpointVolume.from_ptr(dev.activate(wc.IID_IAudioEndpointVolume))
+        try:
+            mute = ctypes.c_int(-1)
+            if wc.failed(volume.call("GetMute", ctypes.byref(mute))):
+                return None
+            return bool(mute.value)
+        finally:
+            volume.release()
+    except OSError:
+        return None
+    finally:
+        dev.release()
+
+
+def set_endpoint_mute(selector: str, muted: bool) -> bool:
+    """Mute/unmute a whole render endpoint. Returns False when it can't be opened.
+
+    ★ 2.46.21：WASAPI loopback keeps delivering samples while the endpoint is
+    muted (tested: muted peak 0.80 vs unmuted 0.78), so the sender can be
+    silent locally while the remote PC still hears the audio.
+    """
+    _ensure_com()
+    try:
+        dev = _find_endpoint(selector, eRender, KIND_SINK)
+    except OSError:
+        return False
+    try:
+        volume = wc.IAudioEndpointVolume.from_ptr(dev.activate(wc.IID_IAudioEndpointVolume))
+        try:
+            return not wc.failed(
+                volume.call("SetMute", ctypes.c_int(1 if muted else 0), None))
+        finally:
+            volume.release()
+    except OSError:
+        return False
+    finally:
+        dev.release()
 
 _com_ready = False
 _com_lock = threading.Lock()
@@ -85,17 +231,39 @@ def _decode_24_in_32(raw: bytes, frames: int, channels: int) -> array:
     return out
 
 
+def _sample_bytes(info: dict, channels: int) -> int:
+    """Bytes per sample as the driver actually lays them out.
+
+    ★ 2.46.22：``wBitsPerSample`` 并不总是容器宽度 —— 有些 USB DAC/一体机的
+    共享模式混音格式是**打包的 24 位**（每样本 3 字节），另一些是
+    "32 位容器 + 24 有效位"（每样本 4 字节）。只按 bits//8 算，前者会读/写错位，
+    轻则全是噪声，重则 memmove 越界。``nBlockAlign`` 是驱动给出的权威值，优先用它。
+    """
+    try:
+        align = int(info.get("block_align") or 0)
+        ch = int(channels or 0)
+        if ch > 0 and align >= ch and align % ch == 0 and 1 <= align // ch <= 8:
+            return align // ch
+    except (TypeError, ValueError):
+        pass
+    return max(1, int(info.get("bits", 16) or 16) // 8)
+
+
 def _decode_device_bytes(raw: bytes, frames: int, info: dict) -> array:
     fmt = info.get("sample_format") or "s16"
     ch = info.get("channels", CHANNELS)
     bits = info.get("bits", 16)
+    width = _sample_bytes(info, ch)
     if fmt == "f32":
         return to_float32(raw[: frames * ch * 4], "f32")
     if fmt == "s16":
         return to_float32(raw[: frames * ch * 2], "s16")
     if fmt == "s32" and bits == 32:
         return to_float32(raw[: frames * ch * 4], "s32")
-    if bits == 24:
+    if fmt == "s24" or bits == 24:
+        # 打包 24 位（3 字节/样本）还是 24 位装在 32 位容器里，由 block_align 决定。
+        if width <= 3:
+            return to_float32(raw[: frames * ch * 3], "s24")
         return _decode_24_in_32(raw[: frames * ch * 4], frames, ch)
     if bits == 32:
         return _decode_24_in_32(raw[: frames * ch * 4], frames, ch)
@@ -114,15 +282,26 @@ def _encode_device_bytes(samples, info: dict) -> bytes:
         return array("h", (max(-32768, min(32767, int(round(s * 32767.0)))) for s in samples)).tobytes()
     if fmt == "s32":
         return array("i", (max(-2147483648, min(2147483647, int(round(s * 2147483647.0)))) for s in samples)).tobytes()
-    if bits == 24:
+    if fmt == "s24" or bits == 24:
+        if _sample_bytes(info, ch) <= 3:
+            out = bytearray(len(samples) * 3)
+            for i, s in enumerate(samples):
+                v = max(-8388608, min(8388607, int(round(s * 8388607.0))))
+                o = i * 3
+                out[o] = v & 0xFF
+                out[o + 1] = (v >> 8) & 0xFF
+                out[o + 2] = (v >> 16) & 0xFF
+            return bytes(out)
         out = bytearray(len(samples) * 4)
         for i, s in enumerate(samples):
-            v = max(-8388608, min(8388607, int(round(s * 8388607.0))))
+            # WAVEFORMATEXTENSIBLE：有效位少于容器位时是**左对齐**的
+            # （24 位装在 32 位容器里 = 数值在高 24 位）。右对齐会让音量低 48dB。
+            v = (max(-8388608, min(8388607, int(round(s * 8388607.0)))) << 8) & 0xFFFFFFFF
             o = i * 4
             out[o] = v & 0xFF
             out[o + 1] = (v >> 8) & 0xFF
             out[o + 2] = (v >> 16) & 0xFF
-            out[o + 3] = 0xFF if v < 0 else 0x00
+            out[o + 3] = (v >> 24) & 0xFF
         return bytes(out)
     if bits == 8:
         return bytes(max(0, min(255, int(round(s * 127.0)) + 128)) for s in samples)
@@ -140,14 +319,19 @@ def _endpoint_devices(data_flow: int, kind: str) -> list[AudioDevice]:
     try:
         collection = enum.enum_audio_endpoints(data_flow, DEVICE_STATE_ACTIVE)
         try:
+            default_dev = _default_endpoint(enum, data_flow)
             try:
-                default_id = enum.get_default_audio_endpoint(data_flow, 0).get_id()
-            except OSError:
+                default_id = default_dev.get_id() if default_dev is not None else ""
+            except Exception:
                 default_id = ""
+            finally:
+                if default_dev is not None:
+                    default_dev.release()
             n = collection.count()
             for i in range(n):
-                dev = collection.item(i)
+                dev = None
                 try:
+                    dev = collection.item(i)
                     dev_id = dev.get_id()
                     name = wc.device_friendly_name(dev) or dev_id
                     info = _mix_format_of(dev)
@@ -171,8 +355,14 @@ def _endpoint_devices(data_flow: int, kind: str) -> list[AudioDevice]:
                             },
                         )
                     )
+                except Exception:
+                    # ★ 2.46.22：一块坏端点（驱动返回的混音格式指针是空的/离奇的，
+                    #   或 friendly name 取不到）以前会让整个设备清单枚举中断 ——
+                    #   界面上"一块设备都没有"，用户以为软件坏了。单块失败就跳过它。
+                    continue
                 finally:
-                    dev.release()
+                    if dev is not None:
+                        dev.release()
         finally:
             collection.release()
         # ★ 2.42.3 修复（真机第 1 条）：A2DP SNK 采集端点在注册表里 DeviceState=1，
@@ -275,16 +465,16 @@ def _mix_format_of(dev: wc.IMMDevice) -> dict:
     """Read the shared-mode mix format of an endpoint without keeping the client."""
     try:
         ptr = dev.activate(wc.IID_IAudioClient)
-    except OSError:
+        client = wc.IAudioClient.from_ptr(ptr)
+    except Exception:
         return {}
-    client = wc.IAudioClient.from_ptr(ptr)
     try:
         fmt_ptr = client.get_mix_format()
         try:
             return wc.format_description(fmt_ptr)
         finally:
             wc.free_format(fmt_ptr)
-    except OSError:
+    except Exception:
         return {}
     finally:
         client.release()
@@ -304,6 +494,57 @@ def _name_key(text: str) -> str:
     s = (s.replace("（", "(").replace("）", ")")
           .replace("－", "-").replace("–", "-").replace("—", "-"))
     return "".join(s.split())
+
+
+def _endpoint_match_score(selector: str, name: str) -> int:
+    """How strongly a user selector names this endpoint (0 = unrelated).
+
+    ★ 2.46.22：冷门机型/驱动更新常改端点友好名。Surface 诊断包里配置是
+    「Surface Omnisonic 扬声器 (Surface High Definition Audio) [loopback]」，
+    系统里实际叫「扬声器 (Surface High Definition Audio)」——严格相等和
+    "短名包含长名"都失败。这里按 精确 > 去后缀 > 包含 > 括号里的硬件名 >
+    有效词重叠 打分，让底层解析不再依赖某一种写法。
+    """
+    sel = _name_key(selector)
+    nm = _name_key(name)
+    if not sel or not nm:
+        return 0
+    if sel == nm:
+        return 100
+    stripped = sel
+    for suffix in ("[loopback]", "[capture]"):
+        if stripped.endswith(suffix):
+            stripped = stripped[: -len(suffix)].strip()
+    if stripped == nm:
+        return 95
+    if stripped in nm or nm in stripped:
+        return 80
+
+    def paren(text: str) -> list[str]:
+        # 只取至少 4 个字符的括号内容：「Realtek(R) Audio」里 re.findall 会先拿到
+        # 一个孤零零的 "r"，拿它去和别的硬件名比较会命中一切（"r" in "usbmicrophone"）。
+        return [p.strip() for p in re.findall(r"\(([^()]*)\)", text) if len(p.strip()) >= 4]
+
+    ps_list, pn_list = paren(stripped), paren(nm)
+    for ps in ps_list:
+        for pn in pn_list:
+            if ps == pn or ps in pn or pn in ps:
+                return 65
+
+    generic = {
+        "speaker", "speakers", "headphone", "headphones", "microphone", "audio",
+        "sound", "device", "output", "input", "default", "扬声器", "耳机", "麦克风",
+        "音频", "设备", "输出", "输入",
+    }
+    ts = {t for t in re.split(r"[^0-9a-z\u4e00-\u9fff]+", stripped)
+          if len(t) >= 3 and t not in generic}
+    tn = {t for t in re.split(r"[^0-9a-z\u4e00-\u9fff]+", nm)
+          if len(t) >= 3 and t not in generic}
+    if ts and tn:
+        common = ts & tn
+        if common:
+            return 40 + min(20, len(common) * 5)
+    return 0
 
 
 def _a2dp_registry_endpoint_id(selector: str, data_flow: int) -> str:
@@ -378,6 +619,29 @@ def _a2dp_registry_endpoint_id(selector: str, data_flow: int) -> str:
     return ""
 
 
+def _looks_like_endpoint_id(text: str) -> bool:
+    """是不是 ``{0.0.0.00000000}.{GUID}`` 形式的 MMDevice 端点 id。"""
+    return bool(re.search(r"\{0\.0\.[01]\.0{8}\}\.", str(text or "")))
+
+
+def _default_endpoint(enum, data_flow: int):
+    """系统默认端点，角色依次 eConsole -> eMultimedia -> eCommunications。
+
+    ★ 2.46.22：个别机器（尤其是整机厂驱动/精简系统）只在 eMultimedia 或
+    eCommunications 角色上设置了默认设备，`eConsole` 直接返回 E_NOTFOUND。
+    原来只试角色 0，会把这台机器误判成"没有默认输出"，然后整条链路失败。
+    """
+    for role in (0, 1, 2):
+        try:
+            dev = enum.get_default_audio_endpoint(data_flow, role)
+        except OSError:
+            continue
+        if dev.valid:
+            return dev
+        dev.release()
+    return None
+
+
 def _find_endpoint(selector: str, data_flow: int, kind: str) -> wc.IMMDevice:
     """Resolve a user selector (device id, exact name, or substring) to an endpoint.
 
@@ -389,7 +653,12 @@ def _find_endpoint(selector: str, data_flow: int, kind: str) -> wc.IMMDevice:
     enum = wc.create_device_enumerator()
     try:
         if not selector or selector.lower() in ("default", "@default"):
-            return enum.get_default_audio_endpoint(data_flow, 0)
+            dev = _default_endpoint(enum, data_flow)
+            if dev is not None:
+                return dev
+            # 没有默认端点（驱动刚崩/被禁用）时，退到第一块 ACTIVE 端点，
+            # 总比整条链路直接失败好；调用方会在面板上看到实际用的设备名。
+            selector = ""
 
         # 1. Exact endpoint id.
         try:
@@ -406,27 +675,29 @@ def _find_endpoint(selector: str, data_flow: int, kind: str) -> wc.IMMDevice:
             count = collection.count()
             names: list[tuple[wc.IMMDevice, str, str]] = []
             for i in range(count):
-                dev = collection.item(i)
+                dev = None
                 try:
+                    dev = collection.item(i)
                     name = wc.device_friendly_name(dev) or ""
                     dev_id = dev.get_id()
-                except OSError:
-                    dev.release()
+                except Exception:
+                    if dev is not None:
+                        dev.release()
                     continue
                 names.append((dev, name, dev_id))
 
             low = _name_key(selector)
-            if not low:
-                raise OSError("设备名是空的，无法定位端点")
-            for dev, name, _dev_id in names:
-                if _name_key(name) == low:
+            # 0 = 没有指定设备（默认端点失败后的兜底）：第一块 ACTIVE 端点直接用。
+            best_score = 0
+            for dev, name, dev_id in names:
+                score = _endpoint_match_score(selector, name) if low else 1
+                if low and low in _name_key(dev_id):
+                    score = 100
+                if score > best_score:
+                    best_score = score
                     chosen = dev
-                    break
-            if chosen is None:
-                for dev, name, dev_id in names:
-                    if low in _name_key(name) or low in _name_key(dev_id):
-                        chosen = dev
-                        break
+            if chosen is None or best_score <= 0:
+                chosen = None
             if chosen is None:
                 # ★ 2026-10-26：A2DP SNK 在注册表 active、但 WASAPI ACTIVE 枚举里没有。
                 #   按注册表 GUID 拼 id，直接 GetDevice；这条路在 Intel/Realtek 驱动上实测可用。
@@ -435,10 +706,30 @@ def _find_endpoint(selector: str, data_flow: int, kind: str) -> wc.IMMDevice:
                     try:
                         dev = enum.get_device(registry_id)
                         if dev.valid:
+                            for other, _name, _dev_id in names:
+                                other.release()
                             return dev
                         dev.release()
                     except OSError:
                         pass
+                # ★ 2.46.22：选择器是一个端点 id，但驱动重装/换了 USB 口之后 GUID 会变。
+                #   这种"冷门机型"常见的状态下名字也对不上，与其让整条路由卡死在
+                #   "找不到端点"，不如退回系统默认端点（拿不到就用第一块 ACTIVE），
+                #   面板/诊断包里会显示实际打开的端点名。
+                if _looks_like_endpoint_id(selector):
+                    fallback = _default_endpoint(enum, data_flow)
+                    if fallback is not None:
+                        for other, _name, _dev_id in names:
+                            other.release()
+                        return fallback
+                    if names:
+                        dev = names[0][0]
+                        dev.call("AddRef")
+                        for other, _name, _dev_id in names:
+                            other.release()
+                        return dev
+                for other, _name, _dev_id in names:
+                    other.release()
                 flow = "输出/回环" if data_flow == eRender else "采集"
                 raise OSError("找不到%s端点 %r：它现在可能没连上/被禁用，或名字和系统里的不一致" % (flow, selector))
 
@@ -492,14 +783,10 @@ class WasapiSource:
         flags = AUDCLNT_STREAMFLAGS_NOPERSIST
         if self.loopback:
             flags |= AUDCLNT_STREAMFLAGS_LOOPBACK
-        # Shared mode, 20 ms engine buffer, periodicity 0 (let WASAPI choose).
-        self._client.initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            flags,
-            20 * REFTIMES_PER_MS,
-            0,
-            self._fmt_ptr,
-        )
+        # Shared mode, 10 ms engine buffer (20 ms fallback, then driver default),
+        # periodicity 0. sample_rate is only used for the not-aligned retry.
+        _initialize_capture(self._client, flags, self._fmt_ptr,
+                            sample_rate=self._info.get("sample_rate", SAMPLE_RATE))
         self._capture = wc.IAudioCaptureClient.from_ptr(self._client.get_service(wc.IID_IAudioCaptureClient))
         device_rate = self._info.get("sample_rate", SAMPLE_RATE)
         device_ch = self._info.get("channels", CHANNELS)
@@ -539,7 +826,7 @@ class WasapiSource:
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT or not data_ptr:
                         block = array("f", bytes(4 * frames * self._device_channels))
                     else:
-                        size = frames * self._device_channels * max(1, self._info.get("bits", 16) // 8)
+                        size = frames * self._device_channels * _sample_bytes(self._info, self._device_channels)
                         raw = ctypes.string_at(data_ptr, size)
                         block = _decode_device_bytes(raw, frames, self._info)
                     if self._device_channels != CHANNELS:
@@ -641,12 +928,11 @@ class WasapiSink:
             buf, info = wc.make_format(SAMPLE_RATE, self._info.get("channels", CHANNELS), 32, True)
             cbuf = ctypes.create_string_buffer(buf, len(buf))
             try:
-                self._client.initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
+                _initialize_capture(
+                    self._client,
                     AUDCLNT_STREAMFLAGS_NOPERSIST,
-                    20 * REFTIMES_PER_MS,
-                    0,
                     ctypes.cast(cbuf, c_void_p).value,
+                    sample_rate=SAMPLE_RATE,
                 )
                 self._info = info
                 device_rate = SAMPLE_RATE
@@ -654,19 +940,14 @@ class WasapiSink:
                 pass
         if device_rate != SAMPLE_RATE:
             self._resampler = Resampler(SAMPLE_RATE, device_rate, CHANNELS)
-        hr = self._client.call(
-            "Initialize",
-            AUDCLNT_SHAREMODE_SHARED,
-            DWORD(AUDCLNT_STREAMFLAGS_NOPERSIST),
-            wc.REFERENCE_TIME(20 * REFTIMES_PER_MS),
-            wc.REFERENCE_TIME(0),
-            ctypes.c_void_p(self._fmt_ptr),
-            None,
-        )
+        _buffer_ms, hr = _initialize_render(
+            self._client, self._fmt_ptr,
+            sample_rate=self._info.get("sample_rate", SAMPLE_RATE))
         import os as _os
 
         if _os.environ.get("AUDIOMIXING_DEBUG") or _os.environ.get("WAVELINK_DEBUG"):
-            print("[wasapi] Initialize hr=%s fmt_ptr=0x%X info=%s" % (wc.hresult_name(hr), self._fmt_ptr, self._info))
+            print("[wasapi] Initialize hr=%s (%dms) fmt_ptr=0x%X info=%s"
+                  % (wc.hresult_name(hr), _buffer_ms, self._fmt_ptr, self._info))
         if wc.failed(hr):
             raise wc.win_error("IAudioClient::Initialize", hr)
         self._buffer_frames = self._client.get_buffer_size()

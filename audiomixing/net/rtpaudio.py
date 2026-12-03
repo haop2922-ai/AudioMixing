@@ -48,20 +48,27 @@ from ..proto import (
     now_ns,
 )
 
-JITTER_MIN_MS = 25.0
+JITTER_MIN_MS = 20.0
 JITTER_MAX_MS = 150.0
-JITTER_START_MS = 55.0
+JITTER_START_MS = 40.0
 # Latency trimming: above `target + slack`, the oldest frames are skipped until
 # the delay is back where it belongs. A read only ever consumes one block, so
 # without this a single burst of arrivals leaves the stream permanently deep.
 #
 # ★ 2026-11-03 用户（图3）：「缓冲 60.0 毫秒，目标 25.0 毫秒」两者互相矛盾。
-#   自适应把 target 压到下限 25ms 后，trim 的阈值却是 target + 60 = 85ms ——
-#   60ms 的实际深度**永远低于阈值**，于是 target 一路显示 25ms，缓冲却永远停在 60ms。
-#   slack 收紧到 20ms、单次步长 10ms：阈值降到 45ms，实际深度会跟着目标收敛，
-#   同时仍留 20ms 余量吸收 Wi-Fi 抖动（不会为了对齐显示而制造欠载/爆音）。
-JITTER_TRIM_SLACK_MS = 20.0
-JITTER_TRIM_STEP_MS = 10.0
+#   自适应把 target 压到下限 20ms 后，trim 的阈值却是 target + 60 = 85ms ——
+#   60ms 的实际深度**永远低于阈值**，于是 target 一路显示 20ms，缓冲却永远停在 60ms。
+#   slack 收紧到 15ms、单次步长 10ms：阈值降到 35ms，实际深度会跟着目标收敛，
+#   同时仍留 15ms 余量吸收 Wi-Fi 抖动（不会为了对齐显示而制造欠载/爆音）。
+JITTER_TRIM_SLACK_MS = 15.0
+# ★ 2.46.23：单次最多校正 1ms。以前一次丢 10ms —— 两台机器的晶振差几十 ppm 时，
+#   这种"整块丢"在听感上就是一次极轻的"咔"。Snapcast 的做法是丢/补单个样本
+#   （48kHz 下 0.02ms），这里退一步用 1ms 上限：收敛仍然够快（100ms 积压约 1 秒），
+#   但单次不连续小到听不出来。稳态漂移每次只丢 1 帧。
+JITTER_TRIM_STEP_MS = 1.0
+# ★ 2.46.23：一个网络缺口最多补这么多包的 PLC 音频。再长的断流"补"出来的也是瞎猜，
+#   交给静音和抖动缓冲的重同步逻辑。
+MAX_CONCEAL_PACKETS = 4
 # ★ 2026-10-19 用户：「音频质量出现了下降，存在短小杂音」。
 #   一个块只差**几个采样**（网络抖动让这一包晚到几毫秒）时，原来直接补静音 ——
 #   波形被硬切到 0 再跳回来，那就是一声"咔"。缺口不超过这个宽度就改成**保持最后一个采样**
@@ -139,6 +146,12 @@ class JitterBuffer:
         max_ms: float | None = None,
     ) -> None:
         self.channels = channels
+        # ★ 2026-11-29（审计第 2 轮）：写侧（接收线程）和读侧（每个播放端的渲染线程）
+        #   是两个线程，原来对 `_head/_count/_buf` 完全没有互斥。GIL 只能保证单条字节码
+        #   ｜安全：写侧算好 idx 后若被读侧 trim/read 改了 head/count，再写回旧位置，
+        #   音频顺序就会错位（偶发"咔/糊"），极端情况下还会丢一段。锁只在本对象内，
+        #   不跨线程持锁调用外部代码，不会和 Receiver._lock 形成环。
+        self._lock = threading.Lock()
         self.name = name
         # ★ 2.42.3：三档性能预算里的抖动缓冲区间（None = 用当前默认，等同于「均衡」）。
         self.jitter_start_ms = float(JITTER_START_MS if start_ms is None else start_ms)
@@ -166,6 +179,8 @@ class JitterBuffer:
         self.dropped_late = 0
         self.dropped_overflow = 0
         self.trimmed = 0
+        # ★ 2.46.23：为了抵消"对方钟比我们慢"而补进去的帧数（每次 1 帧）。
+        self.drift_dup = 0
         self.underruns = 0
         self.resyncs = 0
         # ★ 2026-10-19：块里只差几个采样时"保持最后一个采样"（而不是补静音）的次数 ——
@@ -200,9 +215,27 @@ class JitterBuffer:
         #   一个播放端里可能同时混着**多台来源**，一台手机的音量不能去改整条路由的增益。
         #   所以"来源音量"按流来乘（由引擎在每次 apply_routes 里写），播放端只负责路由增益。
         self.source_gain = 1.0
+        # ★ 2.46.23：上一块输出的最后一帧，补偿漂移时重复它（0.02ms，听不出来）。
+        if _np is not None:
+            self._last_frame = _np.zeros(self.channels, dtype=_np.float32)
+        else:  # pragma: no cover
+            self._last_frame = [0.0] * self.channels
 
     # -- write side --------------------------------------------------------
     def write(
+        self,
+        samples,
+        ts_ns: int,
+        offset_ns: float = 0.0,
+        discontinuity: bool = False,
+        seq: int | None = None,
+        count_late: bool = True,
+    ) -> None:
+        """Queue samples (thread-safe wrapper; see `_write`)."""
+        with self._lock:
+            self._write(samples, ts_ns, offset_ns, discontinuity, seq, count_late)
+
+    def _write(
         self,
         samples,
         ts_ns: int,
@@ -288,6 +321,11 @@ class JitterBuffer:
 
     # -- read side ---------------------------------------------------------
     def read(self, frames: int):
+        """Return exactly `frames` frames (thread-safe wrapper; see `_read`)."""
+        with self._lock:
+            return self._read(frames)
+
+    def _read(self, frames: int):
         """Return exactly `frames` frames for the current local time, padding with
         silence until the stream has accumulated `target_frames` of pre-roll.
 
@@ -334,16 +372,19 @@ class JitterBuffer:
         if self._play_at > now + target_ns + 5_000_000 or self._play_at < now - target_ns - 100_000_000:
             self._play_at = now - target_ns
             self.resyncs += 1
-        # Latency trim: if the ring holds much more than the target, skip the oldest
-        # frames (a block-sized step per read) so the delay converges back down.
-        trim_above = self.target_frames + _ms_to_frames(JITTER_TRIM_SLACK_MS)
-        if self._count > trim_above:
-            drop = min(self._count - self.target_frames, _ms_to_frames(JITTER_TRIM_STEP_MS))
-            drop = max(drop, 0)
-            if drop:
-                self._head = (self._head + drop) % self.capacity
-                self._count -= drop
-                self.trimmed += drop
+        # ★ 2.46.23：漂移校正改成"单样本"级别。
+        #   缓冲比目标深：稳态时每块只丢 1 帧（0.02ms，听不出来），积压明显时
+        #   每次最多丢 1ms —— 而不是以前一次丢 10ms（听感上是一声"咔"）。
+        #   缓冲比目标浅：每块补 1 帧（重复上一帧），抵消"对方钟比我们慢"的漂移。
+        #   只在能完整取满一块时补：take < frames 本身就是网络缺口，走下面的保持/静音。
+        slack = _ms_to_frames(JITTER_TRIM_SLACK_MS)
+        excess = self._count - self.target_frames
+        if excess > slack:
+            drop = 1 if excess <= slack + _ms_to_frames(JITTER_TRIM_STEP_MS) else _ms_to_frames(JITTER_TRIM_STEP_MS)
+            drop = max(1, min(drop, excess - slack))
+            self._head = (self._head + drop) % self.capacity
+            self._count -= drop
+            self.trimmed += drop
         # Everything in the ring that is due by the time this block finishes playing,
         # capped at one block. Taking the deficit into account here is what makes the
         # loop self-correcting: a short fall behind is made up on the next block
@@ -354,19 +395,26 @@ class JitterBuffer:
             due_ns = horizon - self._play_at
             if due_ns > 0:
                 take = min(frames, self._count, int(due_ns // step_ns) + 1)
-        if take > 0:
+        dup = 1 if (self._primed and take >= frames
+                    and self._count < self.target_frames - slack) else 0
+        consume = take - dup
+        if consume > 0:
             if _np is not None:
-                first = min(take, self.capacity - self._head)
-                out[:first] = self._buf[self._head : self._head + first]
-                if first < take:
-                    out[first:take] = self._buf[: take - first]
+                first = min(consume, self.capacity - self._head)
+                out[dup : dup + first] = self._buf[self._head : self._head + first]
+                if first < consume:
+                    out[dup + first : dup + consume] = self._buf[: consume - first]
             else:  # pragma: no cover
-                for i in range(take):
+                for i in range(consume):
                     src = ((self._head + i) % self.capacity) * self.channels
-                    out[i * self.channels : (i + 1) * self.channels] = self._buf[src : src + self.channels]
-            self._head = (self._head + take) % self.capacity
-            self._count -= take
-            self.samples_played += take
+                    out[(dup + i) * self.channels : (dup + i + 1) * self.channels] = self._buf[src : src + self.channels]
+            self._head = (self._head + consume) % self.capacity
+            self._count -= consume
+            self.samples_played += consume
+        if dup:
+            # 重复上一块的最后一帧：只多 1/48000 秒，不改变听感，但把缓冲救回来 1 帧。
+            out[:dup] = self._last_frame
+            self.drift_dup += dup
         if take < frames and now - self.last_packet_ns < JITTER_IDLE_NS:
             # ★ 2026-10-19：小缺口保持最后一个采样（不补静音）——见文件上面 JITTER_HOLD_MS 那段。
             #   只有"这一包真的到了、只是晚了几毫秒"（last_packet_ns 在 idle 窗口内）才这么做；
@@ -377,7 +425,12 @@ class JitterBuffer:
                 self.held_gaps += 1
             else:
                 self.underruns += 1
-        self._play_at = max(self._play_at + take * step_ns, now - target_ns)
+        if _np is not None:
+            self._last_frame = out[frames - 1].copy()
+        else:  # pragma: no cover
+            base = (frames - 1) * self.channels
+            self._last_frame = list(out[base : base + self.channels])
+        self._play_at = max(self._play_at + consume * step_ns, now - target_ns)
         self.max_depth_ms = max(self.max_depth_ms, self.depth_ms())
         # 自适应按"块"算比率：欠载次数 / 本秒读块数，和晚到包的比率同一量纲。
         self._reads += 1
@@ -515,6 +568,8 @@ class JitterBuffer:
             "late": self.dropped_late,
             "overflow": self.dropped_overflow,
             "trimmed": self.trimmed,
+            # ★ 2.46.23：为抵消两端时钟漂移而重复的帧数（每次 1 帧，听不出来）。
+            "drift_dup": self.drift_dup,
             "resyncs": self.resyncs,
             # ★ 2026-11-04（Q1）：给面板/诊断一个"比率"，用户不必自己拿 597844 去除
             #   5960 秒。分母分别是累计包数和累计读块数，与分子同量纲。
@@ -529,6 +584,32 @@ class JitterBuffer:
 # Decoder (raw PCM, optionally Opus)
 # --------------------------------------------------------------------------
 
+class _OpusStreamDecoder:
+    """★ 2.46.23：Opus 解码器的流式包装。
+
+    调用它就等于解码一包；另外暴露 FEC/PLC 两个补包入口，供接收端在缺包时
+    把丢失的那几帧补回来（以前是直接补静音，波形被硬切，听感是"断一下"）。
+    """
+
+    def __init__(self, channels: int = CHANNELS) -> None:
+        from ..audio.opus import OpusDecoder
+
+        self._decoder = OpusDecoder(channels=channels)
+
+    def __call__(self, payload):
+        return self._decoder.decode(payload)
+
+    @property
+    def last_frames(self) -> int:
+        return self._decoder.last_frames
+
+    def recover(self, payload):
+        return self._decoder.recover(payload)
+
+    def conceal(self, frames=None):
+        return self._decoder.conceal(frames)
+
+
 def make_decoder(codec: int, channels: int = CHANNELS):
     """Return callable(payload) -> interleaved float32 samples, or None if unsupported."""
     if codec == CODEC_PCM_S16:
@@ -537,11 +618,10 @@ def make_decoder(codec: int, channels: int = CHANNELS):
         return lambda payload: proto.decode_pcm_f32(payload)
     if codec == CODEC_OPUS:
         try:
-            from ..audio.opus import OpusDecoder
+            from ..audio.opus import OpusDecoder  # noqa: F401 - 确认依赖可用
         except ImportError:
             return None
-        dec = OpusDecoder(channels=channels)
-        return dec.decode
+        return _OpusStreamDecoder(channels=channels)
     return None
 
 
@@ -656,6 +736,9 @@ class Receiver:
         self.handle_errors = 0
         self.bytes_received = 0
         self.last_error = ""
+        # ★ 2.46.15：广播口单独绑定时的失败原因。广播绑不上只影响广播，
+        #   点对点必须继续工作；但不能再完全静默，面板/诊断要能看到。
+        self.broadcast_bind_error = ""
         self.mix_peak = 0.0
         self.mix_rms = 0.0
         self.control_messages: list[dict[str, Any]] = []
@@ -670,19 +753,30 @@ class Receiver:
     def start(self) -> None:
         self._sock = self._open_socket(self.port)
         # ★ 2.42.2（第 2 条）：广播端口独立绑定。绑不上只影响广播，点对点照旧。
+        self.broadcast_bind_error = ""
         if self.broadcast_port and self.broadcast_port != self.port:
             try:
                 self._broadcast_sock = self._open_socket(self.broadcast_port)
-            except OSError:
+            except OSError as exc:
                 self._broadcast_sock = None
+                # ★ 2.46.15：记录原因，但不抛 —— 广播失败不能拖垮点对点。
+                self.broadcast_bind_error = (
+                    "广播端口 %d 绑定失败：%s（广播收不到；点对点不受影响）"
+                    % (self.broadcast_port, exc))
         self._thread = threading.Thread(target=self._recv_loop, name="audiomixing-audio-rx", daemon=True)
         self._thread.start()
 
     def set_quality_profile(self, start_ms: float | None, min_ms: float | None,
                             max_ms: float | None) -> None:
-        """★ 2.42.3：换三档性能预算（只影响**新**建的流；已在收的流保持当前目标）。
+        """★ 2.42.3：换三档性能预算（影响**新**建的流的起点，也更新已在收的流的上下限）。
 
         面板显示"当前档位实际生效值"读的就是这里的三个数。
+
+        ★ 2026-11-29（审计第 9 轮）：原来只改 Receiver 上的三个默认值，已经在收的
+        流仍用建流时的 min/max —— 自动档因为"接收迟到/欠载"升到高音质后，
+        `_adapt` 最多只能涨到旧的 150ms 上限，"加深缓冲"实际没发生，症状依旧。
+        这里把上下限同步给现有缓冲（**不动它们当前的目标**，仍由每秒的自适应
+        平滑调整，避免一次切档就把缓冲砍掉 60ms 造成可听的跳变）。
         """
         try:
             self.jitter_start_ms = float(JITTER_START_MS if start_ms is None else start_ms)
@@ -690,6 +784,11 @@ class Receiver:
             self.jitter_max_ms = float(JITTER_MAX_MS if max_ms is None else max_ms)
         except (TypeError, ValueError):
             pass
+        with self._lock:
+            buffers = list(self.buffers.values())
+        for buf in buffers:
+            buf.jitter_min_ms = self.jitter_min_ms
+            buf.jitter_max_ms = self.jitter_max_ms
 
     def _open_socket(self, port: int) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -751,7 +850,17 @@ class Receiver:
             return
         # ★ 2026-11-04（Q2）接收准入。★ 2.42.2：按端口分开判 ——
         #   广播口只问「听广播」开关，点对点口只问具名路由，互不影响。
-        if not self._admitted(pkt, addr[0], channel):
+        # ★ 2026-11-29（审计第 2 轮）：准入回调来自引擎（会遍历路由表/注册表），
+        #   这一行原来不在 try 里 —— 回调里任何一个异常都会让**接收线程整个退出**，
+        #   之后所有对端都"连不上"，但界面只看到端口还在。异常时按拒收处理并计数，
+        #   音频接收线程必须活着。
+        try:
+            admitted = self._admitted(pkt, addr[0], channel)
+        except Exception as exc:
+            self.last_error = "admission %s: %s" % (type(exc).__name__, exc)
+            self.handle_errors += 1
+            admitted = False
+        if not admitted:
             if channel:
                 self.broadcast_packets_denied += 1
             else:
@@ -890,16 +999,18 @@ class Receiver:
         if decoder is None:
             self.packets_rejected += 1
             return
-        samples = decoder(pkt.payload) if pkt.payload else []
-        # 用 len 判空，不用真值判断：numpy 数组的真值判断会抛异常，
-        # 那样每个包都会被当成坏包丢掉，症状是"这条编码完全没声音"。
-        if samples is None or len(samples) == 0:
-            return
-        offset = cs.offset_ns if cs.ready else 0.0
         if DEBUG_JITTER and self.packets_received % 40 == 0:
-            _jdbg("audio pkt node_id=%r cs=%r offset_ms=%.3f" % (info.node_id, cs.name, offset / 1e6))
-        buf = self.buffers[ssrc]
+            _jdbg("audio pkt node_id=%r cs=%r offset_ms=%.3f" % (info.node_id, cs.name,
+                                                                  (cs.offset_ns if cs.ready else 0.0) / 1e6))
+        buf = self.buffers.get(ssrc)
+        if buf is None:
+            self.packets_rejected += 1
+            return
+        # ★ 2.46.23：先做序列表账，再补洞、再解码。
+        #   以前先解码后记账，缺包时没有任何"补"的动作，抖动缓冲只能补静音；
+        #   现在缺包会先用下一包的 FEC 或 PLC 把丢失的那几帧补进缓冲。
         duplicate = False
+        gap = 0
         with self._lock:
             info.packets += 1
             info.bytes += len(pkt.payload)
@@ -917,7 +1028,8 @@ class Receiver:
                     pass
                 else:
                     if delta > 1:
-                        info.lost += delta - 1
+                        gap = delta - 1
+                        info.lost += gap
                     info.last_seq = pkt.seq
             else:
                 info.last_seq = pkt.seq
@@ -925,8 +1037,54 @@ class Receiver:
             return
         # ★ 2026-11-04（Q1）：时钟没锁定时 offset=0，包时间戳不在本机时间轴上，
         #   此时"晚到"没有意义（现场因此把 99.99% 的包都算成晚到）。只在 ready 时计数。
+        offset = cs.offset_ns if cs.ready else 0.0
+        # 只补短缺口：大缺口多半是发送端重启/长时间断流，补出来的是几帧旧声音，反而更糟。
+        if 0 < gap <= MAX_CONCEAL_PACKETS and pkt.codec == CODEC_OPUS and pkt.payload:
+            try:
+                self._conceal_gap(decoder, buf, pkt, gap, offset)
+            except Exception as exc:
+                if DEBUG_JITTER:
+                    _jdbg("conceal failed: %s" % exc)
+        samples = decoder(pkt.payload) if pkt.payload else []
+        # 用 len 判空，不用真值判断：numpy 数组的真值判断会抛异常，
+        # 那样每个包都会被当成坏包丢掉，症状是"这条编码完全没声音"。
+        if samples is None or len(samples) == 0:
+            return
         buf.write(samples, pkt.ts_ns, offset, bool(pkt.flags & FLAG_DISCONTINUITY),
                   pkt.seq, count_late=cs.ready)
+
+    def _conceal_gap(self, decoder, buf, pkt, gap: int, offset: float) -> None:
+        """★ 2.46.23：把丢掉的 1~MAX_CONCEAL_PACKETS 包用 FEC/PLC 补回缓冲。
+
+        * 只丢一包：用**下一包**里的 in-band FEC 恢复那一帧（最接近原声）；
+        * 连丢几包：用解码器 PLC 逐包外推（Opus 按上一帧的基频/谱包络延续，
+          短缺口几乎听不出来，比补静音的"硬切"自然得多）。
+        补进来的块按时间顺序排在真包前面；时间戳只用来锚定，`count_late=False`
+        避免把补出来的样本算成"晚到包"去撑大缓冲。
+        """
+        frames = int(getattr(decoder, "last_frames", 0) or PCM_FRAMES_PER_PACKET)
+        if frames <= 0:
+            return
+        step_ns = 1_000_000_000 // SAMPLE_RATE
+        if gap == 1:
+            recover = getattr(decoder, "recover", None)
+            if recover is not None:
+                recovered = recover(pkt.payload)
+                n = (len(recovered) // CHANNELS) if recovered else 0
+                if n > 0:
+                    buf.write(recovered, int(pkt.ts_ns) - n * step_ns, offset,
+                              False, None, count_late=False)
+                    return
+        # PLC 兜底（FEC 恢复失败 / 连丢多包）：从最早的那一包开始排到真包之前。
+        blocks = max(1, min(int(gap), MAX_CONCEAL_PACKETS))
+        lead_ns = blocks * frames * step_ns
+        for i in range(blocks):
+            plc = decoder.conceal(frames)
+            n = (len(plc) // CHANNELS) if plc else 0
+            if n <= 0:
+                return
+            buf.write(plc, int(pkt.ts_ns) - lead_ns + i * n * step_ns, offset,
+                      False, None, count_late=False)
 
     # ★ 2026-11-04（Q1）：时钟同步样本被记在「地址」名下，而音频流按「node_id」找它。
     #   用户现场的 `clocks` 就是两条：node_id 那条 samples=0，IP 那条 samples=8752、
@@ -969,7 +1127,13 @@ class Receiver:
                 buf.route_ids = ids
             if info is not None and ids:
                 info.route_id = ",".join(sorted(ids))
-            self._owners.setdefault(ssrc, info.node_id if info is not None else "")
+            if info is not None:
+                self._owners.setdefault(ssrc, info.node_id)
+                # ★ 2026-11-29（审计第 2 轮）：流刚被认领时再判一次"它是不是同一路的重启"。
+                #   首包到达时引擎可能还没算出路由（自动收听要等一拍），那一刻不能凭
+                #   "没有路由"删别人的流；等 assign_routes 真正挂上路由后，原来那一路
+                #   才该被回收，否则同一段声音会被混两遍（听感是发闷/加重）。
+                self._evict_superseded(ssrc)
 
     def _evict_superseded(self, ssrc: int) -> None:
         """Drop older buffers that are really this sender's same route, restarted.
@@ -985,13 +1149,21 @@ class Receiver:
         if buf is None or not owner:
             return
         mine = set(buf.route_ids)
+        if not mine:
+            # ★ 2026-11-29（审计第 2 轮）：这条新流还没有任何本地播放端认领它
+            #   （引擎的路由还没到、或本机根本没在听这一路）。此时**绝不能**
+            #   按"同一台对端"去删别的流 —— 同一台手机/电脑可以同时有
+            #   "广播"和"点对点"多条 ssrc，正在播的那条会被一条没人听的新流
+            #   误删，听感就是声音突然断掉、过几秒才回来。没有认领信息 = 不知道
+            #   它顶替谁，宁可不删；真正的重复由 assign_routes 之后的轮次处理。
+            return
         for other in [s for s in self.buffers if s != ssrc]:
             if self._owners.get(other) != owner:
                 continue
             other_buf = self.buffers.get(other)
             if other_buf is None:
                 continue
-            if mine and other_buf.route_ids and not (mine & other_buf.route_ids):
+            if other_buf.route_ids and not (mine & other_buf.route_ids):
                 continue  # a different route from the same sender: both are wanted
             self.streams.pop(other, None)
             self.buffers.pop(other, None)
@@ -1183,6 +1355,9 @@ class Receiver:
         return {
             "port": self.port,
             "broadcast_port": self.broadcast_port,
+            # ★ 2.46.15：广播口到底有没有绑上；失败原因也一并给面板/诊断。
+            "broadcast_ready": self._broadcast_sock is not None,
+            "broadcast_bind_error": self.broadcast_bind_error,
             "packets_received": self.packets_received,
             "packets_rejected": self.packets_rejected,
             "packets_denied": self.packets_denied,

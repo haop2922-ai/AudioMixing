@@ -941,27 +941,14 @@ html:not(.fullui) .card .body { padding-top: 6px; }
            简洁档只加这一颗开关 —— 设置入口与其它诊断内容仍然不回到简洁档。 -->
       <button class="tiny" id="topLaunchBtn" onclick="toggleLaunchAtLogin()"
               title="登录 Windows 后自动在后台启动（不弹面板）">开机自启动：—</button>
-      <!-- ★ 2.42.3（第 3 条）：三档性能预算，简洁档也必须看得见。
-           老机器选流畅、一般选均衡、机器够好选高音质；两端不一致按较低那档协商。 -->
-      <span class="tiny" id="qSeg" style="display:inline-flex;gap:2px;align-items:center">
+      <!-- ★ 2.46.14：PC 端只显示当前音质，不摆任何需要用户点的档位按钮。
+           自动判定在引擎里跑；手机网页听众的格式也在旁边只读显示。 -->
+      <span class="tiny" id="qSeg" style="display:inline-flex;gap:6px;align-items:center">
         <span class="mini" style="opacity:.7">音质</span>
-        <button class="tiny" data-q="smooth" onclick="setQualityPreset('smooth')"
-                title="老机器/低配机器：CPU 最低，偶尔抖动时宁可音质一般也不卡">流畅</button>
-        <button class="tiny" data-q="balanced" onclick="setQualityPreset('balanced')"
-                title="默认档：等同之前的听感，大多数机器用这个">均衡</button>
-        <button class="tiny" data-q="high" onclick="setQualityPreset('high')"
-                title="机器够好：更高码率/编码复杂度/重采样质量与更深缓冲，CPU 会上去">高音质</button>
-        <span class="mini" id="qNow" style="opacity:.75"></span>
+        <span class="mini" id="qNow" style="opacity:.85"></span>
       </span>
-      <!-- ★ 2.46.12：手机网页版听众的三个带宽档位（App 听众固定 48kHz 立体声）。 -->
-      <span class="tiny" id="qlSeg" style="display:inline-flex;gap:2px;align-items:center">
-        <span class="mini" style="opacity:.7" title="手机网页版听众（扫码/浏览器）的带宽档位；App 听众固定 48kHz 立体声">听众</span>
-        <button class="tiny" data-ql="saver" onclick="setListenQuality('saver')"
-                title="24kHz 单声道，约 47KB/s：游戏听脚步、弱 Wi-Fi、长时间使用">省电</button>
-        <button class="tiny" data-ql="balanced" onclick="setListenQuality('balanced')"
-                title="48kHz 单声道，约 94KB/s（默认）：视频、会议、日常">均衡</button>
-        <button class="tiny" data-ql="quality" onclick="setListenQuality('quality')"
-                title="48kHz 立体声，约 188KB/s：听歌、信号好的 Wi-Fi">音质</button>
+      <span class="tiny" id="qlSeg" style="display:inline-flex;gap:6px;align-items:center">
+        <span class="mini" style="opacity:.7" title="手机网页版听众的当前格式；App 听众固定 48kHz 立体声">听众</span>
         <span class="mini" id="qlNow" style="opacity:.75"></span>
       </span>
       <!-- ★ v2.27（用户新 UI 需求）：把散落的维护按钮收进「设置」；标签行只留
@@ -1031,6 +1018,11 @@ html:not(.fullui) .card .body { padding-top: 6px; }
              用户原话："电脑端的路由可以效仿手机端，也不要拖动了，都改成对设备的按键。"
              所以路由的入口是这里的两个按钮，不再是拖拽区。 -->
         <div class="dvtitle">局域网里的设备</div>
+        <!-- ★ 2.46.21：电脑「静音送音」—— 和手机静音档同义：本机不响，远端照常收。 -->
+        <label class="chk" style="margin:0 0 10px;display:inline-flex">
+          <input type="checkbox" id="sendMuted" onchange="saveSendMuted()">
+          静音送音（本机不响，远端照常收）
+        </label>
         <div id="deviceCards"></div>
 
         <!-- ★ 2026-10-16 用户（图5）：「这个路由不需要了，我们已经有卡片显示当前状态了」——
@@ -1093,6 +1085,8 @@ html:not(.fullui) .card .body { padding-top: 6px; }
         <div class="note" style="margin-top:10px">
           点「打开」后，<b>手机就把它当成一个蓝牙音箱</b>（手机上会出现这个电脑的名字，选中它即可）。
           手机蓝牙设置里确认 <b>「媒体音频」</b> 已打开；声音会由 <b>Windows 直接播到默认输出</b>，本机不需要再加音源。
+          已经打开的那张卡，这颗按钮会变成 <b>「重启」</b>：手机断链后自己连回来、声音从哪个 Windows
+          播放设备出来不是你所要的那一路时点它（等价于断开再重连，让蓝牙重新协商），不用去 Windows 设置里翻。
           要把手机声音<b>转发到别的设备/频道</b>，才到 <b>「频道（局域网广播）→ 音源」</b> 选中
           <code>麦克风 (&lt;手机名&gt; A2DP SNK)</code> 并勾「广播我的声音」；「本机广播监听」会让本机再放一遍，和系统播放重复，慎用。<br>
           <span style="color:#8b97a8">蓝牙是点对点的：<b>一块适配器同时只能接一台手机</b>。要同时接多台，插多个 USB 蓝牙适配器，
@@ -1321,6 +1315,17 @@ html:not(.fullui) .card .body { padding-top: 6px; }
       <div class="body">
         <div class="fields" style="margin-top:0;padding-top:0;border:0">
           <div class="f grow"><label>节点名称</label><input type="text" id="setName"></div>
+        </div>
+        <!-- ★ 2.46.23：局域网里的其它设备要改设置/路由时必须带这个令牌（本机不需要）。
+             服务端只把令牌回给本机请求，所以局域网页面这里会显示空白。 -->
+        <div class="fields" style="align-items:flex-end">
+          <div class="f grow"><label title="同一 Wi-Fi 下的其它电脑/手机要修改设置或路由时需要它；在本机操作不需要。">局域网写操作令牌</label>
+            <input type="text" id="setLanToken" readonly placeholder="只有在本机上才显示" style="min-width:240px">
+          </div>
+          <button class="ghost" onclick="copyLanToken()" title="复制后到局域网设备的面板里粘贴">复制令牌</button>
+        </div>
+        <div class="hint" style="font-size:12px;opacity:.75;margin:-4px 0 8px">
+          只在运行本程序的电脑上显示；每次启动会换新。局域网设备第一次改设置时，面板会提示填入。
         </div>
         <div class="fields">
           <div class="f"><label>抖动缓冲 (ms)</label><input type="number" id="setJitter" min="25" max="150" step="5" style="width:92px"></div>
@@ -2586,9 +2591,36 @@ const QQ = String.fromCharCode(34);  // 双引号，避免在单引号字符串�
    （浏览器解码后仍是合法的双引号 JS 字符串），这样单双引号都跑不出字符串。 */
 const jsArg = (v) => esc(JSON.stringify(v == null ? null : v));
 
-async function api(path, body){
+const AM_TOKEN_KEY = 'amLanToken';
+function amLanToken(){
+  try{ return localStorage.getItem(AM_TOKEN_KEY) || ''; }catch(_){ return ''; }
+}
+
+/* ★ 2.46.23：局域网写操作令牌。本机请求服务端直接放行；其它设备第一次写会收到
+   403 + need_token，这里问一次、存进 localStorage，之后所有 POST 自动带上。
+   用 header 而不是 URL，免得令牌出现在日志/历史记录里。 */
+async function api(path, body, _retried){
   const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {};
-  const r = await fetch(path, opt);
+  if(body){
+    const t = amLanToken();
+    if(t) opt.headers['X-AudioMixing-Token'] = t;
+  }
+  /* ★ 2026-11-29（审计第 8 轮）：fetch 没有超时。服务端某个处理线程卡住
+     （例如蓝牙枚举、诊断包）时，refreshAll 的 `inFlight` 会永远保持 true，
+     整个面板从此不再刷新 —— 用户只看到数字冻住，也没有报错。
+     统一 8 秒超时，超时按普通错误抛给调用方，finally 里复位 inFlight。 */
+  const ctrl = new AbortController();
+  opt.signal = ctrl.signal;
+  const timer = setTimeout(() => { try{ ctrl.abort(); }catch(_){} }, 8000);
+  let r;
+  try{
+    r = await fetch(path, opt);
+  }catch(e){
+    if(e && e.name === 'AbortError') throw new Error('请求超时（8 秒）：' + path);
+    throw e;
+  }finally{
+    clearTimeout(timer);
+  }
   const t = await r.text();
   let j = {}; try { j = JSON.parse(t); } catch(e) { j = {error:t}; }
   if(!r.ok){
@@ -2596,6 +2628,15 @@ async function api(path, body){
     // 挂在 error 上带给调用方，页面才能给出"移除这些名字"这种具体动作。
     const err = new Error(j.error || ('HTTP '+r.status));
     err.body = j;
+    if(body && !_retried && r.status === 403 && j && j.need_token){
+      const entered = prompt('这个操作需要「局域网写操作令牌」。\n\n'
+        + '请在运行本程序的电脑上打开面板：设置 → 局域网写操作令牌，\n'
+        + '把那一串字符填到这里（只需一次，之后会记住）：', '');
+      if(entered && entered.trim()){
+        try{ localStorage.setItem(AM_TOKEN_KEY, entered.trim()); }catch(_){}
+        return api(path, body, true);
+      }
+    }
     throw err;
   }
   return j;
@@ -2608,6 +2649,23 @@ function toast(msg, kind){
   el.className = 'toast show' + (kind ? ' ' + kind : '');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.className = 'toast'; }, 3800);
+}
+
+/* ★ 2.46.23：复制局域网写操作令牌。局域网是 http，navigator.clipboard 在
+   非安全上下文里不可用，所以退回"选中 + execCommand('copy')"。 */
+function copyLanToken(){
+  const el = $('setLanToken');
+  if(!el || !el.value){ toast('这里拿不到令牌：请到运行本程序的电脑上查看', 'err'); return; }
+  try{
+    el.removeAttribute('readonly');
+    el.select();
+    el.setSelectionRange(0, el.value.length);
+    const ok = document.execCommand && document.execCommand('copy');
+    el.setAttribute('readonly', 'readonly');
+    toast(ok ? '令牌已复制' : '请手动选中并复制', ok ? 'ok' : 'err');
+  }catch(e){
+    toast('复制失败：' + e.message, 'err');
+  }
 }
 
 function nodeLabel(n){
@@ -3984,6 +4042,24 @@ async function toggleChannelSource(name){
      · 刷新频道那页的「音源」旁边的实时行（谁在发、有没有加进音源）；
      · 把两个开关的勾选状态跟服务端对齐。
    能力一个都没丢：手机本来就在设备卡片里，也在「频道 → 音源」的下拉里。 */
+async function loadSendMuted(){
+  try{
+    const c = await api('/api/config');
+    const el = $('sendMuted');
+    if(el) el.checked = !!(c.config && c.config.send_muted);
+  }catch(e){ /* config is optional */ }
+}
+async function saveSendMuted(){
+  const el = $('sendMuted');
+  if(!el) return;
+  try{
+    await api('/api/settings', {send_muted: !!el.checked});
+    toast(el.checked ? '静音送音：本机不响，远端照常收' : '已恢复本机外放', 'ok');
+  }catch(e){
+    toast('保存失败：' + (e.message || e), 'err');
+    loadSendMuted();
+  }
+}
 async function loadNetMics(){
   const lines = [$('netMicLine')].filter(Boolean);
   try{
@@ -4418,8 +4494,11 @@ function btCardHtml(d, i){
         <div class="dvlevel"><span class="lbl">信号</span>
           <span class="dvbar">${levelSegs(btBar)}</span><span class="num">${esc(barText)}</span></div>
         <div class="dvacts">
-          <button class="tiny ${openOk ? 'primary' : ''}" onclick="btOpen(${i})"
-                  title="打开：电脑这边长期放行这台手机的声音，接收端常驻；按下时会主动尝试连接这台手机一次（复用现有连接链路），之后手机自己连上来就出声，断开后继续等下一次，重启后仍生效。">打开</button>
+          ${alwaysOn
+            ? `<button class="tiny ${openOk ? 'primary' : ''}" onclick="btRestart(${i})"
+                  title="重启：关掉再重新打开这台手机的接收端。手机断链后自己连回来、声音从哪个 Windows 播放设备出来不对时点这里，等价于「断开再重连」，会重建连接对象并重新协商。">重启</button>`
+            : `<button class="tiny ${openOk ? 'primary' : ''}" onclick="btOpen(${i})"
+                  title="打开：电脑这边长期放行这台手机的声音，接收端常驻；按下时会主动尝试连接这台手机一次（复用现有连接链路），之后手机自己连上来就出声，断开后继续等下一次，重启后仍生效。">打开</button>`}
           <button class="tiny ${alwaysOn || d.link === 'connected' ? 'danger' : 'ghost'}" onclick="btClose(${i})"
                   title="关闭：真正断开这台手机并停掉常驻接收端，同时从「打开」的持久名单里移除。">关闭</button>
           <button class="tiny ghost" onclick="btHide(${i})" title="不再显示（只清本程序的显示记录，不会删掉 Windows 里的配对，也不动接收端）">隐藏</button>
@@ -4454,6 +4533,35 @@ async function btOpen(index){
     }
   }catch(e){ toast('打开失败：' + e.message, 'err'); }
   setTimeout(() => { btRefreshOne(d.id, btDevices.length).catch(() => {}); }, 1200);
+}
+
+/* ══ ★ 2.46.13：已「打开」的卡片，第一颗按钮变成「重启」══
+   用户真机：手机蓝牙断链一段时间、电脑这边一直保持「打开」，手机自己连回来以后，
+   Windows 播放设备会变成不是他要的那一路；手动「断开再重连」100% 恢复。
+   根因在常驻助手的 WinRT AudioPlaybackConnection：手机断开时它不一定离开 Opened
+   （helper 只在连续 3.5 秒非 Opened、或 Opened 满 20 分钟时才重建），于是回连沿用了
+   旧连接对象，底层媒体通路按另一次协商重建，表现就是通道变了。这里用「重启」把旧
+   助手停掉、重新 StartAsync + Open，等价于用户手动的断开再重连。
+   名单必须保留（重启不是关闭），所以服务端传 restart 而不是先 on:false 再 on:true。 */
+async function btRestart(index){
+  const d = btDevices[index];
+  if(!d) return;
+  btBusy(index, '正在重启接收端…');
+  try{
+    const r = await api('/api/bluetooth/always', {id: d.id, restart: true});
+    // 重启不动持久名单；服务端返回的 always 可能还没刷新，这里保持本地镜像。
+    if(btAlwaysList.indexOf(d.id) < 0) btAlwaysList.push(d.id);
+    if(r && r.ok !== false && !String(r.state || '').startsWith('always:error:')){
+      btOpenOk.add(d.id);
+      toast('已重启「' + d.name + '」：旧连接已断开，接收端重新挂上'
+            + (r.state ? ('（' + r.state + '）') : ''), 'ok');
+    } else {
+      btOpenOk.delete(d.id);
+      toast('「重启」已执行，但接收端这次没挂上：'
+            + (r.note || r.error || r.state || '未知原因'), 'err');
+    }
+  }catch(e){ toast('重启失败：' + e.message, 'err'); }
+  setTimeout(() => { btRefreshOne(d.id, btDevices.length).catch(() => {}); }, 1500);
 }
 
 async function btClose(index){
@@ -5619,59 +5727,35 @@ function renderTopLaunch(asc){
     : '当前没登记：点一下启用（默认注册表；详细档「设置」里可改成启动文件夹）';
 }
 
-/* ★ 2.42.3（第 3 条）：三档性能预算。显示「本机选的档」和「协商后实际生效的档」。 */
+/* ★ 2.46.13：音质默认自动。顶部只显示「自动 · 当前档」，手动三档在设置页兜底。 */
+/* ★ 2.46.14：PC 端只读显示当前音质，不给任何需要用户点的档位按钮。
+   自动判定在引擎里跑；这里只把结论写出来。 */
 function renderQualityPreset(q){
-  const seg = $('qSeg'); if(!seg) return;
-  const local = (q && q.local) || 'balanced';
-  seg.querySelectorAll('button[data-q]').forEach(b => {
-    b.classList.toggle('on', b.getAttribute('data-q') === local);
-  });
   const now = $('qNow');
+  if(!q){ if(now) now.textContent = ''; return; }
   if(now){
-    if(!q){ now.textContent = ''; return; }
-    const neg = !!q.negotiated;
-    // ★ 2.42.3：始终显示「实际生效值」，让用户能自己判断机器扛不扛得住。
-    now.textContent = (neg ? ('生效 ' + (q.effective_label || '') + '·') : '')
-      + '抖动 ' + q.jitter_min_ms + '–' + q.jitter_max_ms + 'ms · ' + q.frames_per_packet + ' 帧/包';
-    now.title = q.label + ' · ' + (neg ? ('对端档位更低，按较低档协商为 ' + (q.effective_label || '') + '；')
-      : '') + 'Opus 码率 ' + Math.round(q.opus_bitrate / 1000) + 'kbps，复杂度 '
-      + q.opus_complexity + '；重采样 ' + q.resample_zero_crossings + ' 过零（切档后重开音源完整生效）';
+    now.textContent = (q.effective_label || '') + (q.negotiated ? '（对端更低）' : '');
+    const s = q.auto_signals || {};
+    const bits = [];
+    if(typeof s.cpu_load === 'number') bits.push('CPU ' + Math.round(s.cpu_load * 100) + '%');
+    if(typeof s.out_loss_pct === 'number') bits.push('丢包 ' + s.out_loss_pct + '%');
+    now.title = q.auto
+      ? ('自动判定：' + (q.auto_reason || '') + (bits.length ? '（' + bits.join(' · ') + '）' : ''))
+      : ('当前由外部设置锁定为「' + (q.manual_label || '') + '」');
   }
-}
-async function setQualityPreset(name){
-  try{
-    await api('/api/settings', { quality_preset: name });
-    toast(name === 'smooth' ? '已切到流畅：CPU 占用最低'
-      : (name === 'high' ? '已切到高音质：音质优先，CPU 占用会上去'
-                         : '已切回均衡（默认）'), 'ok');
-    refreshAll();
-  }catch(e){ toast('切换档位失败：' + e.message, 'err'); }
 }
 
-/* ★ 2.46.12：手机网页版听众音质（省电 / 均衡 / 音质）。 */
-const LISTEN_Q_LABEL = {saver: '省电', balanced: '均衡', quality: '音质'};
+/* ★ 2.46.14：听众格式也只读显示；PC 端不再摆省电/均衡/音质三颗按钮。
+   要按当前网络临时改格式，去手机听众页上切。 */
 function renderListenQuality(q){
-  const seg = $('qlSeg'); if(!seg) return;
-  const local = (q && q.local) || 'balanced';
-  document.querySelectorAll('button[data-ql]').forEach(b => {
-    b.classList.toggle('on', b.getAttribute('data-ql') === local);
-  });
-  const f = (q && q.format) || {};
   const now = $('qlNow');
-  if(now){
-    now.textContent = f.rate
-      ? ((f.label || LISTEN_Q_LABEL[local] || '') + ' · ' + (f.rate / 1000) + 'kHz/'
-         + (f.channels === 2 ? '立体声' : '单声道') + ' · ' + f.kbps + 'KB/s')
-      : '';
-    now.title = '只影响浏览器听众；Android App 听众走 RTP，固定 48kHz 立体声';
-  }
-}
-async function setListenQuality(name){
-  try{
-    await api('/api/settings', { listen_quality: name });
-    toast('手机听众音质：' + (LISTEN_Q_LABEL[name] || name), 'ok');
-    refreshAll();
-  }catch(e){ toast('切换失败：' + e.message, 'err'); }
+  if(!now) return;
+  const f = (q && q.format) || {};
+  now.textContent = f.rate
+    ? ((f.rate / 1000) + 'kHz/' + (f.channels === 2 ? '立体声' : '单声道')
+       + ' · ' + f.kbps + 'KB/s')
+    : '';
+  now.title = '只影响手机网页版听众；App 听众固定 48kHz 立体声';
 }
 
 /* ★ 2.46.4：点对点链路（自动 / 有线优先 / Wi-Fi 优先） */
@@ -5819,6 +5903,7 @@ async function refreshAll(){
       api('/api/config').then(c => {
         const cfg = c.config || {};
         $('setName').value = cfg.name || '';
+        if($('setLanToken')) $('setLanToken').value = c.access_token || '';
         $('setJitter').value = cfg.jitter_ms || 55;
         $('setCodec').value = cfg.codec || 'pcm_s16';
         // 静音档乘数固定为 last_nonzero（跟随手机音量），设置页只显示生效值，没有可写控件。
@@ -6016,6 +6101,7 @@ relInitEvents();
 
 refreshAll();
 loadNetMics();
+loadSendMuted();
 /* ★ 2026-11-01 用户：「手机修改音量电脑同步需要 5 秒」。
    这里原来（2026-10-21 那版写错了地方，改成了监控页）一直是 2500ms —— 对端（手机）
    真的把新音量送过来只要几十毫秒，可本面板要等下一轮才重画，加上滑杆 200ms 防抖，

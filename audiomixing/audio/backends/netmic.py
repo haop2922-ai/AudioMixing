@@ -40,11 +40,10 @@ IDLE_FORGET_S = 900.0
 # A cushion of audio before playback starts. Ordinary LAN jitter (a POST occasionally
 # taking longer than the 20 ms of audio it carries) is absorbed here instead of being
 # heard; without it every late packet is a hole in the sound.
-# Default cushion. Android coalesces timers, so a phone often sends in bursts rather
-# than every 20 ms; 60 ms could not absorb that and the sound kept fading out. It is a
-# setting because the right answer is a trade-off: more cushion means fewer dropouts and
-# more delay (see jitter_ms in the panel).
-DEFAULT_JITTER_MS = 150
+# 50 ms 是"新手机 20ms 一块"的默认值：够吸收一块的抖动，又不会像 150ms 那样白送延迟。
+# 老手机如果仍然发 100ms 一块，push() 会按实际块长把这个值临时抬高（见 cushion_frames）。
+DEFAULT_JITTER_MS = 50
+MAX_CUSHION_MS = 150
 JITTER_FRAMES = int(SAMPLE_RATE * DEFAULT_JITTER_MS / 1000.0)
 
 
@@ -53,14 +52,17 @@ def set_jitter_ms(ms: int) -> None:
     global JITTER_FRAMES
     ms = max(20, min(600, int(ms or DEFAULT_JITTER_MS)))
     JITTER_FRAMES = int(SAMPLE_RATE * ms / 1000.0)
+    with _LOCK:
+        for mic in MICS.values():
+            mic.cushion_frames = max(mic.cushion_frames, JITTER_FRAMES)
 # A real pause (no data at all) re-arms the cushion, so speech does not resume mid-stream.
 RESYNC_AFTER_S = 0.5
 # Never hold more than this: a listener wants to be current, and a big backlog is felt as
-# delay. 250 ms is far above the jitter we actually see.
-MAX_QUEUED_FRAMES = int(SAMPLE_RATE * 0.40)
+# delay. 200 ms is far above the jitter we actually see, and bounds worst-case latency.
+MAX_QUEUED_FRAMES = int(SAMPLE_RATE * 0.20)
 # Trimming only down to a low watermark: trimming to exactly the cap means the next tiny
 # drift trims again, and every trim is a click.
-TRIM_TO_FRAMES = int(SAMPLE_RATE * 0.20)
+TRIM_TO_FRAMES = int(SAMPLE_RATE * 0.10)
 # On an underrun the tail is faded out over this many blocks (~50 ms), not repeated
 # verbatim. Repeating a block unchanged puts a step in the waveform at the block rate,
 # which is heard as a 100 Hz buzz - the "electronic" sound this was reported as.
@@ -185,6 +187,14 @@ class NetMic:
         # Per-phone volume, so one loud phone can be tamed without touching the rest.
         self.gain = 1.0
         self._primed = False
+        # 这一台自己的预填充深度（引擎采样率下的帧数）。新手机 20ms 一块 → 50ms；
+        # 老手机仍是 100ms 一块时，push() 会按实际块长抬高，避免每块末尾都饿死。
+        self.cushion_frames = JITTER_FRAMES
+        # ★ 2.46.18：按实际到达间隔自适应。p95 间隔明显超过当前缓冲就涨，
+        #   连续干净 10 秒再每次收 10ms，最低回 DEFAULT_JITTER_MS。
+        self._last_cushion_check = 0.0
+        self._cushion_clean_s = 0
+        self._last_cushion_underruns = 0
         self._last_out = None
         self.underruns = 0
         self.starved = 0
@@ -209,6 +219,10 @@ class NetMic:
             self._resampler = Resampler(self.device_rate, SAMPLE_RATE, 1)
             self._mono.clear()
             self._queued = 0
+            self._primed = False
+            self.cushion_frames = JITTER_FRAMES
+            self._cushion_clean_s = 0
+            self._last_cushion_check = 0.0
 
     # -- from the network --------------------------------------------------
     def push(self, pcm16: bytes) -> int:
@@ -247,6 +261,13 @@ class NetMic:
             self._last_push_at = now_at
             self._last_size = len(pcm16)
             self.last_push = time.monotonic()
+            # 块长决定最低预填充：20ms 块用 50ms 够；老手机 100ms 块必须抬到 ~150ms，
+            # 否则每块播到末尾都会饿一次。只涨不落，避免在两种块长之间来回抖。
+            block_ms = len(samples) * 1000.0 / max(1, self.device_rate)
+            need_ms = min(MAX_CUSHION_MS, max(DEFAULT_JITTER_MS, block_ms * 1.5))
+            need_frames = int(SAMPLE_RATE * need_ms / 1000.0)
+            if need_frames > self.cushion_frames:
+                self.cushion_frames = need_frames
             block = floats
             if self._resampler.enabled:
                 block = array("f", self._resampler.process(floats))
@@ -255,14 +276,54 @@ class NetMic:
             self._lock.notify_all()
             excess = self._queued - MAX_QUEUED_FRAMES
             if excess > 0:
-                excess = self._queued - TRIM_TO_FRAMES
+                # 修剪目标不能低于这一台自己的预填充，否则老手机 100ms 块被剪到
+                # 100ms < 150ms 缓冲后，take() 会重新判定"没攒够"，反而饿一次。
+                keep = max(TRIM_TO_FRAMES, self.cushion_frames)
+                excess = max(0, self._queued - keep)
                 # Drop the oldest: a listener wants to be current, not complete.
                 for _ in range(excess):
                     if self._mono:
                         self._mono.popleft()
                 self._queued = len(self._mono)
                 self.dropped_frames += excess
+            self._adapt_cushion(now_at)
         return len(samples)
+
+    def _adapt_cushion(self, now_at: float) -> None:
+        """按最近到达间隔的 p95 调预填充（调用方已持有 self._lock）。
+
+        只在有明显证据时涨：p95 间隔超过当前缓冲的 80%，就涨到 `p95 + 15ms`，
+        上限 150ms；连续 10 秒 p95 低于当前缓冲的 55% 且没有新的欠载，才每次收
+        10ms，最低回到 50ms。这样干净局域网仍是 50ms，抖动链路才付更多延迟。
+        """
+        if now_at - self._last_cushion_check < 1.0:
+            return
+        self._last_cushion_check = now_at
+        if len(self._gap_times) < 5:
+            return
+        # 超过 500ms 的"间隔"是手机停发/切后台，不是网络抖动；拿它调缓冲会把
+        # 一次暂停永久变成 150ms 延迟。只统计真正连续送声时的到达间隔。
+        recent = sorted(g for g in self._gap_times if 0.0 < g <= 500.0)
+        if len(recent) < 5:
+            return
+        p95 = recent[min(len(recent) - 1, int(len(recent) * 0.95))]
+        cushion_ms = self.cushion_frames * 1000.0 / SAMPLE_RATE
+        underruns = self.underruns - self._last_cushion_underruns
+        self._last_cushion_underruns = self.underruns
+        if p95 > cushion_ms * 0.8:
+            need_ms = min(MAX_CUSHION_MS, max(DEFAULT_JITTER_MS, p95 + 15.0))
+            if need_ms > cushion_ms + 1.0:
+                self.cushion_frames = int(SAMPLE_RATE * need_ms / 1000.0)
+                self._cushion_clean_s = 0
+            return
+        if p95 < cushion_ms * 0.55 and underruns == 0:
+            self._cushion_clean_s += 1
+            if self._cushion_clean_s >= 10 and cushion_ms > DEFAULT_JITTER_MS + 1:
+                self.cushion_frames = int(
+                    SAMPLE_RATE * max(DEFAULT_JITTER_MS, cushion_ms - 10.0) / 1000.0)
+                self._cushion_clean_s = 0
+        else:
+            self._cushion_clean_s = 0
 
     # -- AudioSource contract ---------------------------------------------
     def start(self) -> None:
@@ -291,7 +352,7 @@ class NetMic:
             if (time.monotonic() - self.last_push) > RESYNC_AFTER_S:
                 self._primed = False
             if not self._primed:
-                if len(self._mono) < JITTER_FRAMES:
+                if len(self._mono) < self.cushion_frames:
                     self.starved += 1
                     return [0.0] * frames
                 self._primed = True
@@ -330,7 +391,7 @@ class NetMic:
             if (time.monotonic() - self.last_push) > RESYNC_AFTER_S:
                 self._primed = False
             if not self._primed:
-                if len(self._mono) < JITTER_FRAMES:
+                if len(self._mono) < self.cushion_frames:
                     # Still filling the cushion: silence, but nothing was playing yet.
                     self.frames_emitted += FRAME_SAMPLES
                     return array("f", bytes(4 * FRAME_SAMPLES * CHANNELS))
@@ -395,6 +456,7 @@ class NetMic:
             "frames_emitted": self.frames_emitted,
             "dropped_frames": self.dropped_frames,
             "queued_frames": self._queued,
+            "cushion_ms": round(self.cushion_frames * 1000.0 / SAMPLE_RATE, 1),
             # Freshness, not queue depth: a healthy mic is drained as fast as it
             # arrives, so asking whether anything is queued reported a working phone
             # as silent.

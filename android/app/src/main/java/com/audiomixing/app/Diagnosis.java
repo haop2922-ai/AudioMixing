@@ -683,8 +683,13 @@ public final class Diagnosis {
                             .append(" · 缓冲 ").append(ss.bufferedMs).append("ms")
                             .append(" · 电平 ").append(percent(ss.peak))
                             .append(" · 我听它的音量 ")
-                            .append(String.format(Locale.US, "%.2f", e.peerRecvGain(ss.host)))
-                            .append(" · 最后一包 ").append(ss.ageMs).append("ms 前\n");
+                            .append(String.format(Locale.US, "%.2f", e.peerRecvGain(ss.host)));
+                    // ★ 2.31.13：缺包时 FEC 恢复 / PLC 外推的次数（0 说明链路干净或没走到补包分支）。
+                    if (ss.fec > 0 || ss.plc > 0) {
+                        sb.append(" · FEC 补 ").append(ss.fec)
+                                .append(" / PLC 补 ").append(ss.plc);
+                    }
+                    sb.append(" · 最后一包 ").append(ss.ageMs).append("ms 前\n");
                 }
             }
         }

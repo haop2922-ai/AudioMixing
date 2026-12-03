@@ -279,13 +279,14 @@ public final class Engine {
     /** ★ 2.42.2（第 2 条）：广播端口，和点对点 audioPort 必须分开。 */
     private volatile int broadcastPort = Proto.DEFAULT_BROADCAST_PORT;
     /**
-     * ★ 2.42.3：本机性能预算档位（smooth / balanced / high）。
+     * ★ 2.46.13：音质改为「跟随电脑」。
      *
-     * <p>手机端没有编码器（PCM16），档位主要落在两处：① 收听端抖动缓冲目标；
-     * ② 随信标公布给电脑，电脑按「两端较低那档」决定发多细的包、多大码率。
-     * 默认均衡 = 2.42.2 行为。
+     * <p>手机不再提供手动三档：电脑按 CPU / 丢包 / 接收卡顿自动判定后，把档位写进信标；
+     * 手机取所有在线电脑里最低的那一档，落到两路接收器的抖动缓冲目标上。
+     * 手机自己在信标里固定公布 high（= 不限制电脑），否则老默认 balanced 会把电脑的自动升档永远压住。
      */
-    private volatile String qualityPreset = "balanced";
+    private volatile String followQuality = "balanced";
+    private static final String ADVERTISED_QUALITY = "high";
     /** ★ 2.31.4：auto / wired / wireless；手机端默认 auto（有 USB 网络共享就优先）。 */
     private volatile String linkPreference = "auto";
     /**
@@ -359,8 +360,8 @@ public final class Engine {
             if (broadcastPort == audioPort) {
                 broadcastPort = audioPort + 1;
             }
-            // ★ 2.42.3：档位从设置里恢复（第一次装 = 均衡）。
-            qualityPreset = savedText("quality_preset", "balanced");
+            // ★ 2.46.13：档位不再从设置里恢复 —— 手机固定跟随电脑，启动先按均衡待机。
+            followQuality = "balanced";
             // ★ 2.31.4：点对点链路偏好（默认 auto：有 USB 网络共享就优先）。
             String lp = savedText("link_preference", "auto");
             linkPreference = ("wired".equals(lp) || "wireless".equals(lp)) ? lp : "auto";
@@ -387,8 +388,9 @@ public final class Engine {
                 d.setDiscoveryPort(configuredDiscoveryPort());
                 // ★ 2.42.2：信标里如实公布广播端口，电脑才知道往 47832 发。
                 d.setBroadcastPort(broadcastPort);
-                // ★ 2.42.3：档位也随信标公布（两端按较低那档协商）。
-                d.setQuality(qualityPreset);
+                // ★ 2.46.13：手机是跟随端，公布 high = 不限制电脑的自动升档；
+                //   手机自己按对端信标里的 quality 取较低档应用。
+                d.setQuality(ADVERTISED_QUALITY);
                 // ★ 2.31.4：把链路偏好交给发现层（USB/有线优先）。
                 d.setLinkPreference(linkPreference);
                 // ★ 2.31.5：手动添加的电脑每轮单播一份信标。
@@ -400,6 +402,14 @@ public final class Engine {
                         if (p != null) {
                             cache = p;
                         }
+                        // ★ 2.46.13：电脑的档位可能随自动判定变化，收到新信标就重新跟随。
+                        //   applyFollowedQuality 内部只在真的变了时才改接收器，不会每轮重建。
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                applyFollowedQuality();
+                            }
+                        });
                     }
 
                     @Override
@@ -421,6 +431,8 @@ public final class Engine {
                 discovery = d;
                 // 端口真被占时 Discovery 会换一个，接收端必须跟着它走，否则信标里公布的端口没人听。
                 audioPort = d.audioPort() > 0 ? d.audioPort() : Proto.DEFAULT_AUDIO_PORT;
+                // ★ 2.46.13：如果启动时已经有电脑在线（手动 IP 兜底/快速重连），先跟一次。
+                applyFollowedQuality();
             } catch (Throwable t) {
                 // Wi-Fi 没开、组播锁拿不到等等：记下来但不让界面挂掉。
                 Log.w(TAG, "启动自主发现失败", t);
@@ -435,6 +447,10 @@ public final class Engine {
 
     /** 停止所有传输并关掉发现。 */
     public void stop() {
+        AudioRecv p2pReceiver;
+        AudioRecv broadcastReceiver;
+        AudioSend activeSender;
+        Discovery activeDiscovery;
         synchronized (lock) {
             started = false;
             listenIds.clear();
@@ -447,26 +463,55 @@ public final class Engine {
             // ★ 第 2 档：服务销毁/退出 App 时一定要把媒体音量还回去（不能把用户手机留在哑的状态）。
             sendingActive = false;      // 先摘掉"真的在送"这个条件，否则 sync 会以为还在送、又压回去
             syncSilentVolume();
-            stopReceiver();
-            stopChannelReceiver();
-            stopSender();
-            // 采集停了就把投屏授权也放掉：一直攥着它，系统状态栏会一直挂着"正在投放"的提示。
-            releaseProjection();
+            // ★ 2026-11-29（审计第 7 轮）：接收器 / 发送器 / 发现层的 stop() 内部要 join
+            //   工作线程（最长 2.5s、1.5s、3s），而这些线程的监听回调又会来拿同一把 lock。
+            //   原来整段 stop 都在 synchronized(lock) 里 → 关闭时两边互等，主线程可能
+            //   一直卡到 ANR 阈值。现在锁内只"摘引用 + 改状态"，join 全部放到锁外。
+            p2pReceiver = receiver;
+            receiver = null;
+            broadcastReceiver = channelReceiver;
+            channelReceiver = null;
+            activeSender = sender;
+            sender = null;
+            statsCache = null;
             stopStatsThread();
             synchronized (peerLock) {
                 peerStats.clear();
             }
-            Discovery d = discovery;
+            activeDiscovery = discovery;
             discovery = null;
-            if (d != null) {
-                try {
-                    d.stop();
-                } catch (Throwable t) {
-                    Log.w(TAG, "停止发现失败", t);
-                }
-            }
             cache = Collections.emptyList();
-            statsCache = null;
+        }
+        if (p2pReceiver != null) {
+            try {
+                p2pReceiver.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "停止收听失败", t);
+            }
+        }
+        if (broadcastReceiver != null) {
+            try {
+                broadcastReceiver.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "停止广播接收失败", t);
+            }
+        }
+        releaseMediaSession();
+        if (activeSender != null) {
+            try {
+                activeSender.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "停止送声音失败", t);
+            }
+        }
+        // 采集停了就把投屏授权也放掉：一直攥着它，系统状态栏会一直挂着"正在投放"的提示。
+        releaseProjection();
+        if (activeDiscovery != null) {
+            try {
+                activeDiscovery.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "停止发现失败", t);
+            }
         }
     }
 
@@ -1656,19 +1701,19 @@ public final class Engine {
         }
     }
 
-    /** 手机端抖动缓冲目标：流畅 100ms / 均衡 120ms（=旧默认）/ 高音质 180ms。 */
+    /** 手机端抖动缓冲目标：流畅 55ms（20ms 包）/ 均衡 45ms（10ms 包）/ 高音质 60ms。 */
     private static int targetMsFor(String preset) {
         if ("smooth".equals(preset)) {
-            return 100;
+            return 55;
         }
         if ("high".equals(preset)) {
-            return 180;
+            return 60;
         }
         return AudioRecv.DEFAULT_TARGET_MS;
     }
 
-    public String qualityPreset() {
-        return qualityPreset;
+    public String followQuality() {
+        return followQuality;
     }
 
     /** ★ 2.31.4：auto / wired / wireless。 */
@@ -1846,18 +1891,30 @@ public final class Engine {
         return d == null ? 0 : d.beaconRounds();
     }
 
-    /** 当前协商生效的档位：本机与所有在线对端取最低那档（老对端按均衡）。 */
+    /** 当前跟随的档位：所有在线电脑里最低的那一档（没有电脑时均衡）。 */
     public String effectiveQuality() {
-        String eff = qualityPreset;
-        int rank = qualityRank(eff);
+        int rank = 99;
+        String eff = null;
         for (Discovery.Peer p : peers()) {
-            int r = qualityRank(p == null ? "" : p.quality);
+            if (p == null || !p.online() || !isComputerPeer(p)) {
+                continue;
+            }
+            int r = qualityRank(p.quality);
             if (r < rank) {
                 rank = r;
                 eff = qualityName(r);
             }
         }
-        return eff;
+        return eff != null ? eff : "balanced";
+    }
+
+    /** 只跟电脑走：别的手机公布什么档位不该限制这台手机。 */
+    private static boolean isComputerPeer(Discovery.Peer p) {
+        if (p.webPort > 0) {
+            return true;
+        }
+        String platform = p.platform == null ? "" : p.platform.toLowerCase();
+        return platform.contains("win");
     }
 
     private static int qualityRank(String q) {
@@ -1877,32 +1934,22 @@ public final class Engine {
     }
 
     /**
-     * 切档：立刻改两路接收器的抖动目标 + 更新信标（电脑据此调整发送参数）。
-     * 返回实际生效值（可能被性能更低的在线对端拉低）。
+     * ★ 2.46.13：电脑自动判定后把档位写进信标，手机这边跟着落到两路接收器。
+     * 只在真的变了时才改，避免每次信标都重设缓冲目标。
      */
-    public String setQualityPreset(String value) {
-        String q = value == null ? "" : value.trim().toLowerCase();
-        if (!"smooth".equals(q) && !"balanced".equals(q) && !"high".equals(q)) {
-            q = "balanced";
-        }
+    public void applyFollowedQuality() {
+        String eff = effectiveQuality();
         synchronized (lock) {
-            qualityPreset = q;
-            try {
-                app.getSharedPreferences("audiomixing", Context.MODE_PRIVATE)
-                        .edit().putString("quality_preset", q).apply();
-            } catch (Throwable ignored) {
+            if (eff.equals(followQuality)) {
+                return;
             }
-            applyQualityToReceivers();
-            Discovery d = discovery;
-            if (d != null) {
-                d.setQuality(q);
-            }
+            followQuality = eff;
         }
-        return effectiveQuality();
+        applyQualityToReceivers();
     }
 
     private void applyQualityToReceivers() {
-        int ms = targetMsFor(qualityPreset);
+        int ms = targetMsFor(followQuality);
         AudioRecv r = receiver;
         if (r != null) {
             r.setTargetBufferMs(ms);
@@ -1913,15 +1960,23 @@ public final class Engine {
         }
     }
 
-    /** 面板上的一行字：本机档 + 协商结果。 */
+    /** 面板上的一行字：手机只显示「自动跟随电脑」和当前结果。 */
     public String qualityStateText() {
         String eff = effectiveQuality();
-        String local = qualityLabel(qualityPreset);
-        if (!eff.equals(qualityPreset)) {
-            return "音质：" + local + " · 协同生效 " + qualityLabel(eff)
-                    + "（对端档位更低，按较低档协商）";
+        int ms = targetMsFor(eff);
+        boolean hasPc = false;
+        for (Discovery.Peer p : peers()) {
+            if (p != null && p.online() && isComputerPeer(p)) {
+                hasPc = true;
+                break;
+            }
         }
-        return "音质：" + local + " · 抖动目标 " + targetMsFor(qualityPreset) + "ms";
+        if (!hasPc) {
+            return "音质：自动跟随电脑 · 未发现电脑，按" + qualityLabel("balanced")
+                    + " · 抖动上限 " + ms + "ms";
+        }
+        return "音质：自动跟随电脑 · 当前 " + qualityLabel(eff)
+                + " · 抖动上限 " + ms + "ms";
     }
 
     /**
@@ -2338,8 +2393,8 @@ public final class Engine {
             AudioRecv r = new AudioRecv(app, audioPort, hostGate);
             // ★ 2.42.3（第 1 条）：点对点接收器换口时不许抢占广播口 47832。
             r.setReservedPort(broadcastPort);
-            // ★ 2.42.3：抖动目标跟随档位（均衡 = 120ms = 旧默认）。
-            r.setTargetBufferMs(targetMsFor(qualityPreset));
+            // ★ 2.46.13：抖动目标跟随电脑当前档位（没有电脑时按均衡 = 45ms）。
+            r.setTargetBufferMs(targetMsFor(followQuality));
             // ★ 2.42.3（第 1 条）：旧版本电脑仍把广播发到 47831；只对这类旧设备放行，
             //   新设备走 47832，两档隔离不受影响。
             r.setLegacyChannelJudge(new AudioRecv.LegacyChannelJudge() {
@@ -2477,7 +2532,8 @@ public final class Engine {
             AudioRecv r = new AudioRecv(app, broadcastPort, hostGate);
             // ★ 2.42.3（第 1 条）：广播接收器换口时不许抢占点对点口 47831。
             r.setReservedPort(audioPort);
-            r.setTargetBufferMs(targetMsFor(qualityPreset));
+            // ★ 2.46.13：广播接收器同样跟随电脑档位。
+            r.setTargetBufferMs(targetMsFor(followQuality));
             r.setChannelMode(true);
             r.setSelfOriginId(selfOriginId());
             r.setStatsListener(new AudioRecv.StatsListener() {
@@ -4022,6 +4078,10 @@ public final class Engine {
                             .append(" 收 ").append(ss.received)
                             .append(" 丢 ").append(ss.lost)
                             .append(" 缓冲 ").append(ss.bufferedMs).append("ms");
+                    // ★ 2.31.13：丢包补回来的证据 —— FEC 恢复 / PLC 外推各多少次。
+                    if (ss.fec > 0 || ss.plc > 0) {
+                        sb.append(" FEC ").append(ss.fec).append(" / PLC ").append(ss.plc);
+                    }
                 }
             }
         }

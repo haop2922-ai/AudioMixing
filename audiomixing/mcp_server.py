@@ -34,6 +34,11 @@ from typing import Any
 VERSION = "0.1.0"
 DEFAULT_URL = "http://127.0.0.1:17800"
 
+# ★ 2.46.15：审计日志写失败不能阻断 MCP 工具，但也不能完全静默。
+#   最近一次错误留在这里，stderr 只在控制台运行时可见，成品 exe 不依赖它。
+_AUDIT_LAST_ERROR = ""
+_AUDIT_ERROR_COUNT = 0
+
 #: MCP initialize 时直接交给 AI 的说明。AI 不需要读 README 才能理解这套工具。
 INSTRUCTIONS = """Audio Mixing 本地音频路由控制。
 模型：node=本机；peers=局域网在线节点；sink=本机输出设备；source=本机采集源
@@ -120,6 +125,7 @@ def _audio_devices(st: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
 
 
 def _audit(tool: str, args: dict[str, Any], result: Any) -> None:
+    global _AUDIT_LAST_ERROR, _AUDIT_ERROR_COUNT
     try:
         root = Path(os.environ.get("APPDATA") or str(Path.home())) / "AudioMixing"
         root.mkdir(parents=True, exist_ok=True)
@@ -133,8 +139,19 @@ def _audit(tool: str, args: dict[str, Any], result: Any) -> None:
             rec["error"] = str(result.get("error") or "")[:300]
         with (root / "mcp-audit.log").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    except Exception as exc:
+        # ★ 2.46.15：审计只是旁路，写不进去绝不能让工具调用失败；
+        #   但保留最后一条原因，并把一行写到 stderr（MCP 的 stdout 不能碰）。
+        # ★ 2026-11-29（审计第 6 轮）：这里原来只接 OSError，`json.dumps` 的
+        #   TypeError / 编码错误会往上冒 —— 那时路由其实已经改成功了，工具却
+        #   回报"执行失败"，AI 可能再执行一遍。审计出错必须完全吞掉。
+        _AUDIT_LAST_ERROR = "%s: %s" % (type(exc).__name__, exc)
+        _AUDIT_ERROR_COUNT += 1
+        try:
+            sys.stderr.write("AudioMixing MCP 审计日志写入失败：%s\n" % _AUDIT_LAST_ERROR)
+            sys.stderr.flush()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- 设备解析
@@ -555,10 +572,10 @@ def set_gain(route_id: str, gain: float) -> dict[str, Any]:
 
 
 def set_quality(preset: str) -> dict[str, Any]:
-    """切性能预算：smooth（流畅）/ balanced（均衡）/ high（高音质）。"""
+    """切性能预算：auto（自动，推荐）/ smooth（流畅）/ balanced（均衡）/ high（高音质）。"""
     want = str(preset or "").strip().lower()
-    if want not in ("smooth", "balanced", "high"):
-        raise ToolError("preset 只能是 smooth、balanced 或 high")
+    if want not in ("auto", "smooth", "balanced", "high"):
+        raise ToolError("preset 只能是 auto、smooth、balanced 或 high")
     result = _http("POST", "/api/settings", {"quality_preset": want})
     out = {"ok": bool(result.get("ok", True)), "preset": want}
     _audit("set_quality", {"preset": want}, out)
@@ -690,11 +707,11 @@ TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
     "set_quality": (set_quality, {
         "type": "object",
         "properties": {
-            "preset": {"type": "string", "enum": ["smooth", "balanced", "high"]},
+            "preset": {"type": "string", "enum": ["auto", "smooth", "balanced", "high"]},
         },
         "required": ["preset"],
         "additionalProperties": False,
-        "description": "切性能预算：smooth=流畅、balanced=均衡、high=高音质。",
+        "description": "切性能预算：auto=自动（推荐）、smooth=流畅、balanced=均衡、high=高音质。",
     }),
     "bluetooth_set_always": (bluetooth_set_always, {
         "type": "object",
@@ -733,8 +750,16 @@ def _handle(msg: dict[str, Any]) -> dict[str, Any] | None:
     req_id = msg.get("id")
     if req_id is None:
         return None  # notification
+    # ★ 2026-11-29（审计第 6 轮）：params 不是对象时（客户端发错/恶意构造），
+    #   原来的 `params.get` 会抛 AttributeError，一路冒出 run_mcp ——
+    #   整个 MCP 进程直接退出，之后 AI 的所有工具调用全失败。按 JSON-RPC
+    #   规范回 -32602，进程继续服务。
+    params = msg.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return _rpc_error(req_id, -32602, "Invalid params: must be an object")
     if method == "initialize":
-        params = msg.get("params") or {}
         version = str(params.get("protocolVersion") or "2024-11-05")
         return _rpc_result(req_id, {
             "protocolVersion": version,
@@ -755,9 +780,10 @@ def _handle(msg: dict[str, Any]) -> dict[str, Any] | None:
             })
         return _rpc_result(req_id, {"tools": tools})
     if method == "tools/call":
-        params = msg.get("params") or {}
         name = str(params.get("name") or "")
         args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            return _rpc_error(req_id, -32602, "Invalid params: arguments must be an object")
         if name not in TOOLS:
             return _rpc_result(req_id, {
                 "content": [{"type": "text", "text": "未知工具：%s" % name}],
@@ -814,7 +840,10 @@ def run_mcp() -> int:
             continue
         if str(msg.get("method") or "") == "exit":
             break
-        reply = _handle(msg)
+        try:
+            reply = _handle(msg)
+        except Exception as exc:  # 最终兜底：一条坏消息不能结束整个 MCP 会话
+            reply = _rpc_error(msg.get("id"), -32603, "Internal error: %s" % exc)
         if reply is not None:
             _send(reply)
     return 0

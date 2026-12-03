@@ -58,6 +58,11 @@ public final class AudioSend {
 
     /** 一包的负载字节数：480 帧 × 2 声道 × 2 字节 = 1920。 */
     public static final int FRAME_BYTES = Proto.FRAME_SAMPLES * Proto.CHANNELS * 2;
+    /**
+     * AudioRecord 环形缓冲块数：8 × 10ms = 80ms。read() 仍是 10ms 一块，
+     * 不增加稳态延迟；只是手机被调度走时不容易采满溢出（NectarLink 同款 8 块）。
+     */
+    private static final int CAPTURE_BUFFER_BLOCKS = 8;
 
     // ══════════════════════════ ★ 送什么声音（音源） ══════════════════════════
 
@@ -822,10 +827,11 @@ public final class AudioSend {
                 int mask = (ch == 1) ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
                 int minBuf = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
                 if (minBuf <= 0) {
-                    minBuf = FRAME_BYTES * 4;
+                    minBuf = FRAME_BYTES * CAPTURE_BUFFER_BLOCKS;
                 }
-                // 硬件缓冲至少留 4 块（40ms），防止线程被调度走时采集溢出丢样本。
-                int bufBytes = Math.max(minBuf, FRAME_BYTES * 4);
+                // 硬件缓冲至少留 8 块（80ms），防止线程被调度走时采集溢出丢样本；
+                // read() 仍按 10ms 返回，稳态延迟不变。
+                int bufBytes = Math.max(minBuf, FRAME_BYTES * CAPTURE_BUFFER_BLOCKS);
                 AudioFormat af = new AudioFormat.Builder()
                         .setSampleRate(rate)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -899,10 +905,11 @@ public final class AudioSend {
         }
         if (minBuf <= 0) {
             // 极少见：有些 ROM 在 specific 组合下返回 ERROR。给个保守值试一把。
-            minBuf = FRAME_BYTES * 4;
+            minBuf = FRAME_BYTES * CAPTURE_BUFFER_BLOCKS;
         }
-        // 硬件缓冲至少留 4 块（40ms），防止线程被调度走时采集溢出丢样本。
-        int bufBytes = Math.max(minBuf, FRAME_BYTES * 4);
+        // 硬件缓冲至少留 8 块（80ms），防止线程被调度走时采集溢出丢样本；
+        // read() 仍按 10ms 返回，稳态延迟不变。
+        int bufBytes = Math.max(minBuf, FRAME_BYTES * CAPTURE_BUFFER_BLOCKS);
         AudioFormat fmt = new AudioFormat.Builder()
                 .setSampleRate(Proto.SAMPLE_RATE)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)

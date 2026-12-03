@@ -961,12 +961,16 @@ def always_on(device_id: str) -> dict[str, Any]:
 def always_off(device_id: str) -> dict[str, Any]:
     """关掉「常开」：删哨兵让常驻助手退出，并清掉它的状态文件。"""
     key = _key(device_id or "")
-    try:
-        (_STATE_DIR / ("%s.keep" % key)).unlink(missing_ok=True)
-    except OSError:
-        pass
-    _stop_helper(_STATE_DIR / ("%s.pid" % key))
-    _forget(device_id)
+    # ★ 2026-11-29（审计第 5 轮）：与 always_on 的"启动中"窗口串行化。
+    #   否则"刚点常开、马上点关闭"时，关闭先删了哨兵、启动随后又把它建回来，
+    #   面板显示已关闭、后台却仍握着蓝牙链路。
+    with _LOCK:
+        try:
+            (_STATE_DIR / ("%s.keep" % key)).unlink(missing_ok=True)
+        except OSError:
+            pass
+        _stop_helper(_STATE_DIR / ("%s.pid" % key))
+        _forget(device_id)
     return {"ok": True, "state": "off"}
 
 
@@ -1004,11 +1008,12 @@ def _stop_helper(pid_file: pathlib.Path) -> None:
 def disconnect(device_id: str) -> dict[str, Any]:
     """Ask the helper to let go; it closes the connection and exits."""
     key = _key(device_id or "")
-    sentinel = _STATE_DIR / ("%s.keep" % key)
-    pid_file = _STATE_DIR / ("%s.pid" % key)
-    sentinel.unlink(missing_ok=True)
-    _stop_helper(pid_file)
-    _forget(device_id)
+    with _LOCK:
+        sentinel = _STATE_DIR / ("%s.keep" % key)
+        pid_file = _STATE_DIR / ("%s.pid" % key)
+        sentinel.unlink(missing_ok=True)
+        _stop_helper(pid_file)
+        _forget(device_id)
     return {"ok": True, "state": "closed"}
 
 
@@ -1057,6 +1062,7 @@ def _forget_key(key: str) -> None:
             pass
 
 _CACHE_LOCK = threading.Lock()
+_CACHE_REFRESH_LOCK = threading.Lock()
 _CACHE: dict = {"at": 0.0, "devices": []}
 
 
@@ -1084,11 +1090,21 @@ def list_devices_cached(max_age: float = 10.0, force: bool = False) -> list[dict
     if cached is not None:
         # 出口也必须合并实时状态，否则面板读到的还是枚举那一刻的旧结论
         return _apply_live_states(cached)
-    devices = list_devices()
-    with _CACHE_LOCK:
-        _CACHE["at"] = time.monotonic()
-        _CACHE["devices"] = list(devices)
-    return _apply_live_states(devices)
+    # ★ 2026-11-29（审计第 5 轮）：缓存过期时，面板轮询和引擎 tick 可能同时进来。
+    #   原来两边都会各跑一次约 3 秒的 PowerShell 枚举（互相拖慢、还抢蓝牙适配器）。
+    #   这里把刷新串行化，并在拿到锁后**再查一次**缓存：后进来的线程直接用
+    #   前一个刚刷新的结果，不再重复起进程。
+    with _CACHE_REFRESH_LOCK:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            if not force and _CACHE["at"] and now - _CACHE["at"] < max_age:
+                cached = list(_CACHE["devices"])
+        if cached is None:
+            devices = list_devices()
+            with _CACHE_LOCK:
+                _CACHE["at"] = time.monotonic()
+                _CACHE["devices"] = list(devices)
+    return _apply_live_states(cached if cached is not None else devices)
 
 
 def cached_names() -> list[str]:
@@ -1266,10 +1282,21 @@ def _apply_live_states(devices: list[dict]) -> list[dict]:
         return {_key(str(x)) for x in values if x}
 
     for device in out:
-        if str(device.get("link") or "") == "connected":
-            if not (device_keys(device) & held_keys):
-                device["link"] = "off"
-                device["held"] = False
+        # ★ 2026-11-30 真机验证（Realme GT Neo5 SE）：
+        #   缓存里的 link/state/always 是在"我们还握着助手"那一刻写进去的。
+        #   关闭「常开」后助手已经退出，但下一次普通轮询命中缓存时，
+        #   这里原来只把 link 改成 off，state 仍是 "always:open:Opened"、
+        #   always 仍是 True —— 面板看起来像"关闭没生效"。
+        #   凡是需要助手才成立的状态（connected / waiting / always），只要
+        #   现在没有任何存活助手认领这台设备，就一起清干净。
+        link = str(device.get("link") or "")
+        if link in ("connected", "waiting", "always") \
+                and not (device_keys(device) & held_keys):
+            device["link"] = "off"
+            device["held"] = False
+            if str(device.get("state") or "").startswith("always:"):
+                device["state"] = "Closed"
+            device["always"] = False
     try:
         for keep in _STATE_DIR.glob("*.keep"):
             key = keep.stem

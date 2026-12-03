@@ -14,6 +14,8 @@ import html as _html
 
 import base64
 import hashlib
+import hmac
+import secrets
 from datetime import datetime
 import json
 import os
@@ -808,6 +810,30 @@ _HOST_IPS: set[str] = set()
 _HOST_AT = 0.0
 _HOST_LOCK = threading.Lock()
 
+# ★ 2.46.23：本机网卡地址（每 30 秒刷新一次）。局域网里的其它设备发来的写操作
+#   必须带访问令牌；本机浏览器（127.0.0.1 或用本机 IP 打开）不需要。
+_LOCAL_IPS: set[str] = set()
+_LOCAL_IPS_AT = 0.0
+_LOCAL_IPS_LOCK = threading.Lock()
+
+
+def _is_local_client(ip: str) -> bool:
+    """这个请求是不是这台电脑自己发的（回环地址或本机网卡 IP）。"""
+    host = str(ip or "").strip().lower()
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    global _LOCAL_IPS_AT
+    now = time.monotonic()
+    with _LOCAL_IPS_LOCK:
+        if now - _LOCAL_IPS_AT > 30.0 or not _LOCAL_IPS:
+            try:
+                _LOCAL_IPS.clear()
+                _LOCAL_IPS.update(str(a) for a in socket.gethostbyname_ex(socket.gethostname())[2])
+            except OSError:
+                pass
+            _LOCAL_IPS_AT = now
+        return host in _LOCAL_IPS
+
 
 def _host_allowed(raw: str) -> bool:
     if not raw:
@@ -975,6 +1001,7 @@ class RawAudioServer(threading.Thread):
         from .audio.backends import netmic as netmic_backend
 
         name = "手机"
+        registered = False
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             # No read timeout: a phone that is simply not playing anything goes quiet for
@@ -990,6 +1017,7 @@ class RawAudioServer(threading.Thread):
             rate = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 48000
             mic = netmic_backend.open_mic(name, rate)
             self.clients += 1
+            registered = True
             self.node.wake()
             self._note("手机 %s 用长连接开始发送（%d Hz）" % (name, rate))
             carry = b""
@@ -1015,7 +1043,10 @@ class RawAudioServer(threading.Thread):
             self.error = "%s: %s" % (type(exc).__name__, exc)
             self._note("手机 %s 的长连接出错：%s" % (name, exc))
         finally:
-            self.clients = max(0, self.clients - 1)
+            # ★ 2026-11-29（审计第 3 轮）：open_mic 失败（槽位满/参数坏）时
+            #   原来也会走到这里减一，把**别的**在线手机从计数里抹掉。
+            if registered:
+                self.clients = max(0, self.clients - 1)
             self._note("手机 %s 的长连接已断开" % name)
             try:
                 conn.close()
@@ -1871,6 +1902,8 @@ class AudioMixingApi:
             （复用 connect() 的 StartAsync+Open 链路），失败也继续等手机自己连；
             手机自己连上来就开始音频传输，断开后助手不退出，重启后按名单自动再挂上。
           · 关闭 —— 真正断开并停掉常驻接收端，同时从持久名单里移除。
+          · 重启 —— ★ 2.46.13：关掉旧助手后立刻按「打开」重新挂一个，名单保留。
+            手机断链后自动回连、声音通道变了时，用它与「断开再重连」等价。
         「智连」（旧 config.autoconnect：启动时 StartAsync+Open 主动连一次）v2.42
         整条下线 —— 它和「打开」语义重复。
         """
@@ -1879,9 +1912,14 @@ class AudioMixingApi:
         if not device_id:
             raise ApiError("缺少设备 id")
         on = bool(payload.get("on"))
+        # ★ 2.46.13：卡片上的「重启」= 彻底停掉常驻助手再重新挂上。
+        #   手机断链后自己连回来时，Windows 可能沿用旧的 A2DP 连接对象（State 仍是
+        #   Opened，但底层媒体通路已经按另一次协商重建），表现为声音从另一个 Windows
+        #   播放设备出来；只有销毁连接对象、重新 StartAsync + Open 才会重新协商。
+        restart = bool(payload.get("restart"))
         ids = [str(x).strip() for x in (getattr(node.config, "bt_always", None) or [])
                if str(x).strip()]
-        if on:
+        if on or restart:
             if device_id not in ids:
                 ids.append(device_id)
         else:
@@ -1891,6 +1929,16 @@ class AudioMixingApi:
             node.config.save(strict=True)
         except OSError as exc:
             raise ApiError("保存「常开」名单失败：%s" % exc, 500)
+        if restart:
+            # 先真正断开并停掉旧助手，再按「打开」的链路重新挂一个。
+            bluetooth.always_off(device_id)
+            result = bluetooth.always_on(device_id)
+            result["restarted"] = True
+            if result.get("ok"):
+                return result
+            result["note"] = result.get("error") or (
+                "重启后没能挂上常驻接收端：%s" % (result.get("state") or "未知原因"))
+            return result
         if not on:
             return dict(bluetooth.always_off(device_id), ok=True)
         result = bluetooth.always_on(device_id)
@@ -2239,6 +2287,10 @@ class AudioMixingApi:
 
         head("接收端（本机收进来的流）")
         recv_stats = self.streams().get("receiver") or {}
+        bind_error = str(recv_stats.get("broadcast_bind_error") or "")
+        if bind_error:
+            # ★ 2.46.15：广播口绑不上只影响广播，点对点仍正常；但必须写进诊断。
+            lines.append("广播接收口不可用：%s" % bind_error)
         denied = int(recv_stats.get("packets_denied") or 0)
         if denied:
             # ★ 2026-11-04（Q2）：未经接受的**点对点**单播不再被通配「只听」接住。
@@ -2427,7 +2479,10 @@ class AudioMixingApi:
         # 只报事实：这块源收到过多少、最后一次收到是多久以前。
         # 空的那块会显示"没有音频数据"，用户自己就能看出该换成正在用的那一块。
         # 判断依据与设备类型无关（蓝牙/有线/USB/虚拟声卡一视同仁）。
-        sources = st.get("sources") or []
+        # ★ 2.46.20：优先用 captures（原始采集对象，带 start 失败原因）。
+        #   pad 诊断包里 sources 恰好为空，报告只写"没有任何采集源"，真正的
+        #   "找不到输出/回环端点 'Surface Omnisonic…'" 被藏在 status.json 里。
+        sources = st.get("captures") or st.get("sources") or []
         if not sources:
             lines.append("当前没有任何采集源（程序没在采集）")
         for item in sources:
@@ -2441,9 +2496,15 @@ class AudioMixingApi:
                 item.get("name") or "?",
                 str(spec.get("backend") or "") + ("/loopback" if spec.get("loopback") else ""),
                 state))
+            err = str(item.get("error") or "").strip()
+            if err:
+                lines.append("    打开失败：%s" % err)
             lines.append("    已收到 %s 块 / %s 帧　运行 %.0f 秒　错误=%s" % (
                 item.get("blocks_read"), item.get("frames_read"),
-                float(item.get("alive_for_s") or 0), item.get("error") or "无"))
+                float(item.get("alive_for_s") or 0), err or "无"))
+
+        if st.get("last_error"):
+            lines.append("引擎 last_error：%s" % st.get("last_error"))
 
         head("发送端判定依据（引擎自报）")
         debug = st.get("debug") or {}
@@ -2814,7 +2875,7 @@ class AudioMixingApi:
                 bits.append("时钟已同步 %s 毫秒" % stream.get("clock_ms"))
             else:
                 bits.append("时钟未同步（晚到不计数）")
-            for label, field in (("裁剪", "trimmed"), ("欠载", "underruns"),
+            for label, field in (("裁剪", "trimmed"), ("补样", "drift_dup"), ("欠载", "underruns"),
                                  ("晚到包", "late"), ("溢出", "overflow"),
                                  ("重同步", "resyncs")):
                 value = stream.get(field)
@@ -3597,11 +3658,10 @@ class AudioMixingApi:
             except Exception as exc:
                 node.note("「静音档乘数策略」立即生效失败：%s" % exc)
         if "quality_preset" in payload:
-            # ★ 2.42.3：三档性能预算（smooth / balanced / high）。
-            #   立即生效：接收端抖动缓冲换档；发送端会话按新档重建（帧长/Opus 参数）。
+            # ★ 2.46.13：默认自动（auto）；手动三档只作为高级兜底。
             want = str(payload["quality_preset"] or "").strip().lower()
-            if want not in ("smooth", "balanced", "high"):
-                raise ApiError("quality_preset 只能是 smooth、balanced 或 high", 400)
+            if want not in ("auto", "smooth", "balanced", "high"):
+                raise ApiError("quality_preset 只能是 auto、smooth、balanced 或 high", 400)
             node.set_quality_preset(want)
             changed.append("quality_preset")
             try:
@@ -3666,6 +3726,10 @@ class AudioMixingApi:
             for buf in node.receiver.buffers.values():
                 buf.target_frames = jitter * 48
             changed.append("jitter_ms")
+        # ★ 2.46.21：电脑「静音送音」—— 本机端点静音，远端照常收。
+        if "send_muted" in payload:
+            node.config.send_muted = bool(payload["send_muted"])
+            changed.append("send_muted")
         if "autoconnect" in payload:
             # ★ v2.42：蓝牙「智连」已整条下线（和「打开」重复），旧面板/旧脚本再发
             #   这个字段时不再落盘 —— 明确告诉调用方它没了，而不是静默写入一份没人读的配置。
@@ -4007,7 +4071,7 @@ class _Handler(BaseHTTPRequestHandler):
         """只接受同源请求；没有 Origin 的（手机 App / curl / 本机）照旧。
 
         说明：这是给"任意网页都能跨域读/写面板"补的锁，不是鉴权 ——
-        同一局域网的人仍然能直接用 IP 访问（项目的红线就是局域网内无鉴权）。
+        写操作的鉴权见 `_write_allowed`（本机免令牌，局域网设备要带令牌）。
         """
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
@@ -4022,6 +4086,22 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         host = (self.headers.get("Host") or "").strip().lower()
         return bool(host) and parsed.netloc.lower() == host
+
+    def _write_allowed(self, parsed) -> bool:
+        """★ 2.46.23：写操作只信任本机，局域网设备必须带访问令牌。
+
+        为什么不等同于"Host 白名单"：白名单只防 DNS rebinding，同一 Wi-Fi 下的
+        任何设备仍然能打开面板改路由/改设备。令牌只在本机页面（/api/config，
+        且仅回环/本机 IP 才返回）显示，局域网设备要用户手动抄一次。
+        令牌可用 `X-AudioMixing-Token` 头或 `?token=` 传入。
+        """
+        if _is_local_client(self.client_address[0]):
+            return True
+        provided = (self.headers.get("X-AudioMixing-Token") or "").strip()
+        if not provided:
+            provided = str((parse_qs(parsed.query).get("token") or [""])[0]).strip()
+        expected = str(getattr(self.api, "access_token", "") or "")
+        return bool(provided and expected and hmac.compare_digest(provided, expected))
 
     def _bad_host(self) -> bool:
         """Host 只认本机/局域网地址；不认域名（防 DNS rebinding）。"""
@@ -4267,7 +4347,10 @@ class _Handler(BaseHTTPRequestHandler):
             tap.unsubscribe(sid)
 
     def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            raise ApiError("invalid Content-Length")
         if length <= 0:
             return {}
         if length > MAX_BODY:
@@ -4634,8 +4717,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, monitor_html().encode("utf-8"), "text/html; charset=utf-8")
                 return
             if path == "/api/config":
-                self._json(200, {"config": self.api.node.config.to_json(),
-                                 "autostart": autostart_state(getattr(self.api.node.config, "autostart_method", "registry"))})
+                payload: dict[str, Any] = {
+                    "config": self.api.node.config.to_json(),
+                    "autostart": autostart_state(getattr(self.api.node.config, "autostart_method", "registry")),
+                }
+                # ★ 2.46.23：令牌只回给本机（回环/本机 IP）。局域网里的页面拿不到它，
+                #   要改设置必须由用户在电脑上抄一次。
+                if _is_local_client(self.client_address[0]):
+                    payload["access_token"] = str(getattr(self.api, "access_token", "") or "")
+                self._json(200, payload)
                 return
             if path == "/api/net":
                 self._json(200, self.api.network())
@@ -4667,6 +4757,15 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._origin_ok():
             # 别的网站发来的写操作一律拒绝（读操作没这个限制，但也不再给 ACAO *）。
             self._json(403, {"error": "跨站请求被拒绝（只接受同源）"})
+            return
+        # ★ 2.46.23：局域网写操作要令牌；手机麦克风推流（/api/mic/stream）是媒体通道，
+        #   手机页面上没有地方保存令牌，保持开放（它也改不了任何设置）。
+        if path != "/api/mic/stream" and not self._write_allowed(parsed):
+            self._json(403, {
+                "error": "局域网写操作需要访问令牌：请在运行本程序的电脑上打开面板，"
+                         "到「设置 → 局域网写操作令牌」查看，然后在当前页面填入。",
+                "need_token": True,
+            })
             return
         try:
             if path == "/api/mic/stream":
@@ -4946,6 +5045,9 @@ class WebUI:
         self.port = port or node.config.web_port
         self.api = AudioMixingApi(node, web=self, on_routes_changed=self.broadcast_routes,
                                   restart_argv=restart_argv)
+        # ★ 2.46.23：每次启动重新生成。只在本机页面显示，重启即失效；
+        #   不落盘，避免配置文件被拷走后令牌跟着泄露。
+        self.api.access_token = secrets.token_urlsafe(9)
         self.httpd: ThreadingHTTPServer | None = None
         self.raw: RawAudioServer | None = None
         self.thread: threading.Thread | None = None
@@ -5045,6 +5147,17 @@ class WebUI:
         return self.bound_port
 
     def stop(self) -> None:
+        # ★ 2026-11-29（审计第 3 轮）：RawAudioServer 是独立线程、单独占着
+        #   bound_port+1，原来 WebUI.stop() 只关 HTTP 服务器，长连接端口一直
+        #   留在旧线程手里。同进程重启（面板"重启"/测试/自检）时新实例绑不上，
+        #   手机就被迫退回慢的 HTTP 逐块发送，日志里只有一条"通道启动失败"。
+        if self.raw is not None:
+            try:
+                self.raw.stop()
+                self.raw.join(timeout=2.0)
+            except Exception:
+                pass
+            self.raw = None
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()

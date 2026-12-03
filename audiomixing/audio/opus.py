@@ -28,6 +28,10 @@ CHANNELS = 2
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000      # 960
 _BITRATE = 128_000                                  # 128 kbps，语音和视频都够
+# ★ 2.46.23：Wi-Fi 丢包是常态。告诉编码器典型丢包率，并打开 in-band FEC：
+#   下一包会带上一帧的冗余，解码端缺包时可以把那一帧"猜"回来（比 PLC 更接近原声）。
+#   10% 是局域网 Wi-Fi 的保守值，码率只多 ~20-30%（128k → 约 155k）。
+FEC_PACKET_LOSS_PCT = 10
 
 _opus: Any = None
 _load_error = ""
@@ -181,7 +185,8 @@ class OpusEncoder:
     """
 
     def __init__(self, channels: int = CHANNELS, bitrate: int = _BITRATE,
-                 complexity: int | None = None) -> None:
+                 complexity: int | None = None, fec: bool = True,
+                 packet_loss_pct: int = FEC_PACKET_LOSS_PCT) -> None:
         opus = _load()
         if opus is None:
             raise RuntimeError("Opus 不可用：%s" % _load_error)
@@ -191,6 +196,16 @@ class OpusEncoder:
             self._enc.bitrate = int(bitrate)
         except Exception:
             pass
+        # ★ 2.46.23：in-band FEC。老版本 opuslib 没有这两个属性就跳过，
+        #   绝不因为一个可选旋钮把整条编码链路打死。
+        self.fec = False
+        if fec:
+            try:
+                self._enc.inband_fec = True
+                self._enc.packet_loss_perc = max(0, min(100, int(packet_loss_pct)))
+                self.fec = True
+            except Exception:
+                pass
         # ★ 2.42.3：三档性能预算里的编码复杂度（0~10）。老 opuslib 没有这个属性就跳过，
         #   不因为一个可选旋钮把整条编码链路打死。
         if complexity is not None:
@@ -237,6 +252,18 @@ class OpusDecoder:
         self.channels = max(1, min(2, int(channels)))
         self._dec = opus.Decoder(SAMPLE_RATE, self.channels)
         self.packets = 0
+        # ★ 2.46.23：上一包解出来多少帧。缺包时 PLC 和 FEC 都要按这个帧长补，
+        #   否则补出来的长度和真实时间线对不上。
+        self.last_frames = FRAME_SAMPLES
+
+    def _to_float(self, pcm) -> list[float]:
+        if _np is None or not pcm:
+            return []
+        data = _np.frombuffer(pcm, dtype="<i2").astype(_np.float32) / 32768.0
+        # 必须返回普通列表，不能返回 numpy 数组：接收端用 `if not samples` 判空，
+        # 而对数组做真值判断会抛 ValueError，整包被当成坏包丢掉 —— 表现就是
+        # "用 Opus 时完全没声音"，而单元测试里直接调解码器是看不出这个问题的。
+        return data.tolist()
 
     def decode(self, payload: bytes) -> Any:
         if _np is None or not payload:
@@ -246,9 +273,41 @@ class OpusDecoder:
         except Exception:
             # 坏包不该让整条流断掉，返回空让上层丢弃这一包
             return []
-        self.packets += 1
-        data = _np.frombuffer(pcm, dtype="<i2").astype(_np.float32) / 32768.0
-        # 必须返回普通列表，不能返回 numpy 数组：接收端用 `if not samples` 判空，
-        # 而对数组做真值判断会抛 ValueError，整包被当成坏包丢掉 —— 表现就是
-        # "用 Opus 时完全没声音"，而单元测试里直接调解码器是看不出这个问题的。
-        return data.tolist()
+        samples = self._to_float(pcm)
+        if samples:
+            self.last_frames = len(samples) // self.channels
+            self.packets += 1
+        return samples
+
+    def recover(self, payload: bytes) -> Any:
+        """★ 2.46.23：用**当前包**里的 in-band FEC 数据恢复上一包（被丢的那一包）。
+
+        必须在本包正常解码之前调用：Opus 的 FEC 只冗余"前一帧"，解码器状态
+        也按这个顺序推进（libopus / Concentus 都支持 FEC 后紧接着正常解码）。
+        失败返回空列表，调用方继续用 PLC 兜底。
+        """
+        if _np is None or not payload:
+            return []
+        try:
+            pcm = self._dec.decode(bytes(payload), int(self.last_frames), decode_fec=True)
+        except Exception:
+            return []
+        return self._to_float(pcm)
+
+    def conceal(self, frames: int | None = None) -> Any:
+        """★ 2.46.23：解码器 PLC —— 丢包时生成一段"像上一帧延续"的音频。
+
+        比补静音好在不会把波形硬切成 0；Opus 内部会用上一帧的基频/谱包络外推，
+        短缺口（一两个 20ms 包）几乎听不出来。
+        """
+        if _np is None:
+            return []
+        n = int(frames or self.last_frames or FRAME_SAMPLES)
+        if n <= 0:
+            return []
+        try:
+            # libopus 约定：data=NULL/len=0 就是 PLC；opuslib 要求传 b""。
+            pcm = self._dec.decode(b"", n)
+        except Exception:
+            return []
+        return self._to_float(pcm)

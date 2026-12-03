@@ -60,6 +60,63 @@ STATS_STOP_GRACE_S = 30.0
 GAIN_ECHO_WINDOW_S = 10.0
 AUTO_LISTEN_LABEL = '对方请求收听（自动）'
 PEER_PRUNE_TTL_S = 90.0
+# ★ 2.46.13：自动音质 —— 每 5 秒看一次，升/降档都要连续命中，且两次切换至少隔 30 秒。
+#   切档会重建发送会话（约一次几十毫秒的断点），所以宁可慢一点，不能来回跳。
+AUTO_QUALITY_EVAL_S = 5.0
+AUTO_QUALITY_SWITCH_COOLDOWN_S = 30.0
+
+
+class _CpuLoadSampler:
+    """系统 CPU 占用（0..1）；Windows 用 GetSystemTimes，其它平台退回 loadavg。
+
+    只给自动音质用。第一次采样没有基准，返回 None（按"未知"处理，不升降档）。
+    """
+
+    def __init__(self) -> None:
+        self._prev: tuple[int, int, int] | None = None
+        self._lock = threading.Lock()
+
+    def sample(self) -> float | None:
+        with self._lock:
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    class FILETIME(ctypes.Structure):
+                        _fields_ = [("dwLowDateTime", wintypes.DWORD),
+                                    ("dwHighDateTime", wintypes.DWORD)]
+
+                    idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+                    if not ctypes.windll.kernel32.GetSystemTimes(
+                            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+                        return None
+
+                    def q(v: FILETIME) -> int:
+                        return (int(v.dwHighDateTime) << 32) | int(v.dwLowDateTime)
+
+                    cur = (q(idle), q(kernel), q(user))
+                except Exception:
+                    return None
+            else:
+                try:
+                    import os
+                    load = float(os.getloadavg()[0])
+                    cores = max(1, int(os.cpu_count() or 1))
+                    return max(0.0, min(1.0, load / cores))
+                except Exception:
+                    return None
+        prev, self._prev = self._prev, cur
+        if prev is None:
+            return None
+        d_idle = max(0, cur[0] - prev[0])
+        d_kernel = max(0, cur[1] - prev[1])
+        d_user = max(0, cur[2] - prev[2])
+        total = d_kernel + d_user
+        if total <= 0:
+            return None
+        busy = max(0, d_kernel - d_idle) + d_user
+        return max(0.0, min(1.0, float(busy) / float(total)))
 
 
 def codec_for_target(codec: int, platform: str, opus_capable: bool) -> int:
@@ -87,6 +144,44 @@ def frames_for_target(frames: int, codec: int, platform: str) -> int:
             and int(codec) == proto.CODEC_PCM_S16:
         return 480
     return int(frames)
+
+
+def sender_session_dead(session: Any) -> bool:
+    """这条发送会话是不是"根本没启动、也从没发出去过"。
+
+    ★ 2026-11-30 真机（QQ音乐 → 手机广播）：音源在创建会话那一刻打不开
+    （例如默认回环当时没有音频、被独占），``Sender.add`` 先把会话放进表里、
+    ``session.start()`` 再抛异常 —— 会话就以 ``_thread=None / packets=0``
+    留在 ``sender.sessions`` 里。之后 ``apply_routes`` 的 ``same_target``
+    只看 host/port/codec，认为"已经建好了"直接跳过，于是广播永远 0 包；
+    ``_sweep_dead_senders`` 又因为"广播开关还开着"刻意不清理它。
+    结果：面板显示广播中、手机在等，但一个字节都不会发，只有重启才恢复。
+
+    这里把"线程没起来（或已经退出）且一个包都没发过"的会话判死，让
+    reconcile 立刻重建。**必须给新会话一个宽限期**：``Sender.add`` 是先放进
+    表、再 ``start()``，这中间若另一个线程进来 reconcile，会把还没开始的
+    会话当成死的反复重建（实测会把同一个采集设备的 consumers 涨到 3）。
+    已经发过数据的会话不在此列（文件音源读完之类不应每轮重开），
+    非真实 SenderSession（测试替身）也一律不判死。
+    """
+    if not isinstance(session, SenderSession):
+        return False
+    thread = getattr(session, '_thread', None)
+    if thread is not None and thread.is_alive():
+        return False
+    try:
+        packets = int(getattr(session, 'packets_sent', 0) or 0)
+    except (TypeError, ValueError):
+        packets = 0
+    if packets > 0:
+        return False
+    try:
+        started_at = float(getattr(session, 'started_at', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        started_at = 0.0
+    if started_at and time.time() - started_at < 5.0:
+        return False
+    return True
 ROUTE_STALE_AFTER_S = 60.0
 PEER_VOLUME_TTL_S = 30.0
 PEER_VOLUME_DETECT_MIN_S = 10.0
@@ -413,6 +508,14 @@ class AudioMixingNode:
         self._last_fallback_at = 0.0
         self._dead_since = {}
         self._peer_seen = {}
+        # ★ 2026-11-29（审计第 1 轮）：HTTP 探活/拉路由都是**同步阻塞**调用，
+        #   不能每 0.5 秒一次压在 reconcile 线程上 —— 对端被防火墙丢包时
+        #   一次 0.8s 超时就把路由、音量、自动收听全部拖慢。这里按主机限频，
+        #   并把拉路由挪到后台线程（见 _pull_peer_routes）。
+        self._liveness_probe_at = {}
+        self._route_pull_busy = False
+        self._route_pull_lock = threading.Lock()
+        self._last_route_pull = 0.0
         self._senders_blocked = {}
         self._auto_listen_granted = {}
         self._auto_listen_hangs = {}
@@ -492,6 +595,17 @@ class AudioMixingNode:
         self.last_reconcile_at = 0.0
         self.last_error = ''
         self.render_frames = 480
+        # ★ 2.46.13：自动音质。默认均衡起步，之后由 tick 里的采样决定升降；
+        #   手动三档（quality_auto=False）完全不碰这些字段。
+        self._auto_quality = quality.DEFAULT
+        self._auto_reason = "启动默认"
+        self._auto_signals: dict[str, Any] = {}
+        self._auto_last_eval = 0.0
+        self._auto_last_switch = 0.0
+        self._auto_candidate = ""
+        self._auto_candidate_hits = 0
+        self._auto_peer_prev: dict[str, tuple[float, int, int]] = {}
+        self._cpu_sampler = _CpuLoadSampler()
 
     def note(self, message: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -584,10 +698,57 @@ class AudioMixingNode:
                     "要让程序固定用它，请把该设备接回来；否则请在控制台的音源清单里"
                     "改成你现在正在使用的那一块。" % (selector, picked))
                 selector = picked
+        # ★ 2.46.20：设备可能被 Windows/驱动改名（Surface 诊断包：「Surface Omnisonic
+        #   扬声器 (…)" 在设备清单里其实叫「扬声器 (…)」）。_selector_still_exists 用
+        #   宽松包含判断会认为"还在"，但 WASAPI 严格匹配找不到，capture.start() 直接失败，
+        #   界面却只显示"没有音频数据"。这里改成设备清单里真实存在的名字。
+        before = selector
+        resolved = self._resolve_device_name(selector)
+        if resolved and resolved != selector:
+            self._note_once("音源「%s」现在在系统里叫「%s」，已按实际端点打开。"
+                            % (selector, resolved))
+            selector = resolved
+            original = str(getattr(self.config, "source_device", "") or "").strip()
+            if original and original.lower() not in ("default", "@default") \
+                    and self._same_endpoint(original, before):
+                try:
+                    self.config.source_device = resolved
+                    self.config.save()
+                except Exception:
+                    pass
         # 返回单个规格字典（调用方要的是 dict，不是 list）。
         # 选的是麦克风就按输入打开，选的是输出设备才采它的回环。
         return {"backend": "wasapi", "device": selector,
                 "loopback": self._selector_is_loopback(selector)}
+
+    def _resolve_device_name(self, selector: str, detail: str | None = None) -> str:
+        """把用户选择器换成设备清单里真实存在的名字（同名端点优先精确匹配）。
+
+        只做名字归一，不改变方向：选回环就只在 loopback 端点里找，选麦克风就只在
+        capture 端点里找；`detail` 用来明确方向（例如送声目标是 render 端点）。
+        找不到就原样返回，让上层继续报错。
+        """
+        name = str(selector or "").strip()
+        if not name or name.lower() in ("default", "@default"):
+            return name
+        if detail is None:
+            detail = "loopback" if self._selector_is_loopback(name) else "capture"
+        best = ""
+        try:
+            for item in self.devices:
+                item_detail = str(getattr(item, "kind_detail", "") or "").lower()
+                if item_detail != detail:
+                    continue
+                item_name = str(getattr(item, "name", "") or "")
+                if not item_name:
+                    continue
+                if self._device_name_key(item_name) == self._device_name_key(name):
+                    return item_name
+                if not best and self._same_endpoint(item_name, name):
+                    best = item_name
+        except Exception:
+            return name
+        return best or name
 
     def _selector_still_exists(self, selector: str) -> bool:
         """这个名字现在还能在这台电脑上找到吗（输入或输出都算）。
@@ -658,6 +819,9 @@ class AudioMixingNode:
         backend = "wasapi"
         configured = str(self.config.sink_device or "").strip()
         if configured and configured.lower() not in ("default", "@default"):
+            # ★ 2.46.22：送声目标也可能被驱动改名（冷门机型/更新驱动后常见），
+            #   先换成本机设备清单里的真实名字，免得每次开 sink 都失败。
+            configured = self._resolve_device_name(configured, "render")
             # 指定的设备是什么后端就用什么后端：写 WAV 文件的测试设备不能当成声卡去
             # 打开，反之亦然。找不到这个设备时退回默认后端。
             for item in (self.devices or []):
@@ -826,6 +990,10 @@ class AudioMixingNode:
         '''
 
         self.receiver.start()
+        bind_error = str(getattr(self.receiver, "broadcast_bind_error", "") or "")
+        if bind_error:
+            # ★ 2.46.15：广播口绑不上不再静默；写进面板日志/诊断，但点对点继续跑。
+            self.note(bind_error)
         # ★ 2.42.3：接收侧的抖动缓冲按本机档位初始化（默认均衡 = 2.42.2 行为）。
         self.apply_quality_preset()
         # ★ 2.46.4：把链路偏好交给发现层；对端同时有 Wi-Fi/有线地址时按它选。
@@ -834,11 +1002,9 @@ class AudioMixingNode:
         except Exception:
             pass
         self.refresh_devices()
+        # ★ 2.46.21：上次进程如果停在「静音送音」中途被杀，先把我们静音过的端点还原。
+        self._restore_send_mute()
         if self.config.routes:
-            try:
-                pass
-            except Exception as exc:
-                self.note('恢复上次的路由失败（已跳过）：%s' % exc)
             try:
                 self.set_routes([dict(r) for r in self.config.routes if isinstance(r, dict)], persist=False)
             except Exception as exc:
@@ -907,12 +1073,23 @@ class AudioMixingNode:
         if self._out_meter is not None:
             self._out_meter.stop()
             self._out_meter = None
+        self._restore_send_mute()
         self.sender.stop_all()
         for engine in list(self.sinks.values()):
             self._stop_sink(engine.route_id)
         if self.beacon is not None:
             self.beacon.stop()
         self.receiver.stop()
+        # ★ 2026-11-29（审计第 10 轮）：本机广播监听（LocalLoop）原来不在 stop() 里，
+        #   停止服务/退出引擎后它仍握着采集与播放设备继续出声 —— 用户听到的就是
+        #   "关了服务声音还在"。这里和 sink/sender 一起停掉并清掉复用键。
+        if self._loop is not None:
+            try:
+                self._loop.stop()
+            except Exception:
+                pass
+            self._loop = None
+            self._loop_key = None
         self.hub.stop_all()
         for t in self._threads:
             t.join(timeout=2.0)
@@ -929,31 +1106,35 @@ class AudioMixingNode:
             wake.set()
 
     def _sweep_dead_senders(self) -> None:
-        """清掉"路由已经不存在、而且一直没发出任何数据"的发送端。
+        """清掉"路由已经失效、而且一直没发出任何数据"的发送端。
 
         apply_routes 每轮都会停掉不该存在的发送端，正常情况下这就够了。但实测里
-        出现过一种情况：会话对象留在那里、路由已经删掉、字节数一直是 0 —— 界面上
-        就是一行"残留"，对端也收不到东西。这里做一次兜底清扫，不看路由从哪来，
-        只看两个事实：路由不在当前表里 + 这个会话一个字节都没发出去。
+        出现过一种情况：会话对象留在那里、路由已经删掉/标失效、字节数一直是 0 ——
+        界面上就是一行"残留"，对端也收不到东西。这里做一次兜底清扫。
+
+        ★ 2.46.19：不能只看"零字节"。回环音源在系统没放声音时本来就不出数据，
+        但路由是真实在线的（用户随时会开始播放）——诊断包里 pad→电脑就是这样，
+        发送端每 8 秒被判死重建，采集也跟着反复开关，声音永远起不来。
+        所以只在"路由不在表里"或"路由已标失效"时才清；在线路由的静音源交给
+        采集端自己的健康检查。
         """
         try:
             live = {str(r.get("id") or "") for r in (self.routes or [])}
         except Exception:
             return
+        stale = set(getattr(self, "_stale_route_ids", set()) or ())
         now = time.time()
         for key, session in list((getattr(self.sender, "sessions", {}) or {}).items()):
             rid = str(key).split("|", 1)[0]
             if not rid:
                 continue
-            # 关键：只要"零字节"就说明它是死的。
-            # 真正的静音也会照常出数据（字节数照涨），所以零字节只可能是：
-            # 采集端没工作、对端早就走了、或者会话已经没人用了。
-            # 以前这里还额外要求"路由不在表里"，只要表里残留一条同名记录就永远清不掉 ——
-            # 现场就是界面上挂着一行 0 B 的残留，一直不消失。
             if rid.startswith("channel"):
                 # 广播通道由开关控制：开关关着、且零字节，才清
                 if self.config.broadcast or self.config.listen:
                     continue
+            elif rid in live and rid not in stale:
+                # 路由真实在线：零字节可能只是音源当前静音，不能当成死会话。
+                continue
             sent = 0
             try:
                 stats = session.stats() if hasattr(session, "stats") else None
@@ -984,6 +1165,89 @@ class AudioMixingNode:
                 self.note("清掉残留发送端 %s（一直没有数据，判定为死会话）" % key)
             except Exception as exc:
                 self._note_once("清理残留发送端失败：%s" % exc)
+
+    def _apply_send_mute(self, wanted) -> None:
+        """电脑「静音送音」：送声时静音源输出端点，远端照常收。
+
+        只处理 WASAPI 回环源（采本机输出）。WASAPI 回环在端点静音后仍有数据，
+        所以本机不响不会把发出去的音频也掐掉（2.46.21 实测）。
+        `send_mute_saved` 记录"我们静音过的端点 + 它原来的状态"，进程崩溃后
+        下次启动由 `_restore_send_mute` 还原，绝不把用户的电脑永久留在静音。
+        """
+        try:
+            from .audio.backends import wasapi as wasapi_backend
+        except Exception:
+            return
+        endpoints: list[str] = []
+        if self.config.send_muted:
+            for _rid, _target, rule in (wanted or []):
+                try:
+                    spec = self._source_spec_for(rule)
+                except Exception:
+                    continue
+                if str(spec.get("backend")) != "wasapi" or not spec.get("loopback"):
+                    continue
+                name = str(spec.get("device") or "").strip()
+                if name and name.lower() not in ("default", "@default") and name not in endpoints:
+                    endpoints.append(name)
+
+        saved = dict(getattr(self.config, "send_mute_saved", {}) or {})
+        changed = False
+        for name in list(saved):
+            if name in endpoints:
+                continue
+            if not saved[name]:
+                try:
+                    wasapi_backend.set_endpoint_mute(name, False)
+                except Exception:
+                    pass
+            saved.pop(name, None)
+            changed = True
+        for name in endpoints:
+            if name in saved:
+                continue
+            try:
+                was_muted = wasapi_backend.get_endpoint_mute(name)
+            except Exception:
+                was_muted = None
+            if was_muted is None:
+                continue
+            if not was_muted:
+                try:
+                    if not wasapi_backend.set_endpoint_mute(name, True):
+                        continue
+                except Exception:
+                    continue
+            saved[name] = bool(was_muted)
+            changed = True
+        if changed:
+            self.config.send_mute_saved = saved
+            try:
+                self.config.save()
+            except Exception:
+                pass
+
+    def _restore_send_mute(self) -> None:
+        """把「静音送音」留下的端点静音还原（退出/崩溃后启动时都调用）。"""
+        saved = dict(getattr(self.config, "send_mute_saved", {}) or {})
+        if not saved:
+            return
+        try:
+            from .audio.backends import wasapi as wasapi_backend
+        except Exception:
+            wasapi_backend = None
+        for name, was_muted in saved.items():
+            if was_muted or wasapi_backend is None:
+                continue
+            try:
+                wasapi_backend.set_endpoint_mute(name, False)
+            except Exception:
+                pass
+        self.config.send_mute_saved = {}
+        try:
+            self.config.save()
+        except Exception:
+            pass
 
     def _maintenance_loop(self) -> None:
         while not self._stop.is_set():
@@ -1017,6 +1281,10 @@ class AudioMixingNode:
         self._apply_pushed_routes()
         self.apply_routes()
         self._apply_multi_out()
+        try:
+            self._auto_quality_tick()
+        except Exception as exc:
+            self._note_once('自动音质判定出错（已忽略）：%s' % exc)
         try:
             self._sweep_dead_senders()
         except Exception as exc:
@@ -1625,13 +1893,46 @@ class AudioMixingNode:
         该发声音的那一方保持安静，而两边的界面都看不出问题。
 
         反过来问一句走的是永远通畅的方向：对端连我们是出站，通常不被挡。
+
+        ★ 2026-11-29（审计第 1 轮）：这一段是**同步 HTTP**（每台最多两次、单次 1.5s），
+        原来直接跑在 0.5 秒一轮的 reconcile 线程里。对端掉线/被防火墙丢包时，
+        一次拉取能把路由对齐、音量应用、自动收听全部阻塞好几秒。现在放到后台线程，
+        同一时刻只允许一个拉取在跑，reconcile 线程立即返回。
         """
+        if self._stop.is_set():
+            return
+        # 用一把非阻塞锁做"同一时刻只有一个拉取"的原子判据：
+        # apply_routes 会从维护线程和 HTTP 线程同时进来，先查后设的布尔量挡不住并发。
+        if not self._route_pull_lock.acquire(blocking=False):
+            return
+        self._route_pull_busy = True
+
+        def worker() -> None:
+            try:
+                if not self._stop.is_set():
+                    self._pull_peer_routes_sync()
+            except Exception as exc:
+                self._note_once('拉取对端路由失败（已忽略）：%s' % exc)
+            finally:
+                self._route_pull_busy = False
+                self._route_pull_lock.release()
+
+        try:
+            threading.Thread(target=worker, name='audiomixing-route-pull',
+                             daemon=True).start()
+        except Exception:
+            self._route_pull_busy = False
+            self._route_pull_lock.release()
+
+    def _pull_peer_routes_sync(self) -> None:
         try:
             peers = self.peers_json()
         except Exception:
             return
         pulled = 0
         for peer in peers or []:
+            if self._stop.is_set():
+                return
             if pulled >= 2:
                 break
             host = str(peer.get("host") or "")
@@ -1676,6 +1977,11 @@ class AudioMixingNode:
             if not kept:
                 continue
             routes = kept
+            if self._stop.is_set():
+                # ★ 2026-11-29（审计第 10 轮）：拉路由现在是后台线程，可能在节点
+                #   stop() 之后才拿到响应。停止后绝不能再 set_routes —— 那会重新
+                #   apply_routes、重新打开播放端，留下一个"退出了还有声音"的进程。
+                return
             try:
                 self.set_routes(routes, persist=False, author_id=peer_id,
                                 author_name=str(peer.get("name") or ""))
@@ -1940,8 +2246,104 @@ class AudioMixingNode:
     # ─────────────────────── 2.42.3 三档性能预算 ───────────────────────
 
     def local_quality(self) -> str:
-        """本机选的档位（认不出/老配置 = 均衡）。"""
+        """本机此刻的档位：自动模式下是系统判定结果，手动模式下是用户锁定的那档。"""
+        if bool(getattr(self.config, 'quality_auto', True)):
+            return quality.normalize(getattr(self, '_auto_quality', quality.DEFAULT))
         return quality.normalize(getattr(self.config, 'quality_preset', quality.DEFAULT))
+
+    def _auto_quality_signals(self, now: float) -> dict[str, Any]:
+        """自动档要看的现场信号：CPU、对端上报的丢包、本机接收迟到/欠载。
+
+        只读现有计数器，不为了判定去枚举设备或开新端口。
+        """
+        active = False
+        opus = False
+        try:
+            for session in self.sender.sessions.values():
+                if int(getattr(session, 'packets_sent', 0) or 0) <= 0:
+                    continue
+                active = True
+                if int(getattr(session, 'codec', 0) or 0) == proto.CODEC_OPUS:
+                    opus = True
+        except Exception:
+            pass
+        in_late = 0.0
+        in_underrun = 0.0
+        try:
+            for stream in (self.receiver.stats().get('streams') or []):
+                if bool(stream.get('receiving')):
+                    active = True
+                in_late = max(in_late, float(stream.get('late_pct') or 0.0))
+                in_underrun = max(in_underrun, float(stream.get('underrun_pct') or 0.0))
+        except Exception:
+            pass
+        out_loss = 0.0
+        for node_id, report in list(getattr(self, '_peer_rx_report', {}).items()):
+            try:
+                at = float(report.get('at') or 0.0)
+                if now - at > 10.0:
+                    continue
+                lost = int(report.get('lost') or 0)
+                recv = int(report.get('recv') or 0)
+                prev = self._auto_peer_prev.get(node_id)
+                if prev is not None:
+                    d_lost = max(0, lost - prev[1])
+                    d_recv = max(0, recv - prev[2])
+                    total = d_lost + d_recv
+                    if total >= 10:
+                        out_loss = max(out_loss, 100.0 * float(d_lost) / float(total))
+                self._auto_peer_prev[node_id] = (at, lost, recv)
+            except (TypeError, ValueError):
+                continue
+        try:
+            cpu = self._cpu_sampler.sample()
+        except Exception:
+            cpu = None
+        return {
+            'active': active,
+            'opus': opus,
+            'cpu_load': cpu,
+            'out_loss_pct': round(out_loss, 2),
+            'in_late_pct': round(in_late, 2),
+            'in_underrun_pct': round(in_underrun, 2),
+        }
+
+    def _auto_quality_tick(self) -> None:
+        """自动档的节拍：每 5 秒看一次；升档要连续 3 次、降档连续 2 次，切档冷却 30 秒。"""
+        if not bool(getattr(self.config, 'quality_auto', True)):
+            return
+        now = time.monotonic()
+        if now - self._auto_last_eval < AUTO_QUALITY_EVAL_S:
+            return
+        self._auto_last_eval = now
+        signals = self._auto_quality_signals(now)
+        self._auto_signals = signals
+        candidate, reason = quality.auto_choice(signals)
+        current = quality.normalize(getattr(self, '_auto_quality', quality.DEFAULT))
+        if candidate == current:
+            self._auto_candidate = ''
+            self._auto_candidate_hits = 0
+            self._auto_reason = reason
+            return
+        if candidate == self._auto_candidate:
+            self._auto_candidate_hits += 1
+        else:
+            self._auto_candidate = candidate
+            self._auto_candidate_hits = 1
+        # 升档更保守（15 秒确认），降档 10 秒确认；再叠加 30 秒冷却，避免来回抖。
+        need = 2 if quality.rank(candidate) < quality.rank(current) else 3
+        if self._auto_candidate_hits < need:
+            return
+        if now - self._auto_last_switch < AUTO_QUALITY_SWITCH_COOLDOWN_S:
+            return
+        self._auto_quality = candidate
+        self._auto_reason = reason
+        self._auto_last_switch = now
+        self._auto_candidate = ''
+        self._auto_candidate_hits = 0
+        self.apply_quality_preset()
+        self.note('自动音质：%s → %s（%s）'
+                  % (quality.label(current), quality.label(candidate), reason))
 
     def effective_quality(self) -> str:
         """两端协商后的档位：按**较低**那档生效（谁的性能预算低就听谁的）。
@@ -1963,12 +2365,20 @@ class AudioMixingNode:
 
     def audio_quality_state(self) -> dict[str, Any]:
         """面板/诊断读的档位实况：本机选的、协商生效的、以及实际接到代码里的参数。"""
+        auto = bool(getattr(self.config, 'quality_auto', True))
         local = self.local_quality()
         eff = self.effective_quality()
+        manual = quality.normalize(getattr(self.config, 'quality_preset', quality.DEFAULT))
         prof = quality.params(eff)
         prof.update({
             'local': local,
             'local_label': quality.label(local),
+            # ★ 2.46.13：自动判定是默认；quality_preset 只是高级兜底。
+            'auto': auto,
+            'manual': manual,
+            'manual_label': quality.label(manual),
+            'auto_reason': self._auto_reason if auto else '',
+            'auto_signals': dict(self._auto_signals) if auto else {},
             'effective': eff,
             'effective_label': quality.label(eff),
             'negotiated': eff != local,
@@ -2005,9 +2415,22 @@ class AudioMixingNode:
                 pass
 
     def set_quality_preset(self, value: Any, *, persist: bool = True) -> str:
-        """面板切换档位。返回真正生效的档位（可能被对端协商拉低）。"""
-        name = quality.normalize(value)
-        self.config.quality_preset = name
+        """面板切换档位。传 "auto" 回到自动；其余值写入手动兜底并关掉自动。
+
+        返回真正生效的档位（可能被对端协商拉低）。
+        """
+        raw = str(value or '').strip().lower()
+        if raw == quality.AUTO:
+            self.config.quality_auto = True
+            self._auto_quality = quality.DEFAULT
+            self._auto_reason = "手动切回自动"
+            self._auto_candidate = ''
+            self._auto_candidate_hits = 0
+            name = quality.AUTO
+        else:
+            name = quality.normalize(raw)
+            self.config.quality_auto = False
+            self.config.quality_preset = name
         if persist:
             try:
                 self.config.save()
@@ -2015,7 +2438,9 @@ class AudioMixingNode:
                 self.note('保存音质档位失败（本次仍生效）：%s' % exc)
         self.apply_quality_preset()
         eff = self.effective_quality()
-        self.note('音质档位设为「%s」，协商生效「%s」' % (quality.label(name), quality.label(eff)))
+        self.note('音质档位设为「%s」，协商生效「%s」'
+                  % ('自动' if name == quality.AUTO else quality.label(name),
+                     quality.label(eff)))
         return eff
 
     def desired_senders(self) -> list[tuple[str, PeerEndpoints, dict[str, Any]]]:
@@ -2474,6 +2899,10 @@ class AudioMixingNode:
         self._sweep_auto_listen_hangs()
         self._apply_identity_merges()
         wanted = self.desired_senders()
+        try:
+            self._apply_send_mute(wanted)
+        except Exception as exc:
+            self.last_error = "%s: %s" % (type(exc).__name__, exc)
         wanted_ids = {rid for rid, _t, _r in wanted}
         for rid in list(self.sender.sessions.keys()):
             if rid not in wanted_ids:
@@ -2509,7 +2938,8 @@ class AudioMixingNode:
                 int(qprof['frames_per_packet']),
                 int(getattr(session, 'codec', want_codec)) if session is not None else want_codec,
                 getattr(target, 'platform', ''))
-            same_target = (session is not None and session.host == target.host
+            same_target = (session is not None and not sender_session_dead(session)
+                           and session.host == target.host
                            and session.port == target_port
                            and have_codec == int(want_codec)
                            and int(getattr(session, 'frames_per_packet', -1)) == int(expect_frames)
@@ -2519,6 +2949,8 @@ class AudioMixingNode:
                     session.gain = rule['gain']
                 continue
             if session is not None:
+                if sender_session_dead(session):
+                    self._note_once('发送端 %s 没有启动，已自动重建' % rid)
                 self.sender.remove(rid)
             source = None
             try:
@@ -2671,7 +3103,7 @@ class AudioMixingNode:
         self._reattach_stream_routes()
         try:
             from .audio.backends import netmic as _netmic
-            _netmic.set_jitter_ms(getattr(self.config, 'netmic_jitter_ms', 150))
+            _netmic.set_jitter_ms(getattr(self.config, 'netmic_jitter_ms', 50))
         except Exception:
             pass
         self._auto_play_sources()
@@ -2768,20 +3200,38 @@ class AudioMixingNode:
         except Exception:
             pass
         try:
+            # ★ 2026-11-29（审计第 1 轮）：原来是"每轮对每个可疑对端都探一次"，
+            #   而 apply_routes 每 0.5 秒跑一轮。对端掉线但路由表还在时，
+            #   TCP 连接要等满 0.8s 超时 —— 一台就能把 reconcile 拖成 1.3 秒一轮，
+            #   音量/自动收听全部跟着变慢。现在：每台主机 15 秒最多探一次，
+            #   每轮最多探一台（探活只是"补充证据"，晚几秒不影响正确性）。
+            probed = 0
+            now = time.monotonic()
             for peer in self.registry.all(include_local=True):
+                if probed >= 1:
+                    break
                 silent = self._peer_silent_for(peer)
                 if not PEER_SILENCE_GRACE_S * 0.5 <= silent <= PEER_SILENCE_GRACE_S * 4:
                     continue
                 host = str(getattr(peer, 'host', '') or '')
                 if not host:
                     continue
+                key = host.strip().lower()
+                if now - float(self._liveness_probe_at.get(key) or 0.0) < 15.0:
+                    continue
+                self._liveness_probe_at[key] = now
+                probed += 1
                 port = int(getattr(peer, 'web_port', 0) or 0) or 17800
                 try:
-                    with urllib.request.urlopen('http://%s:%d/api/status' % (host, port), timeout=0.8) as resp:
+                    with urllib.request.urlopen('http://%s:%d/api/status' % (host, port), timeout=0.6) as resp:
                         json.loads(resp.read().decode('utf-8'))
                 except Exception:
                     continue
                 self._note_peer_seen(peer.node_id, host)
+            if len(self._liveness_probe_at) > 256:
+                cutoff = now - 300.0
+                self._liveness_probe_at = {k: v for k, v in self._liveness_probe_at.items()
+                                           if float(v or 0.0) >= cutoff}
         except Exception:
             return
 
@@ -6190,6 +6640,9 @@ class AudioMixingNode:
         spec = dict(self.default_source_spec())
         selector = (rule.get("source_device") or "").strip()
         if selector:
+            # ★ 2.46.22：路由上选的音源也可能被驱动改名，和默认音源走同一套归一。
+            selector = self._resolve_device_name(
+                selector, "loopback" if self._selector_is_loopback(selector) else "capture")
             spec = audio_base.spec_for_selector(spec, selector)
             # A route may name any input: a loopback of a playback device, a
             # microphone, or a phone that arrived over Bluetooth A2DP.
@@ -6249,6 +6702,8 @@ class AudioMixingNode:
 
     def _single_source_spec(self, selector: str) -> dict[str, Any]:
         """A full spec for one selector, with the right capture direction."""
+        selector = self._resolve_device_name(
+            selector, "loopback" if self._selector_is_loopback(selector) else "capture")
         spec = audio_base.spec_for_selector(dict(self.default_source_spec()), selector)
         spec["loopback"] = self._selector_is_loopback(selector)
         return spec
@@ -6256,7 +6711,7 @@ class AudioMixingNode:
     def _sink_spec_for(self, rule: dict[str, Any]) -> dict[str, Any]:
         spec = dict(self.default_sink_spec())
         if rule.get("sink_device"):
-            spec["device"] = rule["sink_device"]
+            spec["device"] = self._resolve_device_name(rule["sink_device"], "render")
         return spec
 
     def _start_sink(self, route_id: str, rule: dict[str, Any]) -> SinkEngine | None:

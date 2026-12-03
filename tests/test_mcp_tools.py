@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import pathlib
+import tempfile
 import unittest
+from unittest import mock
 
 from audiomixing import mcp_server as mcp
 
@@ -40,6 +44,37 @@ class TestDeviceResolve(unittest.TestCase):
         matches = mcp._resolve("sink-1", peers, devices)
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]["kind"], "sink")
+
+
+class TestAuditFailure(unittest.TestCase):
+    """★ 2.46.15：审计日志写不进去只能记原因，不能让工具调用失败。"""
+
+    def test_bad_appdata_does_not_raise_and_records_reason(self):
+        with tempfile.TemporaryDirectory(prefix="am-audit-") as tmp:
+            blocker = pathlib.Path(tmp) / "not-a-directory"
+            blocker.write_text("x", encoding="utf-8")
+            before = mcp._AUDIT_ERROR_COUNT
+            with mock.patch.dict(os.environ, {"APPDATA": str(blocker)}):
+                mcp._audit("selftest", {"a": 1}, {"ok": True})
+            self.assertEqual(mcp._AUDIT_ERROR_COUNT, before + 1)
+            self.assertRegex(mcp._AUDIT_LAST_ERROR,
+                             r"(FileExistsError|NotADirectoryError)")
+
+
+class TestJsonRpcRobustness(unittest.TestCase):
+    """★ 2026-11-30：一条坏消息只能回错误，不能把整个 MCP 进程带走。"""
+
+    def test_non_object_params_gets_invalid_params(self):
+        reply = mcp._handle({"jsonrpc": "2.0", "id": 7, "method": "initialize",
+                             "params": []})
+        self.assertEqual(reply["id"], 7)
+        self.assertEqual(reply["error"]["code"], -32602)
+
+    def test_non_object_arguments_gets_invalid_params(self):
+        reply = mcp._handle({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                             "params": {"name": "get_state", "arguments": ["x"]}})
+        self.assertEqual(reply["id"], 8)
+        self.assertEqual(reply["error"]["code"], -32602)
 
 
 if __name__ == "__main__":

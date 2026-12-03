@@ -1388,7 +1388,12 @@ public final class Discovery {
             // ★ 2.42.2：对端广播端口。老版本没有这个键 → 0（不向它发广播）。
             peer.broadcastPort = o.optInt("broadcast_port", 0);
             // ★ 2.42.3：对端档位。老版本没有这个键 → 空（协商时按均衡处理）。
-            peer.quality = o.optString("quality", "");
+            // ★ 2.46.13：档位变化也要触发 onPeersChanged，手机才能跟随电脑的自动升/降档。
+            String peerQuality = o.optString("quality", "");
+            if (!peerQuality.equals(peer.quality)) {
+                peer.quality = peerQuality;
+                dirty = true;
+            }
             int wp = o.optInt("web_port", 0);
             if (wp >= 0) {
                 peer.webPort = wp;

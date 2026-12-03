@@ -18,8 +18,8 @@
 
     档位    重采样 CPU     抖动缓冲起点   缓冲区间
     流畅    ≈ 8%          40 ms         20–90 ms
-    均衡    ≈ 18%         55 ms         25–150 ms
-    高音质  ≈ 28%         80 ms         40–200 ms
+    均衡    ≈ 18%         40 ms         20–150 ms
+    高音质  ≈ 28%         55 ms         25–200 ms
 
 Opus 码率/复杂度只在 codec=opus 时生效；PCM16 是无损的，码率由采样格式决定，
 所以三档在 PCM 下主要差在帧长（包数）、抖动缓冲与重采样质量。
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from typing import Any
 
-#: 默认档。老配置里没有这个键 → 均衡（= 2.42.2 行为，不迁移也不改变听感）。
+#: 默认档。老配置里没有这个键 → 均衡（默认档）。
 DEFAULT = "balanced"
 
 #: 档位顺序（0 最低预算）。协商取较小值就靠这个顺序。
@@ -50,27 +50,27 @@ PRESETS: dict[str, dict[str, Any]] = {
         "opus_complexity": 2,
         "resample_zero_crossings": 8,  # 重采样抽头更少 = CPU 更低
     },
-    # 默认：与 2.42.2 完全一致（10ms 一包、55/25/150、128k、复杂度 6、10 过零）。
+    # 默认：10ms 一包，40/20/150 —— 缓冲是上限不是门槛，先开播再按丢包涨。
     "balanced": {
         "label": "均衡",
         "rank": 1,
-        "hint": "默认档，大多数机器用这个：等同 2.42.2 之前的行为。",
+        "hint": "默认档，大多数机器用这个：10ms 一包，低延迟优先。",
         "frames_per_packet": 480,
-        "jitter_start_ms": 55.0,
-        "jitter_min_ms": 25.0,
+        "jitter_start_ms": 40.0,
+        "jitter_min_ms": 20.0,
         "jitter_max_ms": 150.0,
         "opus_bitrate": 128000,
         "opus_complexity": 6,
-        "resample_zero_crossings": 16,  # = 2.42.2 的默认值（均衡必须等同于旧行为）
+        "resample_zero_crossings": 16,
     },
-    # 机器够好：更高码率与编码复杂度、更贵的重采样、更深的缓冲换稳定与音质。
+    # 机器够好：更高码率与编码复杂度、更贵的重采样、稍深的缓冲换稳定与音质。
     "high": {
         "label": "高音质",
         "rank": 2,
         "hint": "机器够好选这个：主动吃性能换音质，CPU 占用会上去。",
         "frames_per_packet": 480,
-        "jitter_start_ms": 80.0,
-        "jitter_min_ms": 40.0,
+        "jitter_start_ms": 55.0,
+        "jitter_min_ms": 25.0,
         "jitter_max_ms": 200.0,
         "opus_bitrate": 192000,
         "opus_complexity": 10,
@@ -83,6 +83,67 @@ def normalize(value: Any) -> str:
     """任何输入都收敛到一个合法档位名；认不出 = 均衡（老配置/坏配置不改变现有听感）。"""
     text = str(value or "").strip().lower()
     return text if text in PRESETS else DEFAULT
+
+
+#: ★ 2.46.13：「自动」是默认策略，不是第四个档位 —— 系统按下面的信号自己选
+#: smooth / balanced / high，手动三档只作为排障兜底。
+AUTO = "auto"
+
+#: 自动判定的阈值。写在这里而不是散在引擎里，单测和诊断页能读到同一份口径。
+AUTO_CPU_HIGH = 0.85        # 系统 CPU 持续高于 85% → 流畅
+AUTO_CPU_LOW = 0.55         # 低于 55% 才允许升到高音质
+AUTO_OUT_LOSS_HIGH = 2.0    # 对端上报的丢包率（%）高于 2% → 流畅
+AUTO_IN_BAD_HIGH = 1.0      # 本机接收迟到/欠载率（%）高于 1% → 加深缓冲
+AUTO_CLEAN = 0.2            # 低于 0.2% 才算干净
+AUTO_CPU_IN_BAD_MAX = 0.75  # 接收卡顿时 CPU 超过 75% 就不再加缓冲
+
+
+def auto_choice(signals: dict[str, Any] | None = None) -> tuple[str, str]:
+    """自动档的判定：返回 (档位, 人话原因)。
+
+    三档本质是性能预算，所以自动判定看的是「现在缺什么」：
+      · CPU 吃紧 / 对端丢包 → 流畅（低预算，先把声音稳住）；
+      · 本机接收迟到、欠载 → 高音质（更深缓冲），但 CPU 已经偏高时保持均衡；
+      · 链路干净、CPU 有余量、而且真的在用 Opus → 高音质（码率才有意义）；
+      · 其余一律均衡。PCM16 是无损的，没有 Opus 时升到高音质并不会更好听。
+    """
+    signals = signals or {}
+    active = bool(signals.get("active"))
+    if not active:
+        return "balanced", "当前没有音频在流，按均衡待机"
+    cpu = signals.get("cpu_load")
+    try:
+        cpu = float(cpu) if cpu is not None else None
+    except (TypeError, ValueError):
+        cpu = None
+    try:
+        out_loss = float(signals.get("out_loss_pct") or 0.0)
+    except (TypeError, ValueError):
+        out_loss = 0.0
+    try:
+        in_bad = max(float(signals.get("in_late_pct") or 0.0),
+                     float(signals.get("in_underrun_pct") or 0.0))
+    except (TypeError, ValueError):
+        in_bad = 0.0
+    cpu_high = cpu is not None and cpu >= AUTO_CPU_HIGH
+    # ★ 2026-11-30（用户决定）：CPU 读数拿不到时按「有余量」处理，允许升到高音质。
+    #   之前审计曾改成保守（读不到就不升），但那会让采集失败的机器永远停在均衡；
+    #   用户明确选择保留升档能力，所以这里恢复 fail-open。
+    cpu_low = cpu is None or cpu <= AUTO_CPU_LOW
+    opus = bool(signals.get("opus"))
+    if cpu_high:
+        return "smooth", "CPU 持续高于 %d%%，先降档保流畅" % round(AUTO_CPU_HIGH * 100)
+    if out_loss >= AUTO_OUT_LOSS_HIGH:
+        return "smooth", "对端上报丢包 %.1f%%，降档保稳定" % out_loss
+    if in_bad >= AUTO_IN_BAD_HIGH:
+        if cpu is not None and cpu > AUTO_CPU_IN_BAD_MAX:
+            return "balanced", "本机接收有卡顿，但 CPU 已偏高，保持均衡"
+        return "high", "本机接收迟到/欠载 %.1f%%，加深缓冲" % in_bad
+    if opus and cpu_low and out_loss <= AUTO_CLEAN and in_bad <= AUTO_CLEAN:
+        return "high", "链路干净、CPU 有余量，Opus 提档"
+    if opus:
+        return "balanced", "链路或 CPU 还不够稳，保持均衡"
+    return "balanced", "PCM16 无损，按均衡最划算"
 
 
 def profile(name: Any) -> dict[str, Any]:

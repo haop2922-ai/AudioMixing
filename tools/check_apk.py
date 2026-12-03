@@ -1,4 +1,4 @@
-"""APK 验收检查：清单节点、类是否都在、中文有没有被编码坑弄乱。
+﻿"""APK 验收检查：清单节点、类是否都在、中文有没有被编码坑弄乱。
 
 不依赖任何第三方库，也不启动任何 exe —— 直接读 zip 和 dex。
 （aapt2 的清单 dump 由调用方另跑，这里补它看不到的东西：dex 里的类与中文字符串。）
@@ -33,8 +33,8 @@ except Exception:  # pragma: no cover - Python < 3.7 或非常规 stdout
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
-RELEASE_DEFAULT = ROOT / "release/GOGO/AudioMixing-手机版-v2.31.7.apk"
-REQUIRED_VERSION = "2.31.7"
+RELEASE_DEFAULT = ROOT / "release/GOGO/AudioMixing-手机版-v2.31.13.apk"
+REQUIRED_VERSION = "2.31.13"
 # 2.10 的手机音量联动符号 + 2.11 的送声音档位字段（电脑端准入判据靠它）
 # + 2.12 的防自环扩展段字段（音频帧 originId/hop）。
 # 2.14 新增：bt_name / bt_mac（手机自报蓝牙身份，电脑端合并 WiFi/蓝牙链路的证据）。
@@ -69,16 +69,23 @@ REQUIRED_SYMBOLS = ["mediaVolumeRatio", "mediaVolumeRatioFor", "send_mode", "ori
                     # 2.31.6（代码审查）：自检用尝试轮数
                     "beaconRounds", "discoveryAttempts",
                     # 2.31.7：按真实前缀发定向广播 + 手动 IP 覆盖全部发现端口
-                    "localBroadcasts", "getInterfaceAddresses"]
-PAYLOAD = ROOT / "tools/installer_payload/AudioMixing-手机版-v2.31.7.apk"
+                    "localBroadcasts", "getInterfaceAddresses",
+                    # 2.31.8：手机跟随电脑的自动音质档位（不再手选）
+                    "followQuality", "ADVERTISED_QUALITY", "applyFollowedQuality",
+                    # 2.31.10：低延迟抖动缓冲（深度预缓冲 + 短缺口不重置）
+                    # 2.31.13：30ms 开播预缓冲 + 80ms 采集环形缓冲
+                    # 2.31.13：Opus 丢包韧性（FEC/PLC 补包 + 序号对齐）
+                    "PREBUFFER_MS", "GAP_RESET_MS", "CAPTURE_BUFFER_BLOCKS",
+                    "MAX_CONCEAL_PACKETS", "decodeFec"]
+PAYLOAD = ROOT / "tools/installer_payload/AudioMixing-手机版-v2.31.13.apk"
 # 交付副本全部改为**带版本号**的文件名（用户实机装错过版本，第 6 条）。
 # ★ v2.33（Q2 交付）：把桌面、面板 ui 目录、构建输出也纳入逐份哈希比对 ——
 #   用户明确要求 APK 至少覆盖这六处，缺一处就可能在"扫码装 App"时发错包。
-DESKTOP_APK = pathlib.Path.home() / "Desktop" / "AudioMixing-手机版-v2.31.7.apk"
-DELIVERY_COPIES = [ROOT / "release/GOGO/AudioMixing-手机版-v2.31.7.apk",
-                   ROOT / "release/AudioMixing-手机版-v2.31.7.apk",
+DESKTOP_APK = pathlib.Path.home() / "Desktop" / "AudioMixing-手机版-v2.31.13.apk"
+DELIVERY_COPIES = [ROOT / "release/GOGO/AudioMixing-手机版-v2.31.13.apk",
+                   ROOT / "release/AudioMixing-手机版-v2.31.13.apk",
                    PAYLOAD,
-                   ROOT / "audiomixing/ui/AudioMixing-手机版-v2.31.7.apk",
+                   ROOT / "audiomixing/ui/AudioMixing-手机版-v2.31.13.apk",
                    DESKTOP_APK,
                    DEFAULT]
 

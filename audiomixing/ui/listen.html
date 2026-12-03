@@ -68,6 +68,10 @@
 <script>
 const $ = (id) => document.getElementById(id);
 let ws = null, ctx = null, gain = null, playAt = 0, playing = false;
+// ★ 2.46.18：60ms 起步，晚了自动涨到 150ms。局域网干净链路不再白送 150ms。
+let audioLead = 0.06;
+let leadClean = 0;
+const MIN_LEAD = 0.06, MAX_LEAD = 0.15;
 let lost = 0, recv = 0, startedAt = 0, rate = 24000, ch = 1;
 let quality = localStorage.getItem('am-listen-q') || '';
 let fmtLabel = 'PCM · 等待格式…';
@@ -146,7 +150,9 @@ async function start(){
     setState('无法启动音频：' + e.message, 'err');
     return stop();
   }
-  playAt = ctx.currentTime + 0.15;   // small lead so the first blocks are not late
+  audioLead = MIN_LEAD;
+  leadClean = 0;
+  playAt = ctx.currentTime + audioLead;   // small lead so the first blocks are not late
   lost = 0; recv = 0; startedAt = Date.now();
   openSocket();
 }
@@ -190,11 +196,25 @@ function openSocket(){
     const src = ctx.createBufferSource();
     src.buffer = buf; src.connect(gain);
     const now = ctx.currentTime;
-    if(playAt < now + 0.05) playAt = now + 0.05;   // fell behind: resync, drop old lead
+    if(playAt < now + 0.05){
+      // 落后了：先加 20ms 余量，再按新余量重排；干净链路下一轮会慢慢落回 60ms。
+      audioLead = Math.min(MAX_LEAD, audioLead + 0.02);
+      playAt = now + audioLead;
+    }
     src.start(playAt);
     playAt += buf.duration;
     const backlog = playAt - now;
-    if(backlog > 1.2){ playAt = now + 0.15; lost++; }
+    if(backlog > 1.2){ playAt = now + audioLead; lost++; }
+    // 连续 1 秒不落后，就把多出来的余量每次收 10ms，慢慢回到 60ms。
+    if(playAt >= now + 0.04){
+      leadClean++;
+      if(leadClean >= 100 && audioLead > MIN_LEAD){
+        audioLead = Math.max(MIN_LEAD, audioLead - 0.01);
+        leadClean = 0;
+      }
+    }else{
+      leadClean = 0;
+    }
     $('buf').textContent = Math.round(backlog * 1000) + ' ms';
     $('lat').textContent = fmtTime(backlog);
     $('lost').textContent = String(lost);

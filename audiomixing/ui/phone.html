@@ -182,6 +182,10 @@ let mode = (qMode === 'mic' || qMode === 'listen') ? qMode : pathMode;
 const PHONE_NAME = (qs.get('name') || '手机').slice(0, 32) || '手机';
 
 let ws = null, ctx = null, gainNode = null, playAt = 0, running = false, busy = false;
+// ★ 2.46.18：60ms 起步，晚了自动涨到 150ms；干净链路慢慢回到 60ms。
+let audioLead = 0.06;
+let leadClean = 0;
+const MIN_LEAD = 0.06, MAX_LEAD = 0.15;
 let lost = 0, recv = 0, rate = 24000, ch = 1, backlog = 0;
 let listenQuality = localStorage.getItem('am-listen-q') || '';
 let fmtLabel = 'PCM · 等待格式…';
@@ -312,7 +316,9 @@ async function startListen(){
     setState('无法启动音频：' + e.message, 'err');
     return false;
   }
-  playAt = ctx.currentTime + 0.15;
+  audioLead = MIN_LEAD;
+  leadClean = 0;
+  playAt = ctx.currentTime + audioLead;
   lost = 0; recv = 0; lastMsgAt = 0;
   return true;
 }
@@ -359,11 +365,24 @@ function openSocket(){
     const src = ctx.createBufferSource();
     src.buffer = buf; src.connect(gainNode);
     const now = ctx.currentTime;
-    if(playAt < now + 0.05) playAt = now + 0.05;
+    if(playAt < now + 0.05){
+      audioLead = Math.min(MAX_LEAD, audioLead + 0.02);
+      playAt = now + audioLead;
+      leadClean = 0;
+    }
     src.start(playAt);
     playAt += buf.duration;
     backlog = playAt - now;
-    if(backlog > 1.2){ playAt = now + 0.15; lost++; }
+    if(backlog > 1.2){ playAt = now + audioLead; lost++; }
+    if(playAt >= now + 0.04){
+      leadClean++;
+      if(leadClean >= 100 && audioLead > MIN_LEAD){
+        audioLead = Math.max(MIN_LEAD, audioLead - 0.01);
+        leadClean = 0;
+      }
+    }else{
+      leadClean = 0;
+    }
     pushLevel(peak);
     if(mode === 'listen'){
       $('metric').textContent = String(Math.round(Math.min(1, peak) * 100));
