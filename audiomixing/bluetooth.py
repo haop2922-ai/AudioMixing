@@ -113,8 +113,10 @@ $status   = $env:AUDIOMIXING_BT_STATUS
 function Write-Status($s) {
   try {
     $tmp = $status + ".tmp"
-    [System.IO.File]::WriteAllText($tmp, $s)
-    Move-Item -Force -Path $tmp -Destination $status
+    # PowerShell 5.1 的 Move-Item -Force 在目标被读取/已存在时可能报
+    # “Cannot create a file when that file already exists”；状态只有几十字节，
+    # 直接覆盖写更稳，读取端对空/半写状态已有重试。
+    [System.IO.File]::WriteAllText($status, $s)
   } catch { }
 }
 try {
@@ -158,8 +160,10 @@ $triedOpen = $false
 function Write-Status($s) {
   try {
     $tmp = $status + ".tmp"
-    [System.IO.File]::WriteAllText($tmp, $s)
-    Move-Item -Force -Path $tmp -Destination $status
+    # PowerShell 5.1 的 Move-Item -Force 在目标被读取/已存在时可能报
+    # “Cannot create a file when that file already exists”；状态只有几十字节，
+    # 直接覆盖写更稳，读取端对空/半写状态已有重试。
+    [System.IO.File]::WriteAllText($status, $s)
   } catch { }
 }
 try {
@@ -922,10 +926,24 @@ def always_on(device_id: str) -> dict[str, Any]:
         pid_file = _STATE_DIR / ("%s.pid" % key)
         if sentinel.is_file() and pid_file.is_file():
             current = status(device_id)
-            if (current.startswith("always:") and not current.startswith("always:error:")
-                    and _alive(_pid(pid_file))):
+            reusable = (current.startswith("always:")
+                        and not current.startswith(("always:error:", "always:closing",
+                                                    "always:closed"))
+                        and _alive(_pid(pid_file)))
+            # StartAsync 的等待上限是 15 秒；超过 20 秒仍停在 starting，说明助手
+            # 可能卡在同步 WinRT 调用里。不能仅凭“进程还活着”就无限复用。
+            if reusable and current.startswith("always:starting"):
+                try:
+                    age_s = time.time() - pid_file.stat().st_mtime
+                except OSError:
+                    age_s = 0.0
+                if age_s > 20.0:
+                    reusable = False
+            if reusable:
                 return {"ok": True, "state": current, "pid": _pid(pid_file), "reused": True}
-            _stop_helper(pid_file)
+            if not _stop_helper(pid_file):
+                return {"ok": False, "state": "busy",
+                        "error": "旧蓝牙助手没有退出，已取消重新打开，避免两个连接互相抢占。"}
         try:
             started = _launch(device_id, _ALWAYS_SCRIPT, "always:starting")
         except OSError as exc:
@@ -969,8 +987,14 @@ def always_off(device_id: str) -> dict[str, Any]:
             (_STATE_DIR / ("%s.keep" % key)).unlink(missing_ok=True)
         except OSError:
             pass
-        _stop_helper(_STATE_DIR / ("%s.pid" % key))
-        _forget(device_id)
+        stopped = _stop_helper(_STATE_DIR / ("%s.pid" % key))
+        # 只有确认进程已退出才清理 pid/status/log；失败时保留现场，便于诊断和重试。
+        if stopped:
+            _forget(device_id)
+    if not stopped:
+        return {"ok": False, "state": "busy",
+                "error": "旧蓝牙助手没有退出；为避免两个连接互相抢占，已取消本次重启。"
+                         "请先关闭蓝牙卡片再打开，或在任务管理器结束残留的 PowerShell 助手。"}
     return {"ok": True, "state": "off"}
 
 
@@ -988,21 +1012,47 @@ def _pid(pid_file: pathlib.Path) -> int | None:
         return None
 
 
-def _stop_helper(pid_file: pathlib.Path) -> None:
-    """Make sure a helper that is no longer wanted really goes away."""
-    pid = _pid(pid_file)
-    if pid is None or sys.platform != "win32":
-        return
-    for _ in range(6):
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return
-        time.sleep(0.3)
+def _stop_helper(pid_file: pathlib.Path, *, grace_s: float = 4.0,
+                 settle_s: float = 0.8) -> bool:
+    """Stop one helper and return whether its process is gone.
+
+    ★ 2.46.30：旧实现用 ``os.kill(pid, 0)`` 探测进程，但 Windows 上这不是探测，
+    而是直接终止进程；PowerShell 来不及执行 ``$conn.Close()``。随后立刻启动新连接，
+    旧 A2DP 通路可能还没释放，所以用户看到“重启按钮无效，手动关闭再打开才恢复”。
+
+    现在先删除 keep 哨兵，让脚本自己关闭 WinRT 连接并退出；超时才 taskkill。
+    进程消失后再等待片刻，给 Windows 音频端点/蓝牙协议栈留出释放时间。
+    """
+    sentinel = pid_file.with_suffix(".keep")
     try:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], creationflags=_NO_WINDOW, capture_output=True, timeout=10)
+        sentinel.unlink(missing_ok=True)
+    except OSError:
+        pass
+    pid = _pid(pid_file)
+    if pid is None:
+        time.sleep(max(0.0, settle_s))
+        return True
+    if not _alive(pid):
+        time.sleep(max(0.0, settle_s))
+        return True
+    deadline = time.monotonic() + max(0.0, grace_s)
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            time.sleep(max(0.0, settle_s))
+            return True
+        time.sleep(0.2)
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       creationflags=_NO_WINDOW, capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            time.sleep(max(0.0, settle_s))
+            return True
+        time.sleep(0.2)
+    return not _alive(pid)
 
 
 def disconnect(device_id: str) -> dict[str, Any]:
@@ -1012,9 +1062,11 @@ def disconnect(device_id: str) -> dict[str, Any]:
         sentinel = _STATE_DIR / ("%s.keep" % key)
         pid_file = _STATE_DIR / ("%s.pid" % key)
         sentinel.unlink(missing_ok=True)
-        _stop_helper(pid_file)
-        _forget(device_id)
-    return {"ok": True, "state": "closed"}
+        stopped = _stop_helper(pid_file)
+        if stopped:
+            _forget(device_id)
+    return {"ok": stopped, "state": "closed" if stopped else "busy",
+            **({} if stopped else {"error": "旧蓝牙助手没有退出，连接可能仍被占用。"})}
 
 
 def disconnect_all() -> dict[str, Any]:

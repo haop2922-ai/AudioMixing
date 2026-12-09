@@ -818,7 +818,17 @@ _LOCAL_IPS_LOCK = threading.Lock()
 
 
 def _is_local_client(ip: str) -> bool:
-    """这个请求是不是这台电脑自己发的（回环地址或本机网卡 IP）。"""
+    """这个请求是不是这台电脑自己发的（回环地址或本机网卡 IP）。
+
+    ★ 2.46.27（用户反馈）：原来只认 `socket.gethostbyname_ex(hostname)` 返回的地址。
+    这台机器同时有有线 192.168.0.102 和无线 192.168.0.103，而 hostname 解析
+    只回了 .102 —— 用户用 .103 打开面板时，服务端把他当成局域网设备，
+    `/api/config` 不回令牌，设置页里就是空白。
+
+    现在改成和 `_host_allowed()` 同源：直接列本机所有网卡地址
+    （`disc.lan_report().interfaces`），再补 hostname 解析结果。
+    只要是本机网卡上的地址，用哪个 IP 打开都能看到令牌。
+    """
     host = str(ip or "").strip().lower()
     if host in ("127.0.0.1", "::1", "localhost"):
         return True
@@ -826,11 +836,21 @@ def _is_local_client(ip: str) -> bool:
     now = time.monotonic()
     with _LOCAL_IPS_LOCK:
         if now - _LOCAL_IPS_AT > 30.0 or not _LOCAL_IPS:
+            ips: set[str] = set()
             try:
-                _LOCAL_IPS.clear()
-                _LOCAL_IPS.update(str(a) for a in socket.gethostbyname_ex(socket.gethostname())[2])
+                ips.update(str(i.get("address") or "").strip().lower()
+                           for i in (disc.lan_report().get("interfaces") or [])
+                           if str(i.get("address") or "").strip())
+            except Exception:
+                pass
+            try:
+                ips.update(str(a).strip().lower()
+                           for a in socket.gethostbyname_ex(socket.gethostname())[2])
             except OSError:
                 pass
+            ips.add("127.0.0.1")
+            _LOCAL_IPS.clear()
+            _LOCAL_IPS.update(ips)
             _LOCAL_IPS_AT = now
         return host in _LOCAL_IPS
 
@@ -1095,6 +1115,16 @@ class AudioMixingApi:
                  restart_argv: list[str] | None = None) -> None:
         self.node = node
         self.web = web
+        # ★ 2.46.29：设置请求会对 config 做整表读改写（尤其 channel_muted /
+        #   smart_link）。HTTP 服务是多线程的，并发点两张设备卡曾互相覆盖，
+        #   8 个并发静音更新最终一条都不剩。所有 set_settings 串行执行。
+        self._settings_lock = threading.RLock()
+        # ★ 2.46.29：端口保存后运行中的 config 会恢复旧值，但磁盘上是等待重启的
+        #   新值。普通设置保存必须继续写待重启值，否则一次无关的频道/音量修改就会
+        #   把新端口覆盖回旧值。None 表示当前没有待重启差异。
+        self._pending_ports: dict[str, int] | None = None
+        # Config.save() 的其他调用点（手机音源、蓝牙等）也必须保留待重启端口。
+        setattr(node.config, "_pending_ports", None)
         self.on_routes_changed = on_routes_changed
         # ★ 2026-11-01 用户：「修改端口号后自动重启」。
         #   这里存的是**重启时该带的命令行参数**：
@@ -1930,8 +1960,14 @@ class AudioMixingApi:
         except OSError as exc:
             raise ApiError("保存「常开」名单失败：%s" % exc, 500)
         if restart:
-            # 先真正断开并停掉旧助手，再按「打开」的链路重新挂一个。
-            bluetooth.always_off(device_id)
+            # 先真正断开并等旧助手退出，再按「打开」的链路重新挂一个。
+            # always_off 现在会给 WinRT conn.Close() 留时间；旧进程仍活着时绝不能
+            # 再启动一个助手，否则两个 A2DP 连接会继续互相抢占。
+            stopped = bluetooth.always_off(device_id)
+            if not stopped.get("ok", False):
+                return {"ok": False, "restarted": False,
+                        "state": stopped.get("state") or "busy",
+                        "error": stopped.get("error") or "旧蓝牙连接尚未退出"}
             result = bluetooth.always_on(device_id)
             result["restarted"] = True
             if result.get("ok"):
@@ -3543,6 +3579,60 @@ class AudioMixingApi:
         return True, ""
 
     def set_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        # 整个事务串行：锁必须覆盖“读旧名单→修改→save”，不能只包 save。
+        with self._settings_lock:
+            return self._set_settings_locked(payload)
+
+    def _set_settings_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
+        node = self.node
+        # ★ 2.46.29：同一请求可能同时带频道、静音和音源等字段。前面的字段先改了
+        #   内存，后面的非法值/端口占用/写盘失败会抛错；若不回滚，客户端收到 400
+        #   却发现频道已切换，而且下一次普通保存会把这次“失败”的状态落盘。
+        #   在入口做快照：列表/字典也复制，回滚不会被后续 append 绕过。
+        settings_snapshot = {
+            key: (list(value) if isinstance(value, list)
+                  else dict(value) if isinstance(value, dict)
+                  else value)
+            for key, value in vars(node.config).items()
+        }
+        runtime_snapshot = (
+            str(getattr(node, "name", "")),
+            str(getattr(node.sender, "node_name", "")),
+            str(getattr(node.beacon, "name", "")) if node.beacon is not None else None,
+        )
+        save_state = {"completed": False}
+        pending_before = (dict(self._pending_ports)
+                          if self._pending_ports is not None else None)
+        try:
+            return self._apply_settings_payload(payload, save_state)
+        except Exception:
+            # 已经成功写盘后，后续刷新失败不能把内存回滚成和磁盘相反的状态。
+            if not save_state["completed"]:
+                self._restore_settings_snapshot(settings_snapshot)
+                self._pending_ports = pending_before
+                setattr(node.config, "_pending_ports", pending_before)
+                node.name, node.sender.node_name, beacon_name = runtime_snapshot
+                if node.beacon is not None and beacon_name is not None:
+                    node.beacon.name = beacon_name
+                try:
+                    node.apply_routes()
+                except Exception:
+                    pass
+                for buf in getattr(node.receiver, "buffers", {}).values():
+                    try:
+                        buf.target_frames = float(node.config.jitter_ms) * 48
+                    except Exception:
+                        pass
+            raise
+
+    def _restore_settings_snapshot(self, snapshot: dict[str, Any]) -> None:
+        # 只恢复快照里已有的字段；不删除运行期动态挂到 config 上的其他属性。
+        # 列表/字典在入口已复制，这里整体替换即可，旧引用不会再被后续逻辑修改。
+        for key, value in snapshot.items():
+            setattr(self.node.config, key, value)
+
+    def _apply_settings_payload(self, payload: dict[str, Any],
+                                save_state: dict[str, bool]) -> dict[str, Any]:
         node = self.node
         changed: list[str] = []
         smart_effect: dict[str, Any] | None = None
@@ -3559,19 +3649,69 @@ class AudioMixingApi:
         #   原来这里还有一个 auto_play（面板上那个全局勾）可以改，现在整块删掉：
         #   收不收下某台设备送来的声音，只由那张卡片上的「智连」决定（局域网 smart_link /
         #   蓝牙 autoconnect，两张名单都在这下面各自处理）。
-        for key in ("broadcast", "listen", "local"):
-            if key in payload:
-                value = bool(payload[key])
-                setattr(node.config, key, value)
-                changed.append(key)
-                # 广播与只听互斥：要么说，要么听。这是功能层的规则，
-                # 放在这里做，引擎的发送逻辑保持原样，正常的双向点对点不受影响。
-                if value and key == "broadcast" and node.config.listen:
-                    node.config.listen = False
-                    changed.append("listen")
-                elif value and key == "listen" and node.config.broadcast:
-                    node.config.broadcast = False
-                    changed.append("broadcast")
+        # ★ 2.46.25（用户 图3）：频道工作状态改成一个三选一的大键（收听 / 未工作 / 广播）。
+        #   以前面板同时提交 `broadcast` + `listen` 两个布尔值，下面的互斥逻辑会按
+        #   "先看到哪个"来回把另一个关掉，结果两边都不对 —— 这就是"互斥一直没做好"。
+        #   现在以 `channel_mode` 为唯一真相：一次只落一个状态，严格互斥。
+        if "channel_mode" in payload:
+            mode = str(payload.get("channel_mode") or "").strip().lower()
+            if mode not in ("listen", "off", "broadcast"):
+                raise ApiError("channel_mode 只能是 listen / off / broadcast", 400)
+            want_broadcast = mode == "broadcast"
+            want_listen = mode == "listen"
+            if (want_broadcast != bool(node.config.broadcast)
+                    or want_listen != bool(node.config.listen)):
+                node.config.broadcast = want_broadcast
+                node.config.listen = want_listen
+                changed.extend(["broadcast", "listen"])
+        elif "broadcast" in payload or "listen" in payload:
+            # 兼容命令行/旧页面：两个布尔值同时出现时"广播优先"，一次定死，
+            # 不再像以前那样先写一个再被另一个回写。
+            want_broadcast = bool(payload.get("broadcast", node.config.broadcast))
+            want_listen = bool(payload.get("listen", node.config.listen))
+            # ★ 2.46.28：只提交 listen=true 是旧客户端明确要切到收听。若仍把
+            #   未提交的 broadcast 按当前 true 计入，下面的“广播优先”会把这次
+            #   请求重新压回广播，旧面板/脚本就永远无法退出广播。两个字段同时
+            #   出现时仍保持广播优先；只提交 listen=false 时不主动关闭广播。
+            if ("listen" in payload and "broadcast" not in payload
+                    and want_listen):
+                want_broadcast = False
+            if want_broadcast:
+                want_listen = False
+            elif want_listen:
+                want_broadcast = False
+            if (want_broadcast != bool(node.config.broadcast)
+                    or want_listen != bool(node.config.listen)):
+                node.config.broadcast = want_broadcast
+                node.config.listen = want_listen
+                changed.extend(["broadcast", "listen"])
+        if "local" in payload:
+            node.config.local = bool(payload["local"])
+            changed.append("local")
+        if "channel_mute" in payload:
+            # 逐台设备的「听 / 不听」：channel_mute={"node_id": "...", "listen": false}
+            spec = payload.get("channel_mute") or {}
+            if not isinstance(spec, dict):
+                raise ApiError("channel_mute 需要 {\"node_id\": ..., \"listen\": true/false}", 400)
+            node_key = str(spec.get("node_id") or "").strip()
+            if not node_key:
+                raise ApiError("channel_mute 缺少 node_id", 400)
+            want_listen = bool(spec.get("listen", True))
+            before = [str(x) for x in (node.config.channel_muted or []) if str(x).strip()]
+            # ★ 2.46.28：历史上可能按旧 node_id / device_id / host 存过多个键。
+            #   只删本次提交的 node_id，会留下仍命中收包过滤的旧别名，导致用户
+            #   点了“听”却恢复不了。增删都按这台设备的完整身份集合处理。
+            mute_keys = {node_key.strip().lower()}
+            try:
+                mute_keys.update(node._channel_mute_identity_keys(node_key))
+            except Exception:
+                pass
+            kept = [x for x in before if x.strip().lower() not in mute_keys]
+            if not want_listen:
+                kept.append(node_key)
+            if kept != before:
+                node.config.channel_muted = kept
+                changed.append("channel_muted")
         if "launch_at_login" in payload or "autostart_method" in payload:
             # ★ v2.36：开关与方式一起处理。换方式时 set_windows_autostart 会先把旧方式
             #   清干净再写新的 —— 两种方式永远只留一种，不会开机起两次。
@@ -3756,6 +3896,9 @@ class AudioMixingApi:
         previous_ports = {k: getattr(node.config, k)
                           for k in ("web_port", "audio_port", "broadcast_port", "discovery_port")}
         real_port_changes: dict[str, int] = {}
+        # 对“本次明确提交的端口”计算是否需要重启。若它与当前运行值相同、但磁盘上
+        # 还有更早的待重启值，本次提交表示用户要取消那次修改，仍然要提示重启。
+        pending_before_ports = dict(self._pending_ports or {})
         if wanted_ports:
             current = {
                 "web_port": int(node.config.web_port),
@@ -3787,11 +3930,16 @@ class AudioMixingApi:
             #   重启后启动失败，用户看到的就是"端口改了，但软件打不开"。
             #   没变的端口跳过：本进程现在还合法地占着它。
             real_port_changes = {k: v for k, v in wanted_ports.items()
-                                 if v != previous_ports[k]}
+                                 if v != previous_ports[k]
+                                 or k in pending_before_ports}
             if real_port_changes:
                 from . import ports as _port_guard
 
                 for key, value in real_port_changes.items():
+                    # 取消待重启修改、目标就是当前运行端口时，本进程正合法占着它，
+                    # 不能再按“新端口”做空闲检查。
+                    if int(value) == int(previous_ports[key]):
+                        continue
                     if key == "web_port":
                         if not _port_guard._tcp_free(value) or not _port_guard._tcp_free(value + 1):
                             raise ApiError(
@@ -3808,15 +3956,33 @@ class AudioMixingApi:
         # ★ 只改磁盘，不改"正在跑的这份"：端口在启动时绑死了，把运行中的
         #   config.web_port 改成新值会让信标/面板横幅立刻广播一个还没监听的端口，
         #   对端照着连就是空白。运行中的值保持原样，重启后从磁盘读新端口。
+        if wanted_ports:
+            # 以本次明确提交的端口为准重新计算待重启差异；全部等于运行值时清空。
+            # 必须在 save() 前更新 Config 的保存兼容表，否则旧 pending 会覆盖
+            # 用户本次“改回当前端口/取消待重启”的明确请求。
+            self._pending_ports = {
+                key: int(value) for key, value in wanted_ports.items()
+                if int(value) != int(previous_ports[key])
+            } or None
+            setattr(node.config, "_pending_ports", self._pending_ports)
         try:
             # 嵌入到别的宿主里时由宿主注入保存路径；独立运行时走 Config 默认路径。
             # strict=True：端口是用户主动保存的，写盘失败必须如实报错。
+            # Config.save() 会自动应用当前 pending 表；普通请求不带端口时即保留
+            # 此前等待重启的新值。这里再显式应用本次 wanted，双保险。
+            save_ports = dict(previous_ports)
+            if self._pending_ports:
+                save_ports.update(self._pending_ports)
+            save_ports.update(wanted_ports)
+            for key, value in save_ports.items():
+                setattr(node.config, key, value)
             node.config.save(getattr(self, "config_save_path", None), strict=True)
         except OSError as exc:
             raise ApiError("could not save config: %s" % exc, 500)
         finally:
             for key, value in previous_ports.items():
                 setattr(node.config, key, value)
+        save_state["completed"] = True
         # ★ 2026-11-01 用户：「修改端口号后自动重启」。
         #   只有真的改了端口才重启；原样点一次保存（页面现在只提交发现端口，
         #   但命令行/测试也可能带三个）不能平白把正在跑的程序重启一遍。
@@ -5000,6 +5166,8 @@ class _Handler(BaseHTTPRequestHandler):
                             stop_transport = True
                 if turn_on:
                     node.config.broadcast = True
+                    # ★ 2.46.25：广播与收听严格互斥（用户 图3）。
+                    node.config.listen = False
                 elif stop_transport:
                     node.config.broadcast = False
                 if turn_on:

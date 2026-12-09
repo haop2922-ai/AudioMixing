@@ -1010,7 +1010,7 @@ class AudioMixingNode:
             except Exception as exc:
                 self.note('恢复上次的路由失败（已跳过）：%s' % exc)
         if announce:
-            self.beacon = BeaconService(self.registry, self.node_id, self.name, self.config.audio_port, self.config.web_port, self.source_list, self.sink_list, port=self.config.discovery_port, version=__version__, bt_provider=self._bt_names, device_id=self.device_id, instance_id=self.instance_id, broadcast_port=self.config.broadcast_port, quality=self.local_quality())
+            self.beacon = BeaconService(self.registry, self.node_id, self.name, self.config.audio_port, self.config.web_port, self.source_list, self.sink_list, port=self.config.discovery_port, version=__version__, bt_provider=self._bt_names, device_id=self.device_id, instance_id=self.instance_id, broadcast_port=self.config.broadcast_port, quality=self.local_quality(), state_provider=self._beacon_send_state)
             for peer in self.config.manual_peers:
                 host = str(peer.get('host') or '')
                 if not host:
@@ -2707,8 +2707,17 @@ class AudioMixingNode:
                             and time.time() - float(ack.get("at") or 0) <= 30.0)
             if fresh and str(report.get("listen_action") or "") == "reject":
                 rejected = True
-            recv = int(report.get("recv") or 0) if fresh else 0
-            streams = int(report.get("streams") or 0) if fresh else 0
+            # ★ 2.46.29：新对端分别上报全部流与广播流。广播页只能用后者，
+            #   否则同机的点对点流会被误认成“已收听广播”。旧对端没有
+            #   channel_* 字段，继续使用原 recv/streams 以保持兼容。
+            has_channel_detail = fresh and (
+                "channel_recv" in report or "channel_streams" in report)
+            if has_channel_detail:
+                recv = int(report.get("channel_recv") or 0)
+                streams = int(report.get("channel_streams") or 0)
+            else:
+                recv = int(report.get("recv") or 0) if fresh else 0
+                streams = int(report.get("streams") or 0) if fresh else 0
             if rejected:
                 state = "被拒"
                 detail = "对端明确拒绝了这条广播/收听请求"
@@ -2764,6 +2773,46 @@ class AudioMixingNode:
             "receiver_list": rows,
         }
 
+    def channel_broadcaster_state(self) -> list[dict[str, Any]]:
+        """★ 2.46.25（用户 图1）：正在广播的设备，以及本机听不听它。
+
+        方向和 `broadcast_receiver_state()` 相反：
+          · receiver_list = 谁在听**我**的广播；
+          · 本清单       = 谁在广播、**我**听不听它（点一下切换）。
+        只列对端自己声明 `broadcast=true` 的设备（信标/STATS，10 秒内有效），
+        不把"在线但没广播"的设备混进来 —— 那种设备没有声音可听。
+        """
+        try:
+            peers = list(self.registry.snapshot() or [])
+        except Exception:
+            peers = []
+        rows: list[dict[str, Any]] = []
+        for peer in peers:
+            node_id = str(peer.get("node_id") or "")
+            if not node_id:
+                continue
+            declared = self._peer_send_mode_for(node_id)
+            if declared is None or not bool(declared[1]):
+                continue
+            # ★ 2.46.28：与收包过滤、统计回报共用同一套身份解析。这里原来只
+            #   看快照里的 node_id/device_id/instance_id/alias_ids，漏掉 host、
+            #   旧路由身份和 _node_id_for_host() 的兜底；配置里留下这些历史键时，
+            #   会显示“在听”却实际拒收（或反过来）。
+            is_muted = self._channel_peer_is_muted(node_id)
+            rows.append({
+                "node_id": node_id,
+                "name": str(peer.get("name") or node_id),
+                "host": str(peer.get("host") or ""),
+                "online": bool(peer.get("online", float(peer.get("age_s") or 0.0) <= 90.0)),
+                "age_s": round(float(peer.get("age_s") or 0.0), 1),
+                # enabled = 用户的偏好（蓝色 = 听）；listening = 此刻真的在收。
+                "enabled": not is_muted,
+                "muted": is_muted,
+                "listening": bool(self.config.listen) and not is_muted,
+            })
+        rows.sort(key=lambda r: (0 if r.get("online") else 1, str(r.get("name") or "")))
+        return rows
+
     def channel_state(self) -> dict[str, Any]:
         """频道的实时状态，含"每个音源现在到底能不能用、广播会不会真的发出声音"。
 
@@ -2805,6 +2854,9 @@ class AudioMixingNode:
             },
             # 每个已知对端的广播接收状态（已收听 / 未收听 / 被拒 / 离线）。
             "receiver_list": list(broadcast["receiver_list"]),
+            # ★ 2.46.25：正在广播的设备（本机逐台听/不听）。与 receiver_list 方向相反。
+            "broadcasters": self.channel_broadcaster_state(),
+            "channel_muted": sorted(self._channel_muted_keys()),
             # ★ 2.42.3（第 1 条）：在线但没有广播端口的老版本对端。
             #   广播开着时它们收不到（本版不回落 47831），界面必须把名字列出来 —— 不默默静音。
             "legacy_peers": self._legacy_broadcast_peers() if self.config.broadcast else [],
@@ -3429,6 +3481,10 @@ class AudioMixingNode:
                     port = int(peer.get('audio_port') or 0)
                     if not node_id or node_id == self.node_id or not host or port <= 0:
                         continue
+                    # ★ 2.46.25：点了「不听」的设备不再收到"本机在收听"的统计 ——
+                    # 否则发送方的「广播接收端」会把本机误报成已收听。
+                    if self._channel_peer_is_muted(node_id):
+                        continue
                     # ★ 2.42.1：同一台电脑上跑两个节点时，信标会被判成 local=true；
                     #   只要 node_id 不是本机（上面已挡），它就是另一条实例，照常回统计。
                     targets.setdefault(node_id, {
@@ -3454,6 +3510,10 @@ class AudioMixingNode:
                     port = int(getattr(peer, 'audio_port', 0) or 0)
                     if not node_id or node_id == self.node_id or not host or port <= 0:
                         continue
+                    # ★ 2.46.28：这一段会把第一段因静音跳过的广播源再补回来，
+                    #   必须用同一份名单再判一次，否则对端仍误报“已收听”。
+                    if self._channel_peer_is_muted(node_id):
+                        continue
                     targets.setdefault(node_id, {
                         'node_id': node_id, 'host': host, 'port': port,
                         'sending': False, 'sent': 0, 'bytes': 0,
@@ -3475,6 +3535,10 @@ class AudioMixingNode:
         self._stats_last_keys = {k for k, t in targets.items() if t.get('sending')}
         self._stats_seen = {k: dict(t) for k, t in targets.items()}
         rx_by_peer = self._peer_recv_stats()
+        channel_rx_by_peer = self._peer_recv_stats(channel=True)
+        # ★ 2.46.26：把本机的工作状态随统计一起报给对端（广播/点对点/未送）。
+        #   电脑端对端据此才能判断"它现在是不是在广播"，面板的「正在广播的设备」才有数据。
+        send_mode_now, broadcast_now = self._beacon_send_state()
         for key in targets:
             info = targets[key]
             peer_id = str(info.get('node_id') or '')
@@ -3483,7 +3547,8 @@ class AudioMixingNode:
                 continue
             gains = self._link_gains(peer_id) if peer_id else {}
             rx = rx_by_peer.get(peer_id) or {}
-            body = {'t': 'stats', 'node': self.node_id, 'name': self.name, 'sending': bool(info.get('sending')), 'sent': int(info.get('sent') or 0), 'bytes': int(info.get('bytes') or 0), 'recv': int(rx.get('recv') or 0), 'lost': int(rx.get('lost') or 0), 'buf_ms': int(rx.get('buf_ms') or 0), 'streams': int(rx.get('streams') or 0), 'want_listen': bool(info.get('want_listen')) and (self._peer_supports_smart(peer_id) or self._smart_wants_listen(peer_id))}
+            channel_rx = channel_rx_by_peer.get(peer_id) or {}
+            body = {'t': 'stats', 'node': self.node_id, 'name': self.name, 'sending': bool(info.get('sending')), 'sent': int(info.get('sent') or 0), 'bytes': int(info.get('bytes') or 0), 'recv': int(rx.get('recv') or 0), 'lost': int(rx.get('lost') or 0), 'buf_ms': int(rx.get('buf_ms') or 0), 'streams': int(rx.get('streams') or 0), 'channel_recv': int(channel_rx.get('recv') or 0), 'channel_lost': int(channel_rx.get('lost') or 0), 'channel_buf_ms': int(channel_rx.get('buf_ms') or 0), 'channel_streams': int(channel_rx.get('streams') or 0), 'send_mode': int(send_mode_now), 'broadcast': bool(broadcast_now), 'want_listen': bool(info.get('want_listen')) and (self._peer_supports_smart(peer_id) or self._smart_wants_listen(peer_id))}
             req = info.get('listen_req')
             if req:
                 key = peer_id or host
@@ -3532,8 +3597,11 @@ class AudioMixingNode:
                 continue
         return p
 
-    def _peer_recv_stats(self) -> dict[str, dict[str, int]]:
+    def _peer_recv_stats(self, channel: bool | None = None) -> dict[str, dict[str, int]]:
         """{对端 node_id: 我从它那儿收到的包/丢包/缓冲/流数} —— 回给对端自己看。
+
+        ★ 2.46.29：``channel=True`` 只汇总广播口流，用于回传广播收听证据；
+        ``None`` 保持旧行为，汇总全部流（点对点音量/诊断仍需要）。
 
         为什么按 node_id 聚合而不是按地址：接收端的流表就是按 node_id 记的
         （见 rtpaudio.StreamInfo.node_id），一台对端可能有不止一条流（多条路由），
@@ -3549,6 +3617,8 @@ class AudioMixingNode:
         for item in streams:
             pid = str(item.get("node_id") or "")
             if not pid:
+                continue
+            if channel is not None and bool(item.get("channel", False)) != channel:
                 continue
             acc = out.setdefault(pid, {"recv": 0, "lost": 0, "buf_ms": 0, "streams": 0})
             acc["recv"] += int(item.get("packets") or 0)
@@ -3714,7 +3784,9 @@ class AudioMixingNode:
             #   只按"我发了多少"判断会把"发了但对端没收到"说成已收听。
             if node_id:
                 report = {'node_id': node_id, 'name': name, 'host': host, 'at': now}
-                for key in ('recv', 'lost', 'buf_ms', 'streams', 'sending', 'sent', 'bytes'):
+                for key in ('recv', 'lost', 'buf_ms', 'streams',
+                            'channel_recv', 'channel_lost', 'channel_buf_ms',
+                            'channel_streams', 'sending', 'sent', 'bytes'):
                     if msg.get(key) is not None:
                         try:
                             report[key] = int(msg.get(key) or 0)
@@ -4118,6 +4190,23 @@ class AudioMixingNode:
 
         return 'vol=%.2f  收到峰值=%.2f  判定=%s（系数 %.2f）' % (max(0.0, min(1.0, float(vol))), max(0.0, float(peak)), note, float(factor))
 
+    def _beacon_send_state(self) -> tuple[int, bool]:
+        """★ 2.46.26：信标里自报的 (send_mode, broadcast)。
+
+        0 = 现在没在送；1 = 点对点；2 = 广播。电脑端以前只把这两个键放在控制
+        统计里，信标不带 —— 于是「正在广播的设备」在电脑↔电脑之间永远空着。
+        每次发信标现取，用户切完工作状态两秒内对端就能看到。
+        """
+        # 和 channel_routes 同一判据：广播开着、而且真的选了音源，才算"在广播"。
+        # 空音源时一条广播规则都不建，信标里也不该说自己正在广播。
+        if bool(self.config.broadcast) and self._broadcast_sources():
+            return 2, True
+        try:
+            active = bool(self.sender.sessions)
+        except Exception:
+            active = False
+        return (1 if active else 0), False
+
     def _peer_send_mode_for(self, node_id: str) -> tuple[int, bool] | None:
         '''对端声明的 (档位, 是否广播)；没报或已过期返回 None。
 
@@ -4179,12 +4268,61 @@ class AudioMixingNode:
         mode, broadcast = item
         return mode >= 1 and not broadcast
 
+    def _channel_muted_keys(self) -> set[str]:
+        '''本机明确「不听」的对端身份键（小写）。空集合 = 正在广播的设备全听。'''
+        return {str(x).strip().lower() for x in (self.config.channel_muted or [])
+                if str(x).strip()}
+
+    def _channel_mute_identity_keys(self, node_id: str) -> set[str]:
+        '''返回可用于这台节点静音匹配的身份键（小写）。
+
+        ★ 2.46.28：只使用 node_id / device_id / instance_id / alias_ids 这些节点
+        身份。host/IP 不是节点身份——同一台电脑上的两个实例会共用 IP，而且另一个
+        节点下线后，“暂时独占的 IP”还可能重新命中并让旧静音突然复活。老配置里的
+        IP 条目保留为无害孤儿，但不参与逐设备静音匹配。
+        '''
+        nid = str(node_id or '').strip()
+        keys = {nid.lower()} if nid else set()
+        if not nid:
+            return keys
+        try:
+            peer = self.registry.get(nid) or self.registry.resolve(nid)
+        except Exception:
+            peer = None
+        if peer is None:
+            return keys
+        peer_id = str(getattr(peer, 'node_id', '') or nid).strip()
+        for value in (peer_id, getattr(peer, 'device_id', ''),
+                      getattr(peer, 'instance_id', '')):
+            text = str(value or '').strip()
+            if text:
+                keys.add(text.lower())
+        for alias in getattr(peer, 'alias_ids', []) or []:
+            text = str(alias or '').strip()
+            if text:
+                keys.add(text.lower())
+        return keys
+
+    def _channel_peer_is_muted(self, node_id: str) -> bool:
+        '''★ 2.46.25：这台广播设备是否被本机点成「不听」。
+
+        使用与设置 API 相同的节点身份集合；host/IP 不参与逐设备匹配。
+        认不出来源时一律不算被静音。
+        '''
+        muted = self._channel_muted_keys()
+        if not muted:
+            return False
+        return bool(self._channel_mute_identity_keys(node_id) & muted)
+
     def _channel_stream_is_accepted(self, node_id: str) -> bool:
-        '''★ 2.42.2（第 2 条）广播口准入：只看「听广播」开关。
+        '''★ 2.42.2（第 2 条）广播口准入：频道在「收听」且这台设备没被点成「不听」。
 
         与具名路由、点对点声明完全无关 —— 一条的放行/拒收不会影响另一条。
+        ★ 2.46.25：逐设备开关在**收包时**判定，所以点一下立刻生效，不用等流重建。
         '''
-        return bool(self.config.listen)
+        if not bool(self.config.listen):
+            return False
+        return not self._channel_peer_is_muted(node_id)
 
     def _stream_is_accepted(self, node_id: str, kind: str = 'p2p') -> bool:
         '''接收准入：这条流能不能进本机混音（Q2 的闸门）。
@@ -4426,16 +4564,9 @@ class AudioMixingNode:
 
         if not host:
             return ''
-        try:
-            peer = self.registry.resolve(host)
-        except Exception:
-            return ''
-        node_id = str(getattr(peer, 'node_id', '') or '')
-        if node_id and not node_id.lower().startswith('manual:'):
-            if str(getattr(peer, 'host', '') or '') == str(host):
-                return node_id
-        if not node_id:
-            return ''
+        # ★ 2.46.29：不能在这里先 `resolve(host)` 并返回第一条精确匹配。
+        #   resolve 的字典顺序可能让旧实例或手动占位先命中，使下面的“同 IP 取最新”
+        #   永远执行不到。直接遍历全部记录，跳过 manual 占位，再按 last_seen 选择。
         try:
             peers = self.registry.all()
         except Exception:
@@ -5739,6 +5870,11 @@ class AudioMixingNode:
         if not self.config.broadcast:
             self.config.broadcast = True
             changed.append("broadcast")
+        # ★ 2.46.25：广播与收听互斥（用户 图3）。一键修打开广播时，把收听关掉，
+        #   否则两个状态又同时为真，面板上的三段控件会指回「广播」但引擎还在收。
+        if self.config.broadcast and self.config.listen:
+            self.config.listen = False
+            changed.append("listen")
         if not self.config.local:
             self.config.local = True
             changed.append("local")

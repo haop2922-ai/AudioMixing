@@ -2,7 +2,7 @@
 
     python tools/verify_exe.py          # full check (also runs `doctor`, ~40 s)
     python tools/verify_exe.py --quick  # just the critical paths, ~10 s
-    python tools/verify_exe.py --exe "C:\...\Audio Mixing v2.32.exe"   # 指定要验的那一颗
+    python tools/verify_exe.py --exe "C:\...\AudioMixing-v2.47.0.exe"   # 指定要验的那一颗
 
 Checks, in order:
   1. `net`            - bundle starts, LAN detection works

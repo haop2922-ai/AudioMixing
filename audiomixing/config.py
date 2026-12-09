@@ -165,6 +165,11 @@ class Config:
     broadcast: bool = False
     listen: bool = False
     channel_gain: float = 1.0
+    # ★ 2.46.25（用户 图1 / 图3）：频道工作状态改成三段互斥（收听 / 未工作 / 广播），
+    #   并为「正在广播的设备」提供逐台收听开关。这里存的是**本机不听**的对端 node_id：
+    #   默认空 = 所有正在广播的设备都听；点一下某台设备就把它加进来，本机不再收它从
+    #   广播口发来的音频（引擎在收包准入处过滤，改完立刻生效，不用等流重建）。
+    channel_muted: list[str] = field(default_factory=list)
     # ★ 2026-11-04（Q2）：手机音量二次叠加开关。
     #   "auto"  —— 自动判定（比较上报 vol 与这条流实际收到的峰值）；
     #   "off"   —— 强制关：PC 只乘路由增益，不再乘手机 vol；
@@ -308,13 +313,19 @@ class Config:
             else:
                 setattr(cfg, key, [x for x in value if isinstance(x, dict)])
         for key in ("alias_ids", "channel_sources", "smart_link", "bt_always",
-                    "broadcast_excluded"):
+                    "broadcast_excluded", "channel_muted"):
             value = getattr(cfg, key, None)
             if not isinstance(value, list):
                 setattr(cfg, key, [])
             else:
                 setattr(cfg, key, [x.strip() for x in value
                                    if isinstance(x, str) and x.strip()])
+        # ★ 2.46.25（用户 图3）：广播与收听严格互斥。老配置里两者同时为真（旧版允许
+        #   "会议模式"）时保留广播、关掉收听 —— 用户要的是"要么说、要么听"。
+        cfg.broadcast = bool(getattr(cfg, "broadcast", False))
+        cfg.listen = bool(getattr(cfg, "listen", False))
+        if cfg.broadcast and cfg.listen:
+            cfg.listen = False
         if not isinstance(getattr(cfg, "multi_lock_original", None), dict):
             cfg.multi_lock_original = {}
         # 端口必须是整数：字符串/None/布尔会让 socket.bind 抛 TypeError，
@@ -506,11 +517,16 @@ class Config:
             if strict:
                 raise OSError("建不了配置目录 %s: %s" % (p.parent, exc)) from exc
             return p
-        if not self.device_id:
-            self.device_id = self.node_id
-        if not self.instance_id:
-            self.instance_id = str(uuid.uuid4())
-        data = {
+        # ★ 2.46.29：快照构造和原子写必须在同一把锁内。原来 data 在锁外生成，
+        #   A 先拍旧快照、B 再保存新值并先完成时，A 最后仍会把旧内容写回磁盘。
+        #   HTTP 设置层的 RLock 只覆盖 set_settings，覆盖不了手机音源/蓝牙等直接
+        #   调用 save() 的路径，因此这里必须是最终的统一串行点。
+        with _SAVE_LOCK:
+            if not self.device_id:
+                self.device_id = self.node_id
+            if not self.instance_id:
+                self.instance_id = str(uuid.uuid4())
+            data = {
             "version": CONFIG_VERSION,
             "node_id": self.node_id,
             "device_id": self.device_id,
@@ -549,6 +565,7 @@ class Config:
             "broadcast": self.broadcast,
             "listen": self.listen,
             "channel_gain": self.channel_gain,
+            "channel_muted": self.channel_muted,
             "phone_volume_mode": self.phone_volume_mode,
             "phone_silent_vol_policy": self.phone_silent_vol_policy,
             "channel_sources": self.channel_sources,
@@ -566,19 +583,27 @@ class Config:
             "multi_out_devices": self.multi_out_devices,
             "multi_lock_device": self.multi_lock_device,
             "multi_lock_original": self.multi_lock_original,
-            "multi_lock_active": self.multi_lock_active,
-        }
-        tmp = p.with_suffix(".tmp")
-        try:
-            with _SAVE_LOCK:
+                "multi_lock_active": self.multi_lock_active,
+            }
+            # 端口待重启表也必须在同一把锁内应用。
+            pending_ports = getattr(self, "_pending_ports", None)
+            if isinstance(pending_ports, dict):
+                for key in ("web_port", "audio_port", "broadcast_port", "discovery_port"):
+                    if key in pending_ports:
+                        try:
+                            data[key] = int(pending_ports[key])
+                        except (TypeError, ValueError):
+                            pass
+            tmp = p.with_suffix(".tmp")
+            try:
                 tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
                 tmp.replace(p)
-        except Exception as exc:
-            # 写不进去就跳过：启动时不能因为"存不了设置"而崩掉。
-            # 用户主动保存（strict）则必须如实报错，不能假装成功。
-            if strict:
-                raise OSError("写不了配置文件 %s: %s" % (p, exc)) from exc
-            return p
+            except Exception as exc:
+                # 写不进去就跳过：启动时不能因为"存不了设置"而崩掉。
+                # 用户主动保存（strict）则必须如实报错，不能假装成功。
+                if strict:
+                    raise OSError("写不了配置文件 %s: %s" % (p, exc)) from exc
+                return p
         return p
 
     def to_json(self) -> dict[str, Any]:
@@ -620,6 +645,7 @@ class Config:
             "broadcast": self.broadcast,
             "listen": self.listen,
             "channel_gain": self.channel_gain,
+            "channel_muted": self.channel_muted,
             "phone_volume_mode": self.phone_volume_mode,
             "phone_silent_vol_policy": self.phone_silent_vol_policy,
             "channel_sources": self.channel_sources,
@@ -630,6 +656,10 @@ class Config:
             "bt_always": self.bt_always,
             "open_panel_on_start": self.open_panel_on_start,
             "netmic_jitter_ms": self.netmic_jitter_ms,
+            # ★ 2.46.28：to_json() 同时服务 /api/config；不能只在 save() 里返回
+            #   这些名单，否则页面刷新后智连镜像为空、广播排除状态也不可见。
+            "smart_link": self.smart_link,
+            "broadcast_excluded": self.broadcast_excluded,
             "multi_out_devices": self.multi_out_devices,
             "multi_lock_device": self.multi_lock_device,
             "multi_lock_original": self.multi_lock_original,

@@ -1035,6 +1035,8 @@ def build_beacon(
     instance_id: str = "",
     broadcast_port: int = 0,
     quality: str = "",
+    send_mode: int = 0,
+    broadcast: bool = False,
 ) -> bytes:
     payload = {
         "wl": 1,
@@ -1051,6 +1053,11 @@ def build_beacon(
         "audio_port": audio_port,
         # ★ 2.42.2：广播走独立端口。老版本没有这个键 → 0，新版本不会向它发广播。
         "broadcast_port": int(broadcast_port or 0),
+        # ★ 2.46.26：本机现在到底在广播还是在点对点送声。
+        #   以前只有安卓端发这两个键，电脑端不发 —— 于是「正在广播的设备」在
+        #   电脑↔电脑之间永远空着。老端读到会忽略，不影响兼容。
+        "send_mode": max(0, min(2, int(send_mode or 0))),
+        "broadcast": bool(broadcast),
         "web_port": web_port,
         "sources": sources,
         "sinks": sinks,
@@ -1098,8 +1105,12 @@ class BeaconService:
         instance_id: str = "",
         broadcast_port: int = 0,
         quality: str = "",
+        state_provider: Callable[[], tuple[int, bool]] | None = None,
     ) -> None:
         self.registry = registry
+        # ★ 2.46.26：每次发信标时现取 (send_mode, broadcast)。用户在面板上切
+        #   「收听/广播」后两秒内对端就能看到，不用等重启。
+        self.state_provider = state_provider
         self.node_id = node_id
         # ★ 身份层（2026-11-04）：信标里的稳定主键与每次安装标识。
         self.device_id = device_id or node_id
@@ -1219,6 +1230,10 @@ class BeaconService:
         except Exception:
             # 蓝牙那一路出问题不能连累发现层：没名单就是"没名单"，手机端照旧走 WiFi。
             bt = []
+        try:
+            send_mode, broadcast = self.state_provider() if self.state_provider is not None else (0, False)
+        except Exception:
+            send_mode, broadcast = 0, False
         return build_beacon(
             self.node_id,
             self.name,
@@ -1235,6 +1250,8 @@ class BeaconService:
             self.instance_id,
             self.broadcast_port,
             self.quality,
+            send_mode,
+            broadcast,
         )
 
     def send_control(self, body: dict[str, Any], host: str, port: int) -> bool:

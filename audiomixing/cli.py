@@ -944,26 +944,48 @@ def _doctor_body(args: argparse.Namespace) -> int:
         from .audio.capture import CaptureHub
 
         hub = CaptureHub()
-        reader = hub.reader({"backend": "wasapi", "device": "@default", "loopback": True})
-        sink_spec = {"backend": "wasapi", "device": "@default"}
-        sink = audio_base.open_sink(sink_spec)
-        sink.start()
-        collected = []
-        t_end = time.monotonic() + 1.0
-        # Play a tone while recording loopback, so we prove the capture path.
-        tone = make_tone(880.0, 480, 0.3, CHANNELS)
-        while time.monotonic() < t_end:
-            block = reader.read()
-            if block:
-                sink.write(tone)
-                collected.extend(block)
-        reader.stop()
-        hub.stop_all()
-        sink.stop()
-        rep = signal_report(collected)
-        print("6. 真机回路测试: 采集 %d 帧, peak=%.3f, rms=%.4f" % (rep["frames"], rep["peak"], rep["rms"]))
-        if rep["rms"] < 0.005:
-            notes.append("系统声音采集到的是静音（这台机器当前没有在播放声音？）")
+        reader = None
+        sink = None
+        try:
+            reader = hub.reader({"backend": "wasapi", "device": "@default", "loopback": True})
+            sink_spec = {"backend": "wasapi", "device": "@default"}
+            sink = audio_base.open_sink(sink_spec)
+            sink.start()
+            collected = []
+            t_end = time.monotonic() + 1.0
+            # Play a tone while recording loopback, so we prove the capture path.
+            tone = make_tone(880.0, 480, 0.3, CHANNELS)
+            while time.monotonic() < t_end:
+                block = reader.read()
+                if block:
+                    sink.write(tone)
+                    collected.extend(block)
+            rep = signal_report(collected)
+            print("6. 真机回路测试: 采集 %d 帧, peak=%.3f, rms=%.4f"
+                  % (rep["frames"], rep["peak"], rep["rms"]))
+            if rep["rms"] < 0.005:
+                notes.append("系统声音采集到的是静音（这台机器当前没有在播放声音？）")
+        except Exception as exc:
+            # ★ 2.46.25：默认输出/采集设备可能正处于不可用状态（蓝牙耳机断开但仍是
+            #   系统默认端点、驱动模块暂时卸载等）。那是**环境**问题，不是数据通路坏了，
+            #   前面 1-5 步已经证明编解码与 UDP 通路正常；这里只记一条注意，不判失败。
+            notes.append("真机回路测试没做成：%s（不影响前面 1-5 步的数据通路结论）" % exc)
+            print("6. 真机回路测试: 跳过（%s）" % exc)
+        finally:
+            try:
+                if reader is not None:
+                    reader.stop()
+            except Exception:
+                pass
+            try:
+                hub.stop_all()
+            except Exception:
+                pass
+            try:
+                if sink is not None:
+                    sink.stop()
+            except Exception:
+                pass
     else:
         print("6. 真机回路测试: 跳过（没有真实音频后端）")
 

@@ -488,6 +488,9 @@ def main() -> int:
                 set_named(named)
                 set_listen(listen)
                 send_stats(broadcast=False)
+                # ★ 2.46.26：上一组合的最后一两个 UDP 包可能还在路上。等它们落地
+                #   再取基线，否则"两者都关"偶发 rx+1（实测复现），不是准入判错。
+                time.sleep(0.35)
                 br0, bd0, pr0, pd0 = b_rx(), b_den(), p_rx(), p_den()
                 send_audio(bssrc, 30, broadcast_port_b)
                 send_audio(pssrc, 30, audio_port_b)

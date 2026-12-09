@@ -874,6 +874,32 @@ html:not(.fullui) .card .body { padding-top: 6px; }
   gap:8px;flex-wrap:wrap;align-items:baseline}
 .chblock .chhead .mini{font-size:11.5px;color:var(--dim);font-weight:400;line-height:1.6}
 .chcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+/* ★ 2.46.25（用户 图3）：频道工作状态 —— 一个三选一的大键。
+   收听 / 未工作 / 广播，严格互斥；一块玻璃质感的蓝色滑块跟着点的那一段走。
+   滑块用 transform 移动（GPU 合成，不跳格）；选中的字压成深色，保证在蓝块上可读。 */
+.chmode{position:relative;display:grid;grid-template-columns:repeat(3,1fr);
+  width:min(100%,420px);padding:4px;border-radius:14px;isolation:isolate;
+  border:1px solid var(--line);background:rgba(255,255,255,.035);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 8px 26px rgba(0,0,0,.22)}
+.chmodeGlow{position:absolute;z-index:0;top:4px;bottom:4px;left:4px;
+  width:calc((100% - 8px)/3);border-radius:10px;pointer-events:none;
+  background:linear-gradient(140deg,rgba(125,211,252,.96),rgba(99,102,241,.88));
+  border:1px solid rgba(255,255,255,.5);
+  box-shadow:0 10px 28px rgba(56,189,248,.34),
+    inset 0 1px 0 rgba(255,255,255,.7),inset 0 -1px 0 rgba(4,18,31,.18);
+  -webkit-backdrop-filter:blur(12px) saturate(160%);
+  backdrop-filter:blur(12px) saturate(160%);
+  transform:translateX(calc(var(--chmode-i,1) * 100%));
+  transition:transform .3s cubic-bezier(.22,1,.36,1),box-shadow .2s}
+.chmodeSeg{position:relative;z-index:1;padding:9px 4px;border:0;border-radius:10px;
+  background:transparent;color:var(--dim);font-size:13.5px;font-weight:650;
+  transition:color .18s}
+.chmodeSeg:hover{color:var(--fg);background:transparent}
+.chmodeSeg.on{color:#04121f}
+.chmodeSeg:focus-visible{outline:2px solid rgba(255,255,255,.55);outline-offset:-2px}
+/* 「正在广播的设备」：点一下就切听/不听。蓝＝听（默认），灰＝不听。 */
+.chpeer .st{opacity:.85}
+.chpeer:not(.on) .st{color:var(--dim2)}
 #chLocalCard{cursor:pointer}
 .moNode.moLinkHit{box-shadow:0 0 0 3px rgba(56,189,248,.55),0 0 28px rgba(56,189,248,.4)}
 #moCut{position:absolute;transform:translate(-50%,-50%);display:none;z-index:9;
@@ -1088,7 +1114,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
           已经打开的那张卡，这颗按钮会变成 <b>「重启」</b>：手机断链后自己连回来、声音从哪个 Windows
           播放设备出来不是你所要的那一路时点它（等价于断开再重连，让蓝牙重新协商），不用去 Windows 设置里翻。
           要把手机声音<b>转发到别的设备/频道</b>，才到 <b>「频道（局域网广播）→ 音源」</b> 选中
-          <code>麦克风 (&lt;手机名&gt; A2DP SNK)</code> 并勾「广播我的声音」；「本机广播监听」会让本机再放一遍，和系统播放重复，慎用。<br>
+          <code>麦克风 (&lt;手机名&gt; A2DP SNK)</code> 并把上方工作状态切到「广播」；「本机广播监听」会让本机再放一遍，和系统播放重复，慎用。<br>
           <span style="color:#8b97a8">蓝牙是点对点的：<b>一块适配器同时只能接一台手机</b>。要同时接多台，插多个 USB 蓝牙适配器，
           然后把它们全部选进频道音源（程序会混成一路）。</span>
         </div>
@@ -1224,7 +1250,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
           <!-- 这四行是"怎么用/为什么"，属于解释性文字：简洁档收起来，详细档才展开。 -->
           <div class="mini" style="font-size:12px;opacity:.72;line-height:1.8;max-width:330px">
             手机要和这台电脑连同一个 Wi-Fi。<br>
-            左：打开听众页，点一下手机就开始放这台电脑的声音（先打开「广播我的声音」）。<br>
+            左：打开听众页，点一下手机就开始放这台电脑的声音（先把工作状态切到「广播」）。<br>
             中：下载手机端，用来把手机的声音送到这台电脑。
           </div>
         </div>
@@ -1244,9 +1270,19 @@ html:not(.fullui) .card .body { padding-top: 6px; }
     <section class="card" data-card="channel" data-pane="cast">
       <h2>频道（局域网广播）</h2>
       <div class="body">
-        <div class="fields" style="margin-top:0;padding-top:0;border:0">
-          <label class="chk"><input type="checkbox" id="chBroadcast" onchange="saveChannel()"> 广播我的声音</label>
-          <label class="chk"><input type="checkbox" id="chListen" onchange="saveChannel()"> 只听（不送本机声音）</label>
+        <!-- ★ 2.46.25（用户 图3）：原来两个独立复选框（「广播我的声音」+「只听」）
+             既能同时勾上，又会在保存时互相回写，这就是"互斥一直没做好"。现在改成
+             一个三选一的大键：左「收听」/ 中「未工作」/ 右「广播」，点哪段滑块就到哪，
+             工作状态随之切换。 -->
+        <div class="chmode" id="chMode" data-mode="off" role="radiogroup"
+             aria-label="频道工作状态" style="--chmode-i:1">
+          <span class="chmodeGlow" aria-hidden="true"></span>
+          <button type="button" class="chmodeSeg" data-mode="listen" role="radio"
+                  aria-checked="false" onclick="setChannelMode('listen')">收听</button>
+          <button type="button" class="chmodeSeg" data-mode="off" role="radio"
+                  aria-checked="true" onclick="setChannelMode('off')">未工作</button>
+          <button type="button" class="chmodeSeg" data-mode="broadcast" role="radio"
+                  aria-checked="false" onclick="setChannelMode('broadcast')">广播</button>
         </div>
         <div class="chblock" style="margin-top:12px">
           <div class="chhead">把谁的声音送出去
@@ -1275,20 +1311,24 @@ html:not(.fullui) .card .body { padding-top: 6px; }
         <!-- 音源体检：选了网络上的另一台设备、音源被排除、广播没有音源 ——
              这些以前都不显示，用户只看到"没声音"。由 renderChannelHealth() 填充。 -->
         <div id="chWarn"></div>
-        <!-- ★ 2.42.1：广播接收端清单 + 本机发送证据。
-             用户要能看见"谁在听、谁没在听、广播有没有真的送出去"。 -->
-        <div class="chblock" style="margin-top:14px">
-          <div class="chhead">广播接收端
-            <span class="mini">只报能证明的状态：对端自己上报收到了包 = 已收听；在线但没上报 = 未收听。</span>
+        <!-- ★ 2.46.26（用户 图1）：两个板块合并成一个，按当前工作状态显示对应方向：
+             收听 → 正在广播的设备（可逐台听/不听）；
+             广播 → 正在收听本机的设备（只列对端自己确认在听的）；
+             未工作 → 整块不显示（频道没工作，设备清单没有意义）。
+             包数/端口/旧版本告警这些证据只在详细档出现。 -->
+        <div class="chblock" id="chDevBlock" style="margin-top:14px;display:none">
+          <div class="chhead"><span id="chDevTitle">广播设备</span>
+            <span class="mini" id="chDevHint"></span>
           </div>
-          <div id="chReceivers"></div>
+          <div id="chDevices" class="chcards"></div>
+          <div id="chDevDetail" class="fullonly"></div>
         </div>
         <div class="note" style="margin-top:12px">
           勾谁＝把谁的声音送出去；不管勾几张，都只混成一路，接收方听到的是同一份。<br>
           自己这边要跟着听，就点亮「本机广播监听」——自己再放一遍，这一份的音量单独调。<br>
           <b>接手机（蓝牙，手机不用装 App）</b>：到 <b>设备与路由 → 蓝牙（手机的声音）</b> 点「打开」，
           手机把它当成蓝牙音箱选中即可；然后回到这里，点亮
-          <code>麦克风 (&lt;手机名&gt; A2DP SNK)</code> 那张卡，再勾「广播我的声音」。
+          <code>麦克风 (&lt;手机名&gt; A2DP SNK)</code> 那张卡，再把工作状态切到「广播」。
           蓝牙是点对点的，<b>一块适配器同时只能接一路手机</b>；要同时接多台，就插多个 USB 蓝牙适配器。
           <span id="netMicLine" style="display:block;margin-top:6px"></span>
           <span id="chState" style="display:block;margin-top:6px"></span>
@@ -3650,7 +3690,7 @@ function renderStatus(){
   // 因为它们要回答的是"为什么没声音"，晚 2.5 秒才出现就等于没出现。
   renderSourceHealth();
   renderChannelHealth();
-  renderBroadcastReceivers();
+  renderChannelDevices();
   renderVersion();
 }
 
@@ -3961,13 +4001,44 @@ function renderLogs(d){
 }
 
 /* ---------------- channel (LAN radio) ---------------- */
-async function saveChannel(){
-  const broadcast = $('chBroadcast').checked, listen = $('chListen').checked, local = $('chLocal').checked;
+/* ★ 2.46.25（用户 图3）：频道工作状态只有一个真相 `channel_mode`。
+   收听 = listen / 未工作 = off / 广播 = broadcast，三者严格互斥。
+   先移动滑块让点击立刻有反馈，保存失败再退回原来的位置。 */
+let chModeBusy = false;
+function applyChannelMode(mode){
+  const box = $('chMode');
+  if(!box) return;
+  const idx = mode === 'listen' ? 0 : (mode === 'broadcast' ? 2 : 1);
+  box.dataset.mode = mode;
+  box.style.setProperty('--chmode-i', String(idx));
+  box.querySelectorAll('.chmodeSeg').forEach(seg => {
+    const on = seg.dataset.mode === mode;
+    seg.classList.toggle('on', on);
+    seg.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+}
+async function setChannelMode(mode){
+  const box = $('chMode');
+  const current = box ? (box.dataset.mode || 'off') : 'off';
+  if(chModeBusy || mode === current) return;
+  chModeBusy = true;
+  applyChannelMode(mode);
   try{
-    await api('/api/settings', {broadcast, listen, local});
-    toast(local ? '本机广播监听已开启（自己这边再放一遍）'
-        : (broadcast && listen ? '会议模式：既广播又收听'
-        : (broadcast ? '开始广播本机声音' : (listen ? '开始收听频道（本机不发送声音）' : '频道已关闭'))), 'ok');
+    await api('/api/settings', {channel_mode: mode});
+    toast(mode === 'broadcast' ? '开始广播本机声音（不再收听其它设备）'
+        : (mode === 'listen' ? '开始收听频道（本机不发送声音）' : '频道已停止工作'), 'ok');
+    refreshAll();
+  }catch(e){
+    toast('切换失败：' + e.message, 'err');
+    applyChannelMode(current);
+  }finally{ chModeBusy = false; }
+}
+/* 「本机广播监听」这颗卡片只管自己这边再放一份，和频道工作状态无关。 */
+async function saveChannel(){
+  const local = $('chLocal').checked;
+  try{
+    await api('/api/settings', {local});
+    toast(local ? '本机广播监听已开启（自己这边再放一遍）' : '本机广播监听已关闭', 'ok');
     renderLocalCard();
     refreshAll();
   }catch(e){ toast('切换失败：' + e.message, 'err'); }
@@ -4013,7 +4084,9 @@ async function loadChannelSources(force){
       nm.textContent = kind + (bt ? ' · 蓝牙手机' : '');
       const st = document.createElement('div');
       st.className = 'st';
-      st.textContent = raw + (on ? ' · 正在送出去' : ' · 点一下送出去');
+      // ★ 2.46.26（用户 图2）：简洁档只要设备名，不要"点一下送出去"这类操作说明；
+      //   蓝色/灰色已经说明它开没开。详细档保留状态文字。
+      st.textContent = raw + (uiIsSimple() ? '' : (on ? ' · 正在送出去' : ' · 点一下送出去'));
       card.append(nm, st);
       card.onclick = () => toggleChannelSource(raw);
       wrap.append(card);
@@ -4139,82 +4212,141 @@ function setChannelGain(value){
 }
 function renderChannel(ch){
   if(!ch) return;
-  $('chBroadcast').checked = !!ch.broadcast;
-  $('chListen').checked = !!ch.listen;
+  const mode = ch.broadcast ? 'broadcast' : (ch.listen ? 'listen' : 'off');
+  // 保存还在路上时以用户刚点的为准，避免下一次轮询把滑块拨回去。
+  if(!chModeBusy) applyChannelMode(mode);
   if($('chLocal')) $('chLocal').checked = !!ch.local;
   if($('chGain') && document.activeElement !== $('chGain')) $('chGain').value = ch.gain;
   chGainLabel();
   renderLocalCard();
   const parts = [];
-  parts.push(ch.broadcast ? '本机正在广播' : '本机未广播');
-  parts.push(ch.listen ? '正在收听频道' : '未收听');
-  if(ch.listen && !ch.broadcast) parts.push('（只听模式：本机不发送，因此不会有回声）');
+  if(mode === 'broadcast') parts.push('本机正在广播', '不收听其它设备');
+  else if(mode === 'listen') parts.push('正在收听频道', '本机不发送');
+  else parts.push('频道未工作', '不发送也不收听');
   const el = $('chState');
   if(el) el.textContent = '当前：' + parts.join(' · ');
 }
 
-/* ★ 2.42.1：广播接收端 —— 谁在听、谁没在听、本机有没有真的送出去。
-   数据全部来自 /api/status 的 channel.broadcast_sent / receiver_list，
-   和对端自己上报的 recv/streams 是同一份证据。 */
-function renderBroadcastReceivers(){
-  const box = $('chReceivers');
-  if(!box) return;
+/* ★ 2.46.26（用户 图1）：把「正在广播的设备」和「广播接收端」合并成一块。
+   显示方向由当前工作状态决定：
+     · 收听 → 正在广播的设备（蓝＝在听，灰＝不听，点卡片切换）；
+     · 广播 → 正在收听本机的设备（只列对端自己确认在收听的）；
+     · 未工作 → 整块不显示（频道没工作，设备清单没有意义）。
+   简洁档只留设备名和状态；包数/端口/证据只在详细档出现。 */
+function renderChannelDevices(){
+  const block = $('chDevBlock');
+  const box = $('chDevices');
+  const detail = $('chDevDetail');
+  const title = $('chDevTitle');
+  const hint = $('chDevHint');
+  if(!block || !box) return;
   const ch = (state.status && state.status.channel) || {};
-  const sent = ch.broadcast_sent || {};
-  const rows = ch.receiver_list || [];
-  const packets = Number(sent.packets || 0);
-  const blocked = String(ch.broadcast_blocked || '');
-  let html = '';
-  const headline = !ch.broadcast
-    ? '本机现在没有在广播（勾上「广播我的声音」才会送）。'
-    : (blocked
-        ? (blocked + '；已发送 ' + packets + ' 包。')
-        : (packets > 0
-          ? ('本机广播已送出 ' + packets + ' 包 / ' + Number(sent.bytes || 0)
-             + ' 字节；发送会话 ' + Number(sent.sessions || 0) + ' 条，目标 '
-             + Number(sent.targets || 0) + ' 台。')
-          : '广播开着，但还没有一个包送出去 —— 先看上面的音源体检（没有音源 / 没有在线设备）。'));
-  html += '<div style="font-size:12.5px;line-height:1.7;padding:6px 0;color:'
-    + (blocked ? '#8b97a8' : (packets > 0 ? 'var(--ok)' : 'var(--warn)')) + '">'
-    + esc(headline) + '</div>';
-  const nd = (state.status && state.status.node) || {};
-  if(nd.broadcast_port){
-    html += '<div class="mini" style="padding:0 0 6px;color:#8b97a8">'
-      + '广播端口 ' + Number(nd.broadcast_port) + '（独立）、点对点端口 '
-      + Number(nd.audio_port || 0) + '；广播与点对点各自准入，互不影响。</div>';
+  const simple = uiIsSimple();
+  const mode = ch.broadcast ? 'broadcast' : (ch.listen ? 'listen' : 'off');
+  box.innerHTML = '';
+  if(detail) detail.innerHTML = '';
+  if(mode === 'off'){
+    block.style.display = 'none';
+    return;
   }
-  // ★ 2.42.3（第 1 条）：老版本对端收不到广播时逐台写明，绝不默默静音。
-  (ch.legacy_peers || []).forEach(lp => {
-    html += '<div class="mini" style="padding:2px 0;color:var(--warn)">⚠ '
-      + esc(String(lp.text || lp.name || '')) + '</div>';
-  });
+  block.style.display = '';
+  const emptyLine = text => {
+    box.innerHTML = '<div style="padding:4px 0 2px;font-size:12px;line-height:1.6;'
+      + 'color:var(--dim2)">' + esc(text) + '</div>';
+  };
+
+  if(mode === 'listen'){
+    title.textContent = '正在广播的设备';
+    hint.textContent = '蓝色＝在听，灰色＝不听；点一下卡片切换。';
+    const rows = ch.broadcasters || [];
+    if(!rows.length){
+      emptyLine('现在没有设备在广播。');
+      return;
+    }
+    rows.forEach(r => {
+      const on = r.enabled !== false && !r.muted;
+      const card = document.createElement('div');
+      card.className = 'mocard chpeer' + (on ? ' on' : '');
+      card.dataset.peer = r.node_id || '';
+      card.title = (r.name || r.node_id || '设备') + ' · ' + (on ? '点一下改为不听' : '点一下恢复收听');
+      const nm = document.createElement('div');
+      nm.className = 'nm';
+      nm.textContent = (r.online ? '' : '○ ') + (r.name || r.node_id || '设备');
+      const st = document.createElement('div');
+      st.className = 'st';
+      st.textContent = on ? '在听' : '不听';
+      card.append(nm, st);
+      card.onclick = () => toggleChannelPeer(r.node_id, on);
+      box.append(card);
+    });
+    return;
+  }
+
+  // 广播：只列对端自己确认在收听的设备 —— 不去"发现"局域网里所有能广播的设备。
+  title.textContent = '正在收听本机的设备';
+  hint.textContent = '只列对端确认在收听的设备。';
+  const sent = ch.broadcast_sent || {};
+  const packets = Number(sent.packets || 0);
+  const rows = (ch.receiver_list || []).filter(r => r.state === '已收听' || r.state === '被拒');
   if(!rows.length){
-    html += '<div class="mini" style="padding:4px 0 8px">还没有发现任何设备；'
-      + '确认对方也开着 Audio Mixing 并在同一局域网。</div>';
+    emptyLine(packets > 0
+      ? ('已发送 ' + packets + ' 包，还没有设备确认在收听。')
+      : '广播还没有送出一个包。');
   }
   rows.forEach(r => {
-    const st = String(r.state || '');
-    const color = st === '已收听' ? 'var(--ok)'
-      : (st === '被拒' ? 'var(--err)' : (r.online ? 'var(--warn)' : '#8b97a8'));
-    const ev = [];
-    if(r.reported_age_s != null){
-      ev.push('对端 ' + r.reported_age_s + 's 前上报：recv=' + Number(r.recv || 0)
-        + '、streams=' + Number(r.streams || 0));
-    }else{
-      ev.push('对端未上报接收统计');
-    }
-    if(r.sent_packets) ev.push('本机已发 ' + Number(r.sent_packets) + ' 包');
-    html += '<div style="display:flex;gap:8px;align-items:baseline;padding:4px 0;'
-      + 'border-top:1px solid rgba(255,255,255,.06);font-size:12.5px">'
-      + '<span style="color:' + color + '">' + (r.online ? '●' : '○') + '</span>'
-      + '<span style="min-width:120px;max-width:220px;overflow:hidden;text-overflow:ellipsis;'
-      + 'white-space:nowrap">' + esc(r.name || r.node_id || '设备') + '</span>'
-      + '<span style="color:' + color + ';min-width:64px">' + esc(st) + '</span>'
-      + '<span style="color:#8b97a8;flex:1">' + esc(ev.join('；'))
-      + (r.detail ? (' — ' + esc(r.detail)) : '') + '</span>'
-      + '</div>';
+    const ok = r.state === '已收听';
+    const card = document.createElement('div');
+    card.className = 'mocard pt' + (ok ? ' on' : '');
+    if(!ok) card.style.borderColor = 'rgba(248,113,113,.55)';
+    const nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = (r.online ? '' : '○ ') + (r.name || r.node_id || '设备');
+    const st = document.createElement('div');
+    st.className = 'st';
+    if(ok) st.style.color = 'var(--ok)';
+    else st.style.color = 'var(--err)';
+    st.textContent = simple ? String(r.state || '')
+      : (String(r.state || '') + (r.detail ? (' · ' + r.detail) : ''));
+    card.append(nm, st);
+    box.append(card);
   });
-  box.innerHTML = html;
+  // 老版本对端收不到广播：这是"没声音"的原因，简洁档也必须看得见。
+  (ch.legacy_peers || []).forEach(lp => {
+    const line = document.createElement('div');
+    line.style.cssText = 'grid-column:1/-1;padding:2px 0;font-size:12px;color:var(--warn)';
+    line.textContent = '⚠ ' + String(lp.text || lp.name || '');
+    box.append(line);
+  });
+
+  if(detail && !simple){
+    const blocked = String(ch.broadcast_blocked || '');
+    const headline = blocked
+      ? (blocked + '；已发送 ' + packets + ' 包。')
+      : (packets > 0
+        ? ('本机广播已送出 ' + packets + ' 包 / ' + Number(sent.bytes || 0)
+           + ' 字节；发送会话 ' + Number(sent.sessions || 0) + ' 条，目标 '
+           + Number(sent.targets || 0) + ' 台。')
+        : '广播开着，但还没有一个包送出去 —— 先看上面的音源体检（没有音源 / 没有在线设备）。');
+    let html = '<div style="font-size:12px;line-height:1.7;padding:6px 0;color:'
+      + (blocked ? '#8b97a8' : (packets > 0 ? 'var(--ok)' : 'var(--warn)')) + '">'
+      + esc(headline) + '</div>';
+    const nd = (state.status && state.status.node) || {};
+    if(nd.broadcast_port){
+      html += '<div style="padding:0 0 4px;font-size:11.5px;color:#8b97a8">'
+        + '广播端口 ' + Number(nd.broadcast_port) + '（独立）、点对点端口 '
+        + Number(nd.audio_port || 0) + '。</div>';
+    }
+    detail.innerHTML = html;
+  }
+}
+async function toggleChannelPeer(nodeId, currentlyListening){
+  const nid = String(nodeId || '');
+  if(!nid) return;
+  try{
+    await api('/api/settings', {channel_mute: {node_id: nid, listen: !currentlyListening}});
+    toast(currentlyListening ? '已改为不听这台设备' : '已恢复收听这台设备', 'ok');
+    refreshAll();
+  }catch(e){ toast('没有保存：' + e.message, 'err'); }
 }
 
 /* 「本机广播监听」卡片：蓝＝自己这边也在放，暗＝只在接收方放。
@@ -4229,9 +4361,14 @@ function renderLocalCard(){
   const dev = out.device || '';
   const sub = $('chOutDevice');
   if(sub) {
-    sub.textContent = on
-      ? ('正在本机放一份 · ' + (dev ? ('输出到「' + dev + '」') : '正在找本机输出设备…'))
-      : ('自己这边再放一遍' + (dev ? (' · 会放到「' + dev + '」') : ' · 没找到本机输出设备'));
+    if(uiIsSimple()){
+      // 简洁档只留"放到哪块设备"，不复述这个开关是干什么的。
+      sub.textContent = dev || (on ? '正在找本机输出设备…' : '没找到本机输出设备');
+    }else{
+      sub.textContent = on
+        ? ('正在本机放一份 · ' + (dev ? ('输出到「' + dev + '」') : '正在找本机输出设备…'))
+        : ('自己这边再放一遍' + (dev ? (' · 会放到「' + dev + '」') : ' · 没找到本机输出设备'));
+    }
   }
   const ctr = $('chLocalCtr');
   if(ctr) ctr.style.display = on ? 'flex' : 'none';

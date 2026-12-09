@@ -866,12 +866,18 @@ class Receiver:
             else:
                 self.packets_denied += 1
             return
-        if channel:
-            self.broadcast_packets_received += 1
-            self.broadcast_bytes_received += len(data)
-        else:
-            self.packets_received += 1
-            self.bytes_received += len(data)
+        # ★ 2.46.28：这些计数表示“收到的音频”，不是“UDP 数据报”。STATS/PING/
+        #   PONG 等控制包同样经过这里，旧实现把它们也计入 rx/bytes，导致监控里
+        #   出现没有流却增加接收包/字节，双节点自检也会偶发 rx+1 的假失败。
+        #   准入仍对所有包执行（非音频在 _admitted 里直接放行），只是不计入
+        #   音频统计；_handle() 照常处理控制消息。
+        if pkt.type == proto.T_AUDIO:
+            if channel:
+                self.broadcast_packets_received += 1
+                self.broadcast_bytes_received += len(data)
+            else:
+                self.packets_received += 1
+                self.bytes_received += len(data)
         try:
             self._handle(pkt, addr, channel)
         except Exception as exc:  # a bad packet must never kill the receiver

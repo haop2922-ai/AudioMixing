@@ -889,6 +889,28 @@ class TestDiscovery(unittest.TestCase):
         self.assertIsNotNone(registry.resolve("192.168.1.20"))
         self.assertIsNone(registry.resolve("nothing-like-this"))
 
+    def test_beacon_carries_whether_this_node_is_broadcasting(self):
+        """★ 2.46.26：电脑端也要在信标里报 broadcast/send_mode。
+
+        以前只有安卓端发这两个键，电脑↔电脑时「正在广播的设备」永远空着。
+        """
+        import json
+
+        raw = build_beacon(
+            "11111111-2222-3333-4444-555555555555", "广播源", 47831, 17800, [], [],
+            send_mode=2, broadcast=True,
+        )
+        payload = json.loads(raw.decode("utf-8"))
+        self.assertEqual(payload.get("send_mode"), 2)
+        self.assertIs(payload.get("broadcast"), True)
+
+        registry = DiscoveryRegistry("node-self")
+        registry.update(payload, "192.168.1.20")
+        peer = registry.all()[0]
+        self.assertTrue(peer.broadcast)
+        self.assertEqual(peer.send_mode, 2)
+        self.assertGreater(peer.send_state_at, 0.0)
+
     def test_beacon_carries_my_bluetooth_roster(self):
         """④ 的前半段：信标要带上"我能用蓝牙收谁的音"。
 
@@ -1363,6 +1385,123 @@ class TestRouting(unittest.TestCase):
         self.node._peer_send_mode.clear()
         self.assertTrue(self.node._stream_is_accepted("peer-1", "p2p"),
                         "未声明点对点的老来源按兼容放行（只影响点对点口）")
+
+    def test_one_muted_broadcaster_is_not_played_while_others_are(self):
+        """★ 2.46.25（用户 图1）：逐台设备「不听」只拦这一台，其它照常收。"""
+        self._add_peer("peer-1", "伴侣电脑", 47990)
+        self._add_peer("peer-2", "客厅音箱", 47991)
+        self.node.config.listen = True
+        self.assertTrue(self.node._stream_is_accepted("peer-1", "channel"))
+        self.assertTrue(self.node._stream_is_accepted("peer-2", "channel"))
+
+        self.node.config.channel_muted = ["peer-1"]
+        self.assertFalse(self.node._stream_is_accepted("peer-1", "channel"),
+                         "点了「不听」的设备不能继续往本机灌音频")
+        self.assertTrue(self.node._stream_is_accepted("peer-2", "channel"),
+                        "没点「不听」的其它设备必须照常收听")
+
+        self.node.config.channel_muted = []
+        self.assertTrue(self.node._stream_is_accepted("peer-1", "channel"),
+                        "恢复「听」之后要立刻放行")
+
+    def test_a_muted_broadcaster_gets_no_listening_receipt(self) -> None:
+        """★ 2.46.28：第二段按 send_mode 补统计收件人时也必须尊重静音名单。
+
+        否则第一段刚跳过，第二段又把同一台加回来；对端会继续收到 recv/streams，
+        并把本机显示成“已收听”，与灰色「不听」和实际收包过滤相矛盾。
+        """
+        self._add_peer("peer-1", "伴侣电脑", 47990)
+        self.node.config.listen = True
+        self.node.config.channel_muted = ["peer-1"]
+        self.node._peer_send_mode["peer-1"] = (2, True, time.monotonic())
+        sent = []
+        with mock.patch.object(self.node, "_send_ctl",
+                               side_effect=lambda body, nid, host, port: sent.append(nid)):
+            self.node._send_peer_stats(force=True)
+        self.assertNotIn("peer-1", sent, "已静音设备不能收到本机的收听统计")
+
+        self.node.config.channel_muted = []
+        sent.clear()
+        with mock.patch.object(self.node, "_send_ctl",
+                               side_effect=lambda body, nid, host, port: sent.append(nid)):
+            self.node._send_peer_stats(force=True)
+        self.assertIn("peer-1", sent, "恢复收听后应重新回报接收统计")
+
+    def test_channel_receipt_counts_only_channel_streams(self) -> None:
+        """★ 2.46.29：点对点流不能证明对方在听广播。
+
+        同一对端可以同时有点对点流和广播流。旧 _peer_recv_stats 汇总全部流，
+        广播发送端会把点对点的 recv/streams 显示成“已收听广播”。
+        """
+        with mock.patch.object(self.node.receiver, "stats", return_value={
+                "streams": [
+                    {"node_id": "peer-1", "channel": False, "packets": 100,
+                     "lost": 0, "buffered_ms": 40},
+                ]}):
+            rx = self.node._peer_recv_stats(channel=True)
+        self.assertNotIn("peer-1", rx, "只有点对点流时不能回报广播收听证据")
+
+        with mock.patch.object(self.node.receiver, "stats", return_value={
+                "streams": [
+                    {"node_id": "peer-1", "channel": False, "packets": 100},
+                    {"node_id": "peer-1", "channel": True, "packets": 30,
+                     "lost": 1, "buffered_ms": 50},
+                ]}):
+            rx = self.node._peer_recv_stats(channel=True)
+        self.assertEqual(rx["peer-1"]["recv"], 30)
+        self.assertEqual(rx["peer-1"]["streams"], 1)
+        self.assertEqual(rx["peer-1"]["lost"], 1)
+
+    def test_beacon_send_state_follows_the_channel_mode(self) -> None:
+        """★ 2.46.26：信标要随面板状态现算，切完两秒内对端就能看见。"""
+        self.node.config.broadcast = True
+        self.node.config.channel_sources = ["扬声器 [loopback]"]
+        self.assertEqual(self.node._beacon_send_state(), (2, True))
+        self.node.config.broadcast = False
+        self.node.sender.sessions = {}
+        self.assertEqual(self.node._beacon_send_state(), (0, False))
+        self.node.sender.sessions = {"r|p": types.SimpleNamespace(stop=lambda: None)}
+        self.assertEqual(self.node._beacon_send_state(), (1, False))
+
+    def test_broadcasters_list_defaults_to_listening_and_honours_mute(self):
+        """★ 2.46.25：正在广播的设备默认蓝色在听；点成不听后状态要跟着变。"""
+        now = time.monotonic()
+        self.node._peer_send_mode = {
+            "p-a": (2, True, now),
+            "p-b": (2, True, now),
+            "p-c": (1, False, now),   # 点对点送声，不该进「正在广播的设备」
+        }
+        peers = [
+            {"node_id": "p-a", "name": "手机-A", "host": "10.0.0.2", "age_s": 2.0, "online": True},
+            {"node_id": "p-b", "name": "手机-B", "host": "10.0.0.3", "age_s": 3.0, "online": True},
+            {"node_id": "p-c", "name": "手机-C", "host": "10.0.0.4", "age_s": 4.0, "online": True},
+        ]
+        with mock.patch.object(self.node.registry, "snapshot", return_value=peers):
+            self.node.config.listen = True
+            rows = {r["node_id"]: r for r in self.node.channel_broadcaster_state()}
+        self.assertEqual(set(rows), {"p-a", "p-b"})
+        self.assertTrue(rows["p-a"]["enabled"])
+        self.assertTrue(rows["p-a"]["listening"])
+        self.assertFalse(rows["p-a"]["muted"])
+
+        self.node.config.channel_muted = ["p-a"]
+        with mock.patch.object(self.node.registry, "snapshot", return_value=peers):
+            rows = {r["node_id"]: r for r in self.node.channel_broadcaster_state()}
+        self.assertFalse(rows["p-a"]["enabled"])
+        self.assertTrue(rows["p-a"]["muted"])
+        self.assertFalse(rows["p-a"]["listening"])
+        self.assertTrue(rows["p-b"]["enabled"], "只静音点过的那一台")
+
+        # ★ 2.46.28：状态展示必须和收包过滤一样走完整身份解析。只存了历史
+        #   alias 时，不能界面显示“在听”、实际却把包丢掉。
+        self.node.config.channel_muted = ["old-a"]
+        with mock.patch.object(self.node.registry, "snapshot", return_value=peers), \
+                mock.patch.object(self.node, "_channel_mute_identity_keys",
+                                  return_value={"p-a", "old-a"}):
+            rows = {r["node_id"]: r for r in self.node.channel_broadcaster_state()}
+        self.assertTrue(rows["p-a"]["muted"], "历史节点别名也必须识别为同一台设备")
+        self.assertFalse(rows["p-a"]["enabled"])
+        self.assertFalse(rows["p-a"]["listening"])
 
     def test_old_peer_without_broadcast_port_gets_no_broadcast(self):
         """★ 2.42.2：旧对端不公布 47832 时不发广播，也不回落到 audio_port。"""
@@ -2249,6 +2388,80 @@ class TestBluetoothBridge(unittest.TestCase):
         self.assertFalse(hasattr(again, "autoconnect"),
                          "★ v2.42：蓝牙「智连」整条下线，配置里不再有 autoconnect")
 
+    def test_stop_helper_asks_for_graceful_exit_instead_of_killing_with_os_kill(self):
+        """★ 2.46.30：Windows 的 os.kill(pid,0) 会杀进程，不能用于探活。"""
+        from audiomixing import bluetooth as bt
+
+        root = _mkdtemp("am-bt-stop-")
+        pid_file = pathlib.Path(root) / "abc.pid"
+        pid_file.write_text("12345", encoding="utf-8")
+        sentinel = pathlib.Path(root) / "abc.keep"
+        sentinel.write_text("1", encoding="utf-8")
+        alive = {"value": True}
+        sleeps = []
+        with mock.patch.object(bt, "_alive", side_effect=lambda pid: alive["value"]), \
+                mock.patch.object(bt.time, "sleep", side_effect=lambda s: sleeps.append(s)), \
+                mock.patch.object(bt.os, "kill") as os_kill, \
+                mock.patch.object(bt.subprocess, "run") as run:
+            def fake_sleep(s):
+                sleeps.append(s)
+                if s == 0.2:
+                    alive["value"] = False
+
+            bt.time.sleep.side_effect = fake_sleep
+            stopped = bt._stop_helper(pid_file, grace_s=1.0, settle_s=0.8)
+        self.assertTrue(stopped)
+        self.assertFalse(sentinel.exists(), "先删哨兵，脚本才会执行 conn.Close() 并退出")
+        os_kill.assert_not_called()
+        run.assert_not_called()
+        self.assertIn(0.8, sleeps, "旧进程退出后要等待 Windows 释放端点")
+
+    def test_a_stuck_starting_helper_is_not_reused_forever(self):
+        from audiomixing import bluetooth as bt
+
+        root = _mkdtemp("am-bt-starting-")
+        device = "dev-A"
+        key = bt._key(device)
+        sentinel = pathlib.Path(root) / (key + ".keep")
+        pid_file = pathlib.Path(root) / (key + ".pid")
+        status_file = pathlib.Path(root) / (key + ".status")
+        sentinel.write_text("1", encoding="utf-8")
+        pid_file.write_text("123", encoding="utf-8")
+        status_file.write_text("always:starting", encoding="utf-8")
+        old = time.time() - 60
+        os.utime(pid_file, (old, old))
+        launched = []
+        with mock.patch.object(bt, "_STATE_DIR", pathlib.Path(root)), \
+                mock.patch.object(bt, "_alive", return_value=True), \
+                mock.patch.object(bt, "_stop_helper", return_value=True) as stop, \
+                mock.patch.object(bt, "_launch", side_effect=lambda *a: (
+                    launched.append(a),
+                    {"proc": types.SimpleNamespace(pid=456), "log_file": status_file})[1]), \
+                mock.patch.object(bt.time, "sleep", return_value=None):
+            result = bt.always_on(device)
+        stop.assert_called_once()
+        self.assertEqual(len(launched), 1)
+        self.assertFalse(result.get("reused"))
+
+    def test_restart_aborts_when_old_helper_does_not_stop(self):
+        """旧连接没释放时不能继续叠加新 helper。"""
+        from types import SimpleNamespace
+
+        from audiomixing import bluetooth as bt
+        from audiomixing import webui
+
+        cfg = SimpleNamespace(bt_always=["dev-A"], save=lambda strict=False: None)
+        api = webui.AudioMixingApi.__new__(webui.AudioMixingApi)
+        api.node = SimpleNamespace(config=cfg)
+        opened = []
+        with mock.patch.object(bt, "always_off", return_value={
+                "ok": False, "state": "busy", "error": "old helper still running"}), \
+                mock.patch.object(bt, "always_on",
+                                  side_effect=lambda device_id: opened.append(device_id)):
+            result = api.bluetooth_always({"id": "dev-A", "restart": True})
+        self.assertFalse(result["ok"])
+        self.assertEqual(opened, [])
+
     def test_restart_stops_the_old_helper_and_arms_a_new_one(self):
         """★ 2.46.13：「重启」= 先停旧助手，再按打开链路重新挂；名单必须保留。
 
@@ -2396,12 +2609,26 @@ class TestStartupPreset(unittest.TestCase):
         self.addCleanup(shutil.rmtree, str(path.parent), True)
         self.cfg.bt_always = ["id-A", "id-B"]
         self.cfg.broadcast = True
-        self.cfg.listen = True
+        self.cfg.listen = False
         self.cfg.save(path)
         again = Config.load(path, create=False)
         self.assertEqual(again.bt_always, ["id-A", "id-B"])
-        self.assertTrue(again.broadcast and again.listen,
-                        "the channel switches must come back on the next start")
+        self.assertTrue(again.broadcast, "广播状态必须在下一次启动时恢复")
+        self.assertFalse(again.listen, "广播与收听严格互斥")
+        # ★ 2.46.25：收听也能单独回来 —— 互斥之后不再有"两个都开"的状态。
+        self.cfg.broadcast = False
+        self.cfg.listen = True
+        self.cfg.save(path)
+        again = Config.load(path, create=False)
+        self.assertFalse(again.broadcast)
+        self.assertTrue(again.listen, "收听状态必须在下一次启动时恢复")
+        # ★ 2.46.25：老配置里的"会议模式"（两个都开）读回来只保留广播。
+        self.cfg.broadcast = True
+        self.cfg.listen = True
+        self.cfg.save(path)
+        again = Config.load(path, create=False)
+        self.assertTrue(again.broadcast)
+        self.assertFalse(again.listen, "广播与收听严格互斥，老配置也要归一")
 
 
 class TestNetworkMic(unittest.TestCase):
@@ -3323,6 +3550,149 @@ class TestChannelSourceSafety(unittest.TestCase):
         self.api.set_settings({"jitter_ms": 999})
         self.assertEqual(self.node.config.jitter_ms, rtpaudio.JITTER_MAX_MS)
 
+    def test_channel_mode_is_strictly_exclusive(self) -> None:
+        """★ 2.46.25（用户 图3）：收听 / 未工作 / 广播三选一，任何时刻只能有一个。"""
+        from audiomixing.webui import ApiError
+
+        self.api.set_settings({"channel_mode": "broadcast"})
+        self.assertTrue(self.node.config.broadcast)
+        self.assertFalse(self.node.config.listen)
+
+        self.api.set_settings({"channel_mode": "listen"})
+        self.assertFalse(self.node.config.broadcast)
+        self.assertTrue(self.node.config.listen)
+
+        self.api.set_settings({"channel_mode": "off"})
+        self.assertFalse(self.node.config.broadcast)
+        self.assertFalse(self.node.config.listen)
+
+        # 旧页面/命令行同时提交两个 true：广播优先，一次定死，绝不互相回写。
+        self.api.set_settings({"broadcast": True, "listen": True})
+        self.assertTrue(self.node.config.broadcast)
+        self.assertFalse(self.node.config.listen)
+
+        # ★ 2.46.28：旧页面可能只提交 listen=true。它明确要求切到收听，
+        #   不能因为 broadcast 仍为 true 就把这次请求重新解释成广播。
+        self.api.set_settings({"listen": True})
+        self.assertFalse(self.node.config.broadcast,
+                         "单独请求 listen=true 必须退出广播，否则旧客户端无法切到收听")
+        self.assertTrue(self.node.config.listen)
+
+        with self.assertRaises(ApiError) as ctx:
+            self.api.set_settings({"channel_mode": "conference"})
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_channel_peer_mute_roundtrip(self) -> None:
+        """★ 2.46.25：逐台设备「不听」落盘，恢复「听」要能删干净（大小写不敏感）。"""
+        self.api.set_settings({"channel_mute": {"node_id": "p-a", "listen": False}})
+        self.assertEqual(self.node.config.channel_muted, ["p-a"])
+        self.api.set_settings({"channel_mute": {"node_id": "P-A", "listen": True}})
+        self.assertEqual(self.node.config.channel_muted, [])
+
+        # ★ 2.46.28：历史名单可能存的是旧 node_id / device_id / host。恢复收听时
+        #   必须清掉这台设备的所有身份键，否则界面点“听”后旧键仍让收包过滤拒收。
+        self.node.config.channel_muted = ["p-a", "old-a", "10.0.0.2", "p-b"]
+        peer = types.SimpleNamespace(
+            node_id="p-a", device_id="dev-a", instance_id="inst-a",
+            alias_ids=["old-a"], host="10.0.0.2", hosts=["10.0.0.2"])
+        with mock.patch.object(self.node, "_channel_mute_identity_keys",
+                               return_value={"p-a", "old-a", "10.0.0.2"}):
+            self.api.set_settings({"channel_mute": {"node_id": "p-a", "listen": True}})
+        self.assertEqual(self.node.config.channel_muted, ["p-b"])
+
+        # 重新静音也应把旧别名合并成当前 node_id，避免名单越积越多。
+        self.node.config.channel_muted = ["old-a", "10.0.0.2", "p-b"]
+        with mock.patch.object(self.node, "_channel_mute_identity_keys",
+                               return_value={"p-a", "old-a", "10.0.0.2"}):
+            self.api.set_settings({"channel_mute": {"node_id": "p-a", "listen": False}})
+        self.assertEqual(self.node.config.channel_muted, ["p-b", "p-a"])
+
+    def test_channel_mute_host_alias_does_not_affect_another_node_at_same_ip(self) -> None:
+        """同机双实例共用 IP：清 A 的静音不能误删 B 的 host 条目。"""
+        self._add_peer("A")
+        self._add_peer("B")
+        # 两个节点使用同一测试 IP，但名字不同且都新鲜，注册表不会自动合并。
+        for peer in self.node.registry.all():
+            peer.host = "198.51.100.10"
+            peer.hosts = ["198.51.100.10"]
+        a = self.node.registry.resolve("peer-A")
+        b = self.node.registry.resolve("peer-B")
+        self.assertIsNotNone(a)
+        self.assertIsNotNone(b)
+        self.node.config.channel_muted = ["peer-a", "old-a", "198.51.100.10", "peer-b"]
+        self.assertTrue(self.node._channel_peer_is_muted("peer-a"))
+        keys_a = self.node._channel_mute_identity_keys("peer-a")
+        self.assertIn("peer-a", keys_a)
+        self.assertNotIn("198.51.100.10", keys_a,
+                         "IP 不能作为某一实例的静音身份")
+
+        self.api.set_settings({"channel_mute": {"node_id": "peer-A", "listen": True}})
+        self.assertIn("198.51.100.10", self.node.config.channel_muted,
+                      "A 解除静音不得删掉可能属于 B 的 host 条目")
+        self.assertIn("peer-b", self.node.config.channel_muted)
+
+        # 老版本若只存过 IP，无法可靠对应同 IP 的哪一个实例；不能让它在节点
+        # 上下线后突然命中。重新点“不听”会写入明确 node_id，恢复可控。
+        b.host = b.hosts[0] = "198.51.100.11"
+        self.node.config.channel_muted = ["198.51.100.11"]
+        self.assertFalse(self.node._channel_peer_is_muted("peer-B"))
+        self.api.set_settings({"channel_mute": {"node_id": "peer-B", "listen": False}})
+        self.assertEqual(self.node.config.channel_muted,
+                         ["198.51.100.11", "peer-B"])
+
+    def test_failed_settings_request_rolls_back_channel_changes(self) -> None:
+        """★ 2.46.29：同一请求后面校验失败，不能把频道/静音留在“已生效”的假象里。"""
+        from audiomixing.webui import ApiError
+
+        self.node.config.broadcast = True
+        self.node.config.listen = False
+        self.node.config.channel_muted = ["p-a"]
+        with self.assertRaises(ApiError):
+            self.api.set_settings({
+                "channel_mode": "listen",
+                "channel_mute": {"node_id": "p-b", "listen": False},
+                "channel_sources": ["这不是本机采集设备-xyz"],
+            })
+        self.assertTrue(self.node.config.broadcast, "请求失败后广播应恢复")
+        self.assertFalse(self.node.config.listen, "请求失败后收听应恢复")
+        self.assertEqual(self.node.config.channel_muted, ["p-a"],
+                         "请求失败后静音名单也应恢复")
+
+    def test_concurrent_mute_updates_do_not_overwrite_each_other(self) -> None:
+        """★ 2.46.29：两个设备卡同时点“不听”，不能丢失另一台的更新。"""
+        import concurrent.futures
+
+        self.node.config.channel_muted = []
+        original = self.node._channel_mute_identity_keys
+
+        def delayed_identity(node_id):
+            time.sleep(0.005)
+            return original(node_id)
+
+        with mock.patch.object(self.node, "_channel_mute_identity_keys",
+                               side_effect=delayed_identity), \
+                mock.patch.object(self.node.config, "save", return_value=None):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(
+                    lambda i: self.api.set_settings({
+                        "channel_mute": {"node_id": f"p-{i}", "listen": False}}),
+                    range(8)))
+        self.assertCountEqual(self.node.config.channel_muted,
+                              [f"p-{i}" for i in range(8)])
+
+    def test_config_json_includes_all_lists_needed_by_the_panel(self) -> None:
+        """★ 2.46.28：落盘与 /api/config 的列表字段不能各说各话。
+
+        页面用 smart_link 初始化智连镜像；漏掉它会把已开设备的第一次点击
+        误判成“开启”。broadcast_excluded 也必须可见，否则排查时看不到哪台
+        手机被排除在广播之外。
+        """
+        self.node.config.smart_link = ["peer-a"]
+        self.node.config.broadcast_excluded = ["手机-A"]
+        data = self.node.config.to_json()
+        self.assertEqual(data.get("smart_link"), ["peer-a"])
+        self.assertEqual(data.get("broadcast_excluded"), ["手机-A"])
+
     def test_a_local_capture_device_is_still_accepted(self) -> None:
         """本机真实存在的采集设备必须照常能存（别把正常路径一起堵死）。"""
         speaker = "扬声器 (Senary Audio)"
@@ -3373,6 +3743,28 @@ class TestChannelSourceSafety(unittest.TestCase):
         self.assertEqual(rows["p-silent"]["state"], "未收听")
         self.assertIn("流未建立", rows["p-silent"]["detail"])
         self.assertEqual(rows["p-reject"]["state"], "被拒")
+
+    def test_broadcast_receipt_ignores_p2p_streams_when_channel_detail_exists(self) -> None:
+        """新对端上报 channel_*=0 时，不能用它的点对点 streams 证明在听广播。"""
+        now = time.monotonic()
+        self.node._peer_rx_report = {
+            "p-a": {"node_id": "p-a", "at": now, "recv": 100, "streams": 2,
+                    "channel_recv": 0, "channel_streams": 0},
+            "p-b": {"node_id": "p-b", "at": now, "recv": 100, "streams": 2,
+                    "channel_recv": 30, "channel_streams": 1},
+        }
+        peers = [
+            {"node_id": "p-a", "name": "A", "host": "10.0.0.2", "online": True},
+            {"node_id": "p-b", "name": "B", "host": "10.0.0.3", "online": True},
+        ]
+        with mock.patch.object(self.node.registry, "snapshot", return_value=peers):
+            rows = {r["node_id"]: r for r in
+                    self.node.broadcast_receiver_state()["receiver_list"]}
+        self.assertEqual(rows["p-a"]["state"], "未收听")
+        self.assertEqual(rows["p-a"]["streams"], 0)
+        self.assertEqual(rows["p-b"]["state"], "已收听")
+        self.assertEqual(rows["p-b"]["streams"], 1)
+        self.assertEqual(rows["p-b"]["recv"], 30)
 
     def test_broadcast_sent_counts_only_channel_sessions(self) -> None:
         """★ 2.42.1：本机广播到底送出去没有，必须给出会话/包数/字节。"""
@@ -3934,6 +4326,41 @@ class TestCustomPorts(unittest.TestCase):
         self.assertEqual(saved["audio_port"], 18031)
         self.assertEqual(saved["discovery_port"], 18030)
 
+    def test_later_settings_save_keeps_pending_restart_ports(self) -> None:
+        """★ 2.46.29：端口保存后，后续普通设置不能把旧运行端口写回磁盘。"""
+        import json as _json
+
+        first = self.api.set_settings({"web_port": 18001, "audio_port": 18031,
+                                       "discovery_port": 18030})
+        self.assertTrue(first["restart_required"])
+        self.assertEqual(self.node.config.web_port, 17800)
+
+        # 用户尚未重启，又点了一次频道/设备设置。
+        self.api.set_settings({"channel_gain": 0.8})
+        saved = _json.loads(self.cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["web_port"], 18001,
+                         "普通保存不得覆盖已落盘、等待重启的新面板端口")
+        self.assertEqual(saved["audio_port"], 18031)
+        self.assertEqual(saved["discovery_port"], 18030)
+        self.assertEqual(self.node.config.web_port, 17800,
+                         "待重启端口仍不能变成当前运行端口")
+
+        # 非 /api/settings 的保存路径（手机音源、蓝牙等）也不能覆盖待重启端口。
+        self.node.config.channel_gain = 0.7
+        self.node.config.save(self.cfg_file, strict=True)
+        saved = _json.loads(self.cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["web_port"], 18001)
+
+        # 用户重新保存与当前运行值相同的端口，不应误判为“没有变化”；
+        # 这会取消之前的待重启设置并写回当前值。
+        result = self.api.set_settings({"web_port": 17800, "audio_port": 47831,
+                                        "discovery_port": 47830})
+        self.assertTrue(result["restart_required"],
+                        "从待重启的 18001 改回当前 17800 仍需取消重启变更")
+        saved = _json.loads(self.cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["web_port"], 17800)
+        self.assertFalse(self.api._pending_ports, "已写回当前端口，待重启差异应清空")
+
     def test_saving_the_same_ports_does_not_restart(self) -> None:
         """★ 2026-11-01：页面每次保存都会带三个端口；原样点一下不能把程序重启一遍。"""
         result = self.api.set_settings({"web_port": 17800, "audio_port": 47831,
@@ -4048,6 +4475,16 @@ class TestCustomPorts(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 500)
         # 运行中的端口不能被改坏
         self.assertEqual(self.node.config.web_port, 17800)
+
+        # ★ 2.46.29：同一请求前面的频道修改也必须随写盘失败一起回滚。
+        self.node.config.broadcast = False
+        self.node.config.listen = True
+        with self.assertRaises(ApiError):
+            self.api.set_settings({"channel_mode": "broadcast", "web_port": 18003})
+        self.assertFalse(self.node.config.broadcast)
+        self.assertTrue(self.node.config.listen)
+        self.assertIsNone(self.api._pending_ports,
+                          "失败的端口保存不能留下待重启状态")
 
     def test_launcher_reads_port_from_config(self) -> None:
         """启动器不能还写死 17800：改端口后再双击必须找到同一个实例。"""
@@ -4230,6 +4667,24 @@ class TestHttpSecurity(unittest.TestCase):
             status, _, body = self._request("GET", "/api/config")
         self.assertEqual(status, 200)
         self.assertNotIn("access_token", json.loads(body), "局域网页面拿不到令牌")
+
+    def test_a_second_local_nic_ip_is_also_treated_as_local(self) -> None:
+        """★ 2.46.27（用户反馈）：本机有 .102 / .103 两块网卡时，用哪个 IP
+        打开面板都要能拿到令牌，不能因为 hostname 只解析出一个地址就当成局域网设备。
+        """
+        from audiomixing import webui
+
+        fake = {"interfaces": [
+            {"address": "192.168.0.102", "kind": "private"},
+            {"address": "192.168.0.103", "kind": "private"},
+        ]}
+        webui._LOCAL_IPS.clear()
+        webui._LOCAL_IPS_AT = 0.0
+        self.addCleanup(webui._LOCAL_IPS.clear)
+        self.addCleanup(setattr, webui, "_LOCAL_IPS_AT", 0.0)
+        with mock.patch.object(webui.disc, "lan_report", return_value=fake):
+            self.assertTrue(webui._is_local_client("192.168.0.103"))
+            self.assertFalse(webui._is_local_client("192.168.1.50"))
 
 
 class TestNetMicLimits(unittest.TestCase):
@@ -6062,6 +6517,26 @@ class TestPeerLivenessAndAutoListen(unittest.TestCase):
         self.assertEqual(self.node._node_id_for_host(""), "", "没有地址就不认领")
         self.assertEqual(self.node._node_id_for_host("10.0.0.8"), "",
                          "发现表里没有这台，不许瞎认")
+
+    def test_host_lookup_skips_manual_and_prefers_latest_real_peer(self) -> None:
+        """★ 2.46.29：同 IP 有多条记录时不能被 resolve 的第一条提前返回。"""
+        base = time.monotonic()
+        self.node.registry.update({"wl": 1, "id": "old-node", "name": "旧实例",
+                                   "audio_port": 47831}, "10.0.0.20")
+        self.node.registry.update({"wl": 1, "id": "new-node", "name": "新实例",
+                                   "audio_port": 47832}, "10.0.0.20")
+        peers = [p for p in self.node.registry.all()
+                 if p.host == "10.0.0.20" and not p.node_id.startswith("manual:")]
+        self.assertEqual(len(peers), 2)
+        for p in peers:
+            p.last_seen = base - 100 if p.node_id == "old-node" else base
+        # 让 resolve(host) 稳定地先返回旧记录，复现提前返回路径。
+        self.node.registry._peers = {
+            "old-node": next(p for p in peers if p.node_id == "old-node"),
+            "new-node": next(p for p in peers if p.node_id == "new-node"),
+        }
+        self.assertEqual(self.node.registry.resolve("10.0.0.20").node_id, "old-node")
+        self.assertEqual(self.node._node_id_for_host("10.0.0.20"), "new-node")
 
     def test_the_first_packet_records_only_the_real_identity(self) -> None:
         """首包解析也必须走同一条规则，否则占位身份会在开播那一刻就被写死。"""
@@ -12289,6 +12764,42 @@ class TestUiResidueGate(unittest.TestCase):
 class TestReceiverBroadcastBind(unittest.TestCase):
     """★ 2.46.15：广播口绑不上要留下原因，但绝不能让点对点一起停。"""
 
+    def test_control_packets_are_not_counted_as_audio_receipt(self):
+        """★ 2.46.28：STATS/PING 是控制流量，不能让音频 rx 计数凭空 +1。
+
+        双节点自检每组都会注入 STATS；它偶尔落在基线之后，旧实现就报
+        “未获准收听却 rx+1”，同时 denied+30、没有流。真实监控也会把控制包
+        误算成收到的音频字节，因此计数必须只在 T_AUDIO 上增加。
+        """
+        from audiomixing.net import rtpaudio
+
+        receiver = rtpaudio.Receiver("node-b", free_udp_port(),
+                                     broadcast_port=free_udp_port())
+        stats_packet = proto.Packet.control(
+            proto.T_STATS, {"t": "stats", "node": "node-a"})
+        ping_packet = proto.Packet.control(proto.T_PING, {"t": "ping"})
+        audio_packet = proto.Packet(
+            type=proto.T_AUDIO, payload=b"\0\0" * 960,
+            codec=proto.CODEC_PCM_S16, seq=0, ssrc=0x12345678,
+            samples=480, ts_ns=proto.now_ns())
+        for channel in (False, True):
+            before = ((receiver.packets_received, receiver.bytes_received,
+                       receiver.broadcast_packets_received,
+                       receiver.broadcast_bytes_received))
+            for packet in (stats_packet, ping_packet):
+                receiver._process(packet.encode(), ("127.0.0.1", 47831), channel)
+            after = ((receiver.packets_received, receiver.bytes_received,
+                      receiver.broadcast_packets_received,
+                      receiver.broadcast_bytes_received))
+            self.assertEqual(after, before, "控制包不能增加音频收包/字节计数")
+
+        receiver.accept_source = lambda _node: True
+        receiver.resolve_source = lambda _host: "node-a"
+        receiver._process(audio_packet.encode(), ("127.0.0.1", 47831), False)
+        self.assertEqual(receiver.packets_received, 1)
+        self.assertGreater(receiver.bytes_received, 0,
+                           "真正的音频包仍要正常计数")
+
     def test_bind_failure_is_visible_and_point_to_point_still_runs(self):
         from audiomixing.net import rtpaudio
 
@@ -13071,6 +13582,63 @@ class Test20261130AuditRegressions(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["name"], "racer")
 
+    def test_config_snapshot_and_atomic_write_are_one_serialized_section(self):
+        """★ 2.46.29：A 的旧快照不能在 B 保存后又写回旧内容。
+
+        在 A 即将取 .tmp 路径时暂停，让 B 完整保存，再放行 A。旧实现 data 在
+        锁外构造，最终磁盘=A、内存=B；只锁 tmp.write/replace 不够。
+        """
+        p = _mkdtemp("am-cfg-stale-") / "config.json"
+        cfg = Config()
+        cfg.name = "initial"
+        cfg.save(p, strict=True)
+        a_ready = threading.Event()
+        b_done = threading.Event()
+        original = pathlib.Path.with_suffix
+
+        from audiomixing.config import _SAVE_LOCK
+
+        def controlled(self, suffix):
+            if suffix == ".tmp" and threading.current_thread().name == "saver-a":
+                a_ready.set()
+                # 新实现已在锁内，不能等待 B（否则就是测试自己制造死锁）；
+                # 旧实现此时尚未持锁，会在这里等 B 先保存，从而复现旧快照覆盖。
+                if not _SAVE_LOCK.locked():
+                    self.assertTrue(b_done.wait(10))
+            return original(self, suffix)
+
+        errors = []
+
+        def save_a():
+            try:
+                cfg.name = "A"
+                cfg.save(p, strict=True)
+            except Exception as exc:
+                errors.append(exc)
+
+        def save_b():
+            try:
+                cfg.name = "B"
+                cfg.save(p, strict=True)
+                b_done.set()
+            except Exception as exc:
+                errors.append(exc)
+                b_done.set()
+
+        with mock.patch.object(pathlib.Path, "with_suffix", autospec=True,
+                               side_effect=controlled):
+            a = threading.Thread(target=save_a, name="saver-a")
+            b = threading.Thread(target=save_b, name="saver-b")
+            a.start()
+            self.assertTrue(a_ready.wait(10))
+            b.start()
+            b.join(10)
+            a.join(10)
+        self.assertFalse(a.is_alive() or b.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["name"], "B",
+                         "后完成的新快照 B 不能被 A 的旧快照覆盖")
+
     def test_new_stream_without_routes_does_not_evict_the_playing_one(self):
         """首包还没认领路由时，不能按"同一对端"删掉正在播的流；认领后再回收旧流。"""
         r = Receiver("self", 0)
@@ -13312,4 +13880,3 @@ class Test20261201ColdDeviceCompat(unittest.TestCase):
 
         sink = node._sink_spec_for({"sink_device": "2- C34CHR (Realtek(R) Audio)"})
         self.assertEqual(sink["device"], phones)
-

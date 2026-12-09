@@ -90,11 +90,11 @@ android {
         // ★ 2026-11-26：2.31.7（对应电脑端 2.46.10）：
         //   ① 定向广播改用网卡真实广播地址（/16、/23 的局域网不再发到无关主机）；
         //   ② 手动电脑 IP 的每轮单播覆盖发现端口列表（电脑改过发现端口也能连上）。
-        versionCode 61
-        versionName "2.31.13"
-        // ★ 2026-11-20：同名重编容易装错包。诊断页「程序版本」会带上这串标记，
-        //   用户一眼就能确认装的是不是这一版。
-        buildConfigField "String", "BUILD_TAG", "\"b20261126b\""
+        versionCode 62
+        versionName "2.32"
+        // ★ 2026-12-10：2.32（对应电脑端 2.47.0）。界面与协议沿用 2.31.13，
+        //   版本号用于把「2.47 这一轮交付」和之前的 2.31.x 明确分开。
+        buildConfigField "String", "BUILD_TAG", "\"b20261210a\""
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

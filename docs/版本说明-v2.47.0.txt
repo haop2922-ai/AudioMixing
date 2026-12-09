@@ -1,0 +1,49 @@
+AudioMixing PC v2.47.0 / Android v2.32 (versionCode 62)
+
+构建时间：2026-12-10 04:12
+成品时间：2026-12-10 04:18:18
+主题：版本收口 + 2.47 基线（2.46.27–30 修复全含）
+
+一、本轮包含的修复
+1. 2.46.27 多网卡本机识别：本机任意网卡 IP 打开面板都能拿到令牌；局域网设备仍需令牌。
+2. 2.46.28 旧 listen 兼容；静音统计第二条收件人过滤；展示/过滤/解除静音共用完整身份键；
+   /api/config 补齐 smart_link/broadcast_excluded；STATS/PING/PONG 不计入音频 rx。
+3. 2.46.29 设置事务串行化与失败回滚；待重启端口不被后续保存覆盖；
+   广播收听证据只算 channel_*；同 IP 反查跳过 manual 并选最近活跃真实节点。
+4. 2.46.30 蓝牙重启：Windows 上不再用 os.kill(pid,0) 探活；先优雅退出（最多 4 秒）、
+   超时才 taskkill、确认退出后再等 0.8 秒释放 A2DP；停止失败不建新 helper；
+   卡死的 always:starting 不再无限复用；状态文件改直接覆盖写。
+
+二、2.47 基线核对（不是本轮新写，但必须一起带走）
+- 三档性能预算：流畅/均衡/高音质，按两端较低档协商；接入编码、Opus 参数、重采样、抖动缓冲。
+- 按 App 采音：WASAPI 音频会话 → PID → process loopback；失败回落桌面混音。
+- USB 自动触发：仅本机有 adb 且用户开启时，对已装 App 的 USB 设备执行固定命令。
+- 本机 MCP 工具层：只走 127.0.0.1 现有 HTTP API，plan/apply/undo，审计日志。
+- 默认播放设备锁：IPolicyConfig，可选、可还原；默认不锁。
+- Android HostGate（跨接收器一条流）与 Opus FEC/PLC 解码保留。
+
+三、手机端
+- versionName 2.32 / versionCode 62 / BUILD_TAG b20261210a。
+- 相对 2.31.13 只有版本号与构建标记变化，协议与音频行为不变。
+- APK 已重新构建；六处副本同一哈希。
+
+四、门禁结果
+- 全量单测：645 项 OK
+- 双节点自检：44/44
+- UI 语法/接口检查：PASS
+- check_apk --release：PASS（versionName 2.32，六处副本一致）
+- verify_exe：13/13 PASS；用户真实配置启动前后指纹一致
+- Nuitka 构建自检：channel=exe，version=2.47.0，build_time=2026-12-10 04:12，中文配置落盘 OK
+
+五、成品指纹
+- PC exe：22,887,424 字节（21.8 MB）
+  SHA256 7AEEF9D529CD404FB524F8F5D87EE3D9F5DFD7108837451008D19ED94FFCA8F9
+- Android APK：460,853 字节
+  SHA256 1D13ECD7074E8C519358E3FB50FCF66B0B9A315B55350FF05113D72B6CDB6496
+
+六、说明
+- 无代码签名；首次运行 SmartScreen 点“更多信息 → 仍要运行”。
+- 无自动更新；换版本需手动替换 exe / 安装 APK。
+- 蓝牙“播放中无声→点击重启恢复”的听感仍需用户真机确认；
+  程序侧只保证旧 helper 真正退出并留出释放时间，不宣称覆盖所有 Windows 蓝牙驱动问题。
+- 移植细节见 docs/v2.46.26-2.47.0-变更与移植说明-给AI.md（本目录有副本）。
