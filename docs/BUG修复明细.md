@@ -2968,6 +2968,38 @@ _bt.touch_audio_beat()
 
 ---
 
+## FIX-20261214-04 源码包漏了根启动器 audiomixing_launcher.py
+
+**位置**
+- 源码包生成方式（原为一次性手工脚本，未进仓库）
+- 新增 `tools/make_source_zip.py`
+- `docs/源码包说明.md`
+
+**现象（用户反馈）**
+V2.48 的源码包解压后双击 `start.bat`，在没有 `dist_nuitka/AudioMixing.exe`、
+`dist/AudioMixing.exe` 的机器上，第三级回退（`python audiomixing_launcher.py`）
+直接失败——文件不存在。
+
+**原因**
+打源码包时只收了 `audiomixing/`、`tests/`、`tools/` 与 `start.bat` 等根文件，
+**根目录的 `audiomixing_launcher.py` 不在清单里**。`start.bat` 第 46 行明确写着
+`python audiomixing_launcher.py %ARGS%`，少了它，源码包就只能在"有 exe"时使用。
+
+**修复**
+- 新增 `tools/make_source_zip.py`：根文件清单写死（含 `audiomixing_launcher.py`），
+  自动读版本号命名，写完自检四个关键路径（启动器 / start.bat / kit.js / 清单）。
+- `docs/源码包说明.md` 补上"必须有启动器"的说明与打包命令。
+
+**回归**
+- 重新生成 `AudioMixing-源码-2.48.0-2.35.zip`（177 个文件）后解压验证：
+  `电脑端/audiomixing_launcher.py` 存在（45,856 字节）、`ast.parse` 语法通过、
+  `import audiomixing` 成功并打印 `2.48.0`。
+
+**兼容性**
+只影响源码包，不影响 exe / APK / 运行时。
+
+---
+
 ## 交付前检查（缺一项不算完成）
 
 - [ ] 本次每个 bug 都有一条完整记录（位置/现象/原因/修复/回归）
