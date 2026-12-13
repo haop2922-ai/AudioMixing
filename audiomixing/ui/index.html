@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Audio Mixing · 局域网声音投射</title>
+<title>乐桥AUDIO MIXING · 局域网声音投射</title>
 <!-- ★ favicon：2026-10-17 用户（图1 左上角 / 图2）反馈「logo 不显示」——浏览器标签页上
      只有一个默认的白纸图标。这里用内联 data-URI 的 SVG 画同一套「蓝色渐变圆角方块 + 白 A」，
      刻意不引外部文件：这台电脑/手机在局域网里打开，外链图片根本加载不出来，
@@ -14,19 +14,23 @@
   /* ★ 这一套令牌【直接抄】audiomixing/ui/phone.html 的 :root —— 手机端才是这套主题的
      权威定义。改这里之前先去看手机端，两边必须是同一套取值，否则"看起来像一个产品"是空话。
      下面几个 --card2/--line2/--dim2/--bad 是旧类名还在用的同义映射，不引入新颜色。 */
+  /* 这里是**兜底值**：新版主题由 /ui/kit.js 在 html:root 上覆盖（8 套亮暗/强调色）。
+     写回字面量是为了 kit.js 加载失败时页面仍然可读 —— 不能写成 var(--bg):var(--bg) 这种自引用。 */
   --bg:#070b12; --card:rgba(255,255,255,.045); --line:rgba(255,255,255,.09);
   --fg:#eaf1fb; --dim:#8ea0b8; --acc:#38bdf8; --acc2:#6366f1;
   --ok:#34d399; --warn:#fbbf24; --err:#f87171;
   --card2:rgba(255,255,255,.03); --line2:rgba(255,255,255,.16);
-  --dim2:#7a8ba3; --bad:var(--err);
+  --dim2:#7a8ba3; --bad:#f87171;
+  --glow1:#14324d; --glow2:#2a1b52; --on-acc:#04121f;
+  --warn-bg:#1a1405; --warn-line:#5c4a12; --ok-bg:#151a12; --ok-bg2:#1d2318;
   --r:16px; --r2:12px;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 body{
   /* 手机端那两层径向光晕 + 底色，照搬 */
   background:
-    radial-gradient(120% 70% at 50% -10%, #14324d 0%, transparent 60%),
-    radial-gradient(90% 60% at 110% 110%, #2a1b52 0%, transparent 55%),
+    radial-gradient(120% 70% at 50% -10%, var(--glow1) 0%, transparent 60%),
+    radial-gradient(90% 60% at 110% 110%, var(--glow2) 0%, transparent 55%),
     var(--bg);
   color:var(--fg); min-height:100vh;
   font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",system-ui,"Microsoft YaHei",sans-serif;
@@ -56,30 +60,30 @@ code,.mono{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-vari
 .rail a.linkbtn{
   width:100%;justify-content:flex-start;font-size:13.5px;font-weight:600;
   padding:9px 11px;border-radius:12px;border:1px solid transparent;
-  background:rgba(255,255,255,.04);color:var(--fg);
+  background:rgba(var(--surf-rgb),.04);color:var(--fg);
 }
-.rail a.linkbtn:hover{border-color:var(--line2);background:rgba(255,255,255,.07);color:var(--fg)}
+.rail a.linkbtn:hover{border-color:var(--line2);background:rgba(var(--surf-rgb),.07);color:var(--fg)}
 /* 点完按钮浏览器会画一圈焦点框 —— 和"选中"长得太像，于是同一列里看着有两项被选中
    （用户图1 就是这么误读的："二维码的优先级比其他项高"）。这里去掉焦点框，
    "选中"只由 .on 表达。 */
 .rail button:focus,.rail a:focus,.tabs .tab:focus{outline:none}
-.rail .logo{display:flex;align-items:center;gap:9px;font-weight:650;font-size:14.5px;
-  letter-spacing:.2px;margin:2px 2px 10px}
+.rail .logo{display:flex;align-items:center;gap:8px;font-weight:650;font-size:12.5px;
+  letter-spacing:0;margin:2px 2px 10px;white-space:nowrap}
 .rail .mark{
   /* 手机端的 logo：34px 圆角 11px 渐变方块 + 柔和外发光 */
   width:30px;height:30px;border-radius:10px;flex:0 0 auto;
   background:linear-gradient(140deg,var(--acc),var(--acc2));
-  box-shadow:0 6px 18px rgba(56,189,248,.28);
-  display:grid;place-items:center;color:#04121f;font-size:14px;font-weight:800;
+  box-shadow:0 6px 18px rgba(var(--acc-rgb),.28);
+  display:grid;place-items:center;color:var(--on-acc);font-size:15px;font-weight:800;
 }
 .rail button{
   display:block;width:100%;text-align:left;padding:9px 11px;border-radius:12px;
-  border:1px solid transparent;background:rgba(255,255,255,.04);
+  border:1px solid transparent;background:rgba(var(--surf-rgb),.04);
   font-size:13.5px;font-weight:600;color:var(--fg);
 }
-.rail button:hover{border-color:var(--line2);background:rgba(255,255,255,.07)}
-.rail button.on{color:var(--fg);border-color:rgba(56,189,248,.4);
-  background:linear-gradient(140deg,rgba(56,189,248,.16),rgba(167,139,250,.10))}
+.rail button:hover{border-color:var(--line2);background:rgba(var(--surf-rgb),.07)}
+.rail button.on{color:var(--fg);border-color:rgba(var(--acc-rgb),.4);
+  background:linear-gradient(140deg,rgba(var(--acc-rgb),.16),rgba(var(--acc2-rgb),.10))}
 .rail .sep{height:1px;background:var(--line);margin:7px 2px}
 .rail .node{margin:0 2px 8px;font-size:12px;color:var(--dim);white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
@@ -87,10 +91,10 @@ code,.mono{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-vari
 .main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
 .tabs{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:14px 18px 0}
 .tabs .tab{padding:8px 15px;border-radius:12px;border:1px solid var(--line);
-  background:rgba(255,255,255,.03);color:var(--dim);font-size:13.5px;font-weight:600}
+  background:rgba(var(--surf-rgb),.03);color:var(--dim);font-size:13.5px;font-weight:600}
 .tabs .tab:hover{color:var(--fg);border-color:var(--line2)}
-.tabs .tab.on{color:var(--fg);border-color:rgba(56,189,248,.45);
-  background:linear-gradient(140deg,rgba(56,189,248,.16),rgba(167,139,250,.10))}
+.tabs .tab.on{color:var(--fg);border-color:rgba(var(--acc-rgb),.45);
+  background:linear-gradient(140deg,rgba(var(--acc-rgb),.16),rgba(var(--acc2-rgb),.10))}
 .tabs .grow{flex:1 1 auto}
 .panes{padding:8px 18px 30px;min-width:0}
 /* 只显示当前一级/二级菜单对应的内容 —— 这就是"二级菜单（对应详细和简洁）"的落点。
@@ -127,11 +131,11 @@ body[data-pane="ver"] .tabs .tab{display:none}
 }
 .tag{
   display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;
-  background:rgba(255,255,255,.03);border:1px solid var(--line);color:var(--dim);
+  background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);color:var(--dim);
   font-size:11.5px;white-space:nowrap;
 }
 .tag b{color:var(--fg);font-weight:600}
-.tag.live{color:var(--ok);border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.08)}
+.tag.live{color:var(--ok);border-color:rgba(var(--ok-rgb),.35);background:rgba(var(--ok-rgb),.08)}
 .tag.off{color:var(--dim2)}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--dim2);flex:0 0 auto}
 .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
@@ -141,18 +145,18 @@ body[data-pane="ver"] .tabs .tab{display:none}
 /* ---------- buttons ---------- */
 button{
   font:inherit;font-size:13px;font-weight:600;cursor:pointer;color:var(--fg);
-  background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:12px;
+  background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);border-radius:12px;
   padding:8px 14px;transition:.16s ease;white-space:nowrap;
 }
-button:hover{border-color:var(--line2);background:rgba(255,255,255,.06)}
+button:hover{border-color:var(--line2);background:rgba(var(--surf-rgb),.06)}
 button:active{transform:translateY(1px)}
 button:disabled{opacity:.55;cursor:default;transform:none}
 /* 主按钮 = 手机端 .main：渐变底 + 深色字 + 柔和外发光 */
-button.primary{background:linear-gradient(140deg,var(--acc),var(--acc2));border:0;color:#04121f;
-  box-shadow:0 8px 20px rgba(56,189,248,.22)}
+button.primary{background:linear-gradient(140deg,var(--acc),var(--acc2));border:0;color:var(--on-acc);
+  box-shadow:0 8px 20px rgba(var(--acc-rgb),.22)}
 button.primary:hover{filter:brightness(1.06)}
 button.ghost{background:transparent}
-button.ghost:hover{background:rgba(255,255,255,.05)}
+button.ghost:hover{background:rgba(var(--surf-rgb),.05)}
 button.icon{padding:8px 10px}
 button.danger:hover{border-color:var(--err);color:var(--err)}
 button.tiny{padding:4px 9px;font-size:11.5px;border-radius:9px}
@@ -161,30 +165,30 @@ button.tiny{padding:4px 9px;font-size:11.5px;border-radius:9px}
    .notice 是普通提示（黄边），.notice.warn 是身份冲突（红边）。 */
 .notice{
   margin:0 0 10px; padding:9px 12px; border-radius:10px; font-size:12px; line-height:1.6;
-  border:1px solid rgba(251,191,36,.35); background:rgba(251,191,36,.07);
+  border:1px solid rgba(var(--warn-rgb),.35); background:rgba(var(--warn-rgb),.07);
 }
-.notice.warn{border-color:rgba(248,113,113,.4); background:rgba(248,113,113,.08)}
+.notice.warn{border-color:rgba(var(--err-rgb),.4); background:rgba(var(--err-rgb),.08)}
 .notice .muted{color:var(--dim2)}
 .notice button.tiny{margin-left:8px}
 
 /* ---------- LAN banner ---------- */
 .banner{
   display:none; align-items:center; gap:14px; flex-wrap:wrap;
-  padding:13px 22px; border-bottom:1px solid rgba(52,211,153,.22);
-  background:linear-gradient(90deg,rgba(52,211,153,.09),rgba(56,189,248,.05) 55%,transparent);
+  padding:13px 22px; border-bottom:1px solid rgba(var(--ok-rgb),.22);
+  background:linear-gradient(90deg,rgba(var(--ok-rgb),.09),rgba(var(--acc-rgb),.05) 55%,transparent);
 }
 .banner.show{display:flex}
 .banner .k{font-size:12.5px;color:var(--dim)}
 .banner .v{
   font-family:ui-monospace,Menlo,Consolas,monospace;font-size:16.5px;font-weight:700;
   color:var(--ok);letter-spacing:.2px;
-  background:rgba(52,211,153,.08);border:1px solid rgba(52,211,153,.3);
+  background:rgba(var(--ok-rgb),.08);border:1px solid rgba(var(--ok-rgb),.3);
   border-radius:12px;padding:5px 12px;cursor:pointer;
 }
 .banner .v:hover{border-color:var(--acc)}
 .banner .hint{font-size:12.5px;color:var(--dim);max-width:620px}
-.banner.no{background:linear-gradient(90deg,rgba(251,191,36,.1),transparent);border-bottom-color:rgba(251,191,36,.25)}
-.banner.no .v{color:var(--warn);border-color:rgba(251,191,36,.3);background:rgba(26,20,5,.7)}
+.banner.no{background:linear-gradient(90deg,rgba(var(--warn-rgb),.1),transparent);border-bottom-color:rgba(var(--warn-rgb),.25)}
+.banner.no .v{color:var(--warn);border-color:rgba(var(--warn-rgb),.3);background:var(--warn-bg)}
 
 /* ---------- layout ---------- */
 /* ★ 2026-10-16：`.wrap / .col` 那套"两列网格 + 按高度装箱"整个删掉了（用户：
@@ -218,7 +222,7 @@ th{
 }
 th small{display:block;font-weight:400;color:var(--dim2);opacity:.75;font-size:11px}
 td{padding:11px 12px;border-top:1px solid var(--line);vertical-align:top;font-size:13px}
-tr:hover td{background:rgba(255,255,255,.016)}
+tr:hover td{background:rgba(var(--surf-rgb),.016)}
 td.name{font-weight:600;white-space:nowrap}
 td.addr{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--dim);white-space:nowrap}
 
@@ -232,17 +236,17 @@ td.addr{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--d
 #btList > .bthint{ grid-column: 1 / -1; }
 .chip{
   display:inline-flex;align-items:center;gap:6px;padding:3px 9px 3px 7px;border-radius:9px;
-  background:rgba(255,255,255,.03);border:1px solid var(--line);font-size:12px;
+  background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);font-size:12px;
 }
 .chip .k{font-size:10.5px;padding:1px 5px;border-radius:4px;font-weight:600;letter-spacing:.02em}
-.chip.sys .k{background:rgba(52,211,153,.14);color:#7ee7bd}
-.chip.out .k{background:rgba(56,189,248,.15);color:#9cd8f8}
+.chip.sys .k{background:rgba(var(--ok-rgb),.14);color:var(--ok-fg)}
+.chip.out .k{background:rgba(var(--acc-rgb),.15);color:var(--acc-fg)}
 /* ★ 2026-10-16 用户：「这种电脑准备好了的，直接标黄，然后『手机未连接』」——
    电脑侧已经就绪、只等手机把媒体音频发过来的状态，用黄色（--warn 那一套色）标出来，
    一眼能看出"就差这一步"，而不是灰扑扑的像断了。
    类名刻意不叫 .warn：简洁档有一条规则会把 .warn 元素整个隐藏。 */
-.chip.amber{border-color:rgba(251,191,36,.3);background:rgba(251,191,36,.08)}
-.chip.amber .k{background:rgba(251,191,36,.16);color:#fcd34d}
+.chip.amber{border-color:rgba(var(--warn-rgb),.3);background:rgba(var(--warn-rgb),.08)}
+.chip.amber .k{background:rgba(var(--warn-rgb),.16);color:var(--warn-fg)}
 .chip .x{color:var(--dim2);font-size:11px}
 
 .more{margin-top:7px;font-size:11.5px;color:var(--dim2)}
@@ -251,22 +255,22 @@ td.addr{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--d
 .more summary:hover{color:var(--fg)}
 .more[open] summary{margin-bottom:5px}
 .more .list{display:flex;flex-wrap:wrap;gap:5px;padding-top:2px}
-.more .list span{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:9px;padding:3px 8px;font-size:11.5px}
+.more .list span{background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);border-radius:9px;padding:3px 8px;font-size:11.5px}
 
 /* ---------- route list ---------- */
 .routes{display:flex;flex-direction:column;gap:9px}
 .route{
   display:flex;align-items:center;gap:12px;padding:12px 14px;
-  background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:12px;
+  background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);border-radius:12px;
 }
 .route.mute{opacity:.55}
 .route .flow{display:flex;align-items:center;gap:9px;flex:1;min-width:0;flex-wrap:wrap}
 .route .node{
   display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border-radius:9px;
-  background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.22);
+  background:rgba(var(--acc-rgb),.1);border:1px solid rgba(var(--acc-rgb),.22);
   font-size:12.5px;font-weight:600;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
-.route .node.dst{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.24)}
+.route .node.dst{background:rgba(var(--ok-rgb),.1);border-color:rgba(var(--ok-rgb),.24)}
 .route .arrow{color:var(--dim2);font-size:15px}
 .route .meta{font-size:11.5px;color:var(--dim2);white-space:nowrap}
 .route .acts{display:flex;gap:6px;flex:0 0 auto}
@@ -291,22 +295,22 @@ td.addr{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--d
    —— 所以上一轮那条 `min-height:196px` 已经删掉：高度回到"内容决定"，卡片不再硬撑成一样高，
    蓝牙方块下面那块多余的留白也就没有了。**宽度仍然一致**（靠上面那条共用栅格）。 */
 .dvcard{
-  background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:14px;
+  background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);border-radius:14px;
   padding:8px 10px;transition:.16s;
   display:flex;flex-direction:column;
 }
 .dvcard:hover{border-color:var(--line2)}
-.dvcard.self{border-color:rgba(56,189,248,.3);background:linear-gradient(180deg,rgba(56,189,248,.07),transparent)}
+.dvcard.self{border-color:rgba(var(--acc-rgb),.3);background:linear-gradient(180deg,rgba(var(--acc-rgb),.07),transparent)}
 .dvcard.off{opacity:.55}
 .dvhead{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .dvname{font-weight:650;font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dvtag{font-size:10.5px;padding:2px 8px;border-radius:999px;background:rgba(52,211,153,.12);
-  border:1px solid rgba(52,211,153,.3);color:#7ee7bd;white-space:nowrap}
-.dvtag.me{background:rgba(56,189,248,.12);border-color:rgba(56,189,248,.32);color:#9cd8f8}
+.dvtag{font-size:10.5px;padding:2px 8px;border-radius:999px;background:rgba(var(--ok-rgb),.12);
+  border:1px solid rgba(var(--ok-rgb),.3);color:var(--ok-fg);white-space:nowrap}
+.dvtag.me{background:rgba(var(--acc-rgb),.12);border-color:rgba(var(--acc-rgb),.32);color:var(--acc-fg)}
 .dvmeta{font-size:11px;color:var(--dim);margin-top:2px;font-family:ui-monospace,Menlo,Consolas,monospace}
 /* 22 段电平条（和手机端 .bars 同一套做法：一段一段点亮） */
 .dvbar{display:flex;gap:2px;align-items:flex-end;height:14px;margin-top:5px}
-.dvbar i{flex:1;height:5px;border-radius:2px;background:rgba(255,255,255,.10);transition:height .1s linear}
+.dvbar i{flex:1;height:5px;border-radius:2px;background:rgba(var(--surf-rgb),.10);transition:height .1s linear}
 .dvbar i.hot{background:linear-gradient(180deg,var(--acc),var(--ok))}
 .dvflow{font-size:12px;color:var(--dim);margin-top:6px;font-variant-numeric:tabular-nums}
 /* ★ 2026-10-18 用户：「电脑端蓝牙每次操作都会让整个模块重新刷新，我要求仅被操作卡片刷新」。
@@ -338,7 +342,7 @@ html:not(.fullui) .dvslide .dvtag2{display:none}
 
 .pick{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
 @media(max-width:760px){.pick{grid-template-columns:1fr}}
-.pickcol{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:12px;padding:12px 13px}
+.pickcol{background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);border-radius:12px;padding:12px 13px}
 .pickcol .head{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--dim);margin-bottom:8px}
 .pickcol .head b{color:var(--fg);font-size:13px;font-weight:600}
 .picklist{display:flex;flex-direction:column;gap:6px}
@@ -356,18 +360,18 @@ input[type=text],input[type=number],select{
 }
 input[type=range]{accent-color:var(--acc)}
 input:focus,select:focus{outline:none;border-color:var(--acc);
-  box-shadow:0 0 0 3px rgba(56,189,248,.16)}
+  box-shadow:0 0 0 3px rgba(var(--acc-rgb),.16)}
 
 .note{
   margin-top:13px;padding:12px 14px;border-radius:12px;font-size:12.5px;line-height:1.7;
-  background:rgba(56,189,248,.06);border:1px solid rgba(56,189,248,.16);color:#b9c9de;
+  background:rgba(var(--acc-rgb),.06);border:1px solid rgba(var(--acc-rgb),.16);color:var(--fg2);
 }
 .note b{color:var(--fg)}
-.note code{background:rgba(0,0,0,.35);padding:1px 5px;border-radius:4px;font-size:12px;color:#a7d8ff}
+.note code{background:rgba(0,0,0,.35);padding:1px 5px;border-radius:4px;font-size:12px;color:var(--acc-fg)}
 
 /* ---------- stats ---------- */
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:10px}
-.stat{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:12px;padding:7px 10px}
+.stat{background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);border-radius:12px;padding:7px 10px}
 .stat .k{font-size:11px;color:var(--dim);margin-bottom:2px}
 .stat .v{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}
 .stat .v.sm{font-size:13px}
@@ -375,51 +379,51 @@ input:focus,select:focus{outline:none;border-color:var(--acc);
 .stat .v.warn{color:var(--warn)}
 
 .rows{display:flex;flex-direction:column;gap:7px;margin-top:3px}
-.row{display:flex;align-items:center;gap:9px;font-size:12.5px;padding:9px 12px;background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:12px}
+.row{display:flex;align-items:center;gap:9px;font-size:12.5px;padding:9px 12px;background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);border-radius:12px}
 .row .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .num{font-variant-numeric:tabular-nums;color:var(--dim)}
 .row .num.bad{color:var(--bad)}
 .row .num.ok{color:var(--ok)}
 
 pre{
-  background:#080b11;border:1px solid var(--line);border-radius:var(--r2);
-  padding:12px 14px;overflow:auto;max-height:230px;font-size:11.5px;line-height:1.75;color:#93a1b3;
+  background:var(--bg2);border:1px solid var(--line);border-radius:var(--r2);
+  padding:12px 14px;overflow:auto;max-height:230px;font-size:11.5px;line-height:1.75;color:var(--dim);
   font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;
 }
 /* .msg 那条规则随 #setMsg 一起删掉（2026-10-16）：页面上已经没有这个元素了。 */
 .warnbox{padding:11px 14px;border-radius:12px;font-size:12.5px;line-height:1.65;
-  background:rgba(248,113,113,.09);border:1px solid rgba(248,113,113,.28);color:#fca5a5;margin-top:10px}
+  background:rgba(var(--err-rgb),.09);border:1px solid rgba(var(--err-rgb),.28);color:var(--err-fg);margin-top:10px}
 /* 黄字版：用来报"能用但要当心"，红字版报"现在就是坏的"。
    两个都不带 .warn 类 —— 简洁视图会隐藏 .warn，而这两条正是用户必须看见的东西。 */
-.warnbox.amber{background:rgba(251,191,36,.08);border-color:rgba(251,191,36,.28);color:#fcd34d}
+.warnbox.amber{background:rgba(var(--warn-rgb),.08);border-color:rgba(var(--warn-rgb),.28);color:var(--warn-fg)}
 .warnbox .act{margin-top:7px}
 .warnbox .act button{margin-right:6px}
 
 /* ---------- 「🚀 快速上手」 ---------- */
 #guideMask{
-  display:none; position:fixed; inset:0; z-index:150; background:rgba(6,9,14,.72);
+  display:none; position:fixed; inset:0; z-index:150; background:var(--overlay);
   padding:26px 16px; overflow:auto;
 }
 #guideMask.show{display:block}
 #guideBox{
-  max-width:820px; margin:0 auto; background:#0b1220; border:1px solid var(--line2);
+  max-width:820px; margin:0 auto; background:var(--bg2); border:1px solid var(--line2);
   border-radius:16px; padding:18px 20px 20px; box-shadow:0 24px 60px rgba(0,0,0,.55);
 }
 #guideHead{display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px}
 #guideHead .ghTitle{font-size:16px;font-weight:700}
 #guideHead .ghVer{font-size:11.5px;color:var(--dim2);font-family:ui-monospace,Consolas,monospace}
-.gsum{padding:11px 14px;border-radius:12px;font-size:13px;background:rgba(56,189,248,.08);
-  border:1px solid rgba(56,189,248,.2);color:#bcd2ec;margin-bottom:12px}
-.gsum.ok{background:rgba(52,211,153,.09);border-color:rgba(52,211,153,.3);color:#9ff0bd}
+.gsum{padding:11px 14px;border-radius:12px;font-size:13px;background:rgba(var(--acc-rgb),.08);
+  border:1px solid rgba(var(--acc-rgb),.2);color:var(--fg2);margin-bottom:12px}
+.gsum.ok{background:rgba(var(--ok-rgb),.09);border-color:rgba(var(--ok-rgb),.3);color:var(--ok-fg)}
 .gstep{border:1px solid var(--line);border-radius:12px;padding:13px 14px;margin-bottom:10px;
-  background:rgba(255,255,255,.03)}
-.gstep.ok{border-color:rgba(52,211,153,.32)}
-.gstep.bad{border-color:rgba(248,113,113,.36)}
-.gstep.warn,.gstep.manual{border-color:rgba(251,191,36,.32)}
+  background:rgba(var(--surf-rgb),.03)}
+.gstep.ok{border-color:rgba(var(--ok-rgb),.32)}
+.gstep.bad{border-color:rgba(var(--err-rgb),.36)}
+.gstep.warn,.gstep.manual{border-color:rgba(var(--warn-rgb),.32)}
 .gstep .gt{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;margin-bottom:6px}
-.gstep .gt .n{font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;background:#0f141c;color:var(--dim)}
-.gstep .gx{font-size:13px;line-height:1.7;color:#dbe5f2}
-.gstep .gd{font-size:12px;line-height:1.7;color:#93a1b3;margin-top:5px}
+.gstep .gt .n{font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;background:var(--bg2);color:var(--dim)}
+.gstep .gx{font-size:13px;line-height:1.7;color:var(--fg)}
+.gstep .gd{font-size:12px;line-height:1.7;color:var(--dim);margin-top:5px}
 .gstep .ga{display:flex;gap:8px;flex-wrap:wrap;margin-top:9px}
 .gnote{font-size:11.5px;color:var(--dim2);margin-top:6px;line-height:1.7}
 /* 版本提示条：不放进 .warn（简洁视图会隐藏 .warn），这条必须一直看得见 */
@@ -428,12 +432,12 @@ pre{
 .toast{
   position:fixed;left:50%;bottom:28px;transform:translate(-50%,18px);opacity:0;pointer-events:none;
   padding:12px 20px;border-radius:14px;font-size:13.5px;font-weight:600;z-index:100;
-  transition:.22s ease;background:#0b1220;border:1px solid var(--line2);
+  transition:.22s ease;background:var(--bg2);border:1px solid var(--line2);
   box-shadow:0 14px 38px rgba(0,0,0,.5);max-width:80vw;
 }
 .toast.show{opacity:1;transform:translate(-50%,0)}
-.toast.ok{border-color:rgba(52,211,153,.45)}
-.toast.err{border-color:rgba(248,113,113,.5)}
+.toast.ok{border-color:rgba(var(--ok-rgb),.45)}
+.toast.err{border-color:rgba(var(--err-rgb),.5)}
 
 /* ---------------- 设备关系图（ComfyUI 风格） ----------------
    ★ 2026-10-18 用户要求：节点可拖、线是柔和的曲线、按连接方式分色（WiFi 蓝 / 蓝牙绿 / 广播橙），
@@ -441,9 +445,9 @@ pre{
    线画在它下面那层 SVG 里（好做贝塞尔 + 点线删除 + 命中测试）。 */
 #relWrap{position:relative;height:400px;overflow:hidden;border:1px solid var(--line);
   border-radius:14px;background:
-    radial-gradient(700px 300px at 12% 0%,rgba(56,189,248,.06),transparent),
-    radial-gradient(600px 300px at 88% 100%,rgba(167,139,250,.06),transparent),
-    rgba(255,255,255,.02);
+    radial-gradient(700px 300px at 12% 0%,rgba(var(--acc-rgb),.06),transparent),
+    radial-gradient(600px 300px at 88% 100%,rgba(var(--acc2-rgb),.06),transparent),
+    rgba(var(--surf-rgb),.02);
   /* ★ 2026-10-18 用户：「comfyui不要有滚动条，可以用按住CTRL+滚轮放大缩小。像网页一样。
      但是不能连着外面主页面一起变」——所以这里 overflow:hidden（一条滚动条都不出现），
      改用「Ctrl+滚轮缩放 + 在空白处按住拖平移」来逛整张图，见 relInitEvents 里的说明。 */
@@ -458,9 +462,9 @@ pre{
    不关掉的话 elementFromPoint 会先摸到它，落点判断就废了。 */
 #relNodes{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
 #relSvg .ln{fill:none;stroke-width:2.4;stroke-linecap:round;cursor:pointer;pointer-events:stroke}
-#relSvg .ln.wifi{stroke:#38bdf8}
-#relSvg .ln.bt{stroke:#34d399}
-#relSvg .ln.bc{stroke:#fbbf24}
+#relSvg .ln.wifi{stroke:var(--acc)}
+#relSvg .ln.bt{stroke:var(--ok)}
+#relSvg .ln.bc{stroke:var(--warn)}
 #relSvg .ln.dashed{stroke-dasharray:6 6;opacity:.55}
 /* ★ 2026-11-04（第四轮，用户截图「这个颜色也不对呀」）：**颜色只表示链路种类**，
    状态一律只用线型/透明度表达 —— 同一链路永远同色，不随状态乱变。
@@ -475,27 +479,27 @@ pre{
 /* ★ 2026-10-18 用户第 4 条：「如果comfyui的线图出现了回环，即声音回环。要在ui最上方表明警告。
    并将回环线路标红，但是正常运行，一切后果让使用者自己承担。」——回环的线一律标红加粗，
    程序照常跑（不拦），顶部那条警告条见 renderLoopWarn。 */
-#relSvg .ln.cycle{stroke:#f87171;stroke-width:3.6;opacity:1;stroke-dasharray:none}
+#relSvg .ln.cycle{stroke:var(--err);stroke-width:3.6;opacity:1;stroke-dasharray:none}
 #relSvg .ln:hover{stroke-width:4}
 #relSvg .lnhot{fill:none;stroke:transparent;stroke-width:16;cursor:pointer}
-#relSvg .ghost{fill:none;stroke:#8ea0b8;stroke-width:2.4;stroke-dasharray:5 5;pointer-events:none}
+#relSvg .ghost{fill:none;stroke:var(--dim);stroke-width:2.4;stroke-dasharray:5 5;pointer-events:none}
 .relnode{position:absolute;width:158px;padding:9px 12px;border-radius:13px;cursor:grab;
-  background:rgba(255,255,255,.05);border:1px solid var(--line);user-select:none;
+  background:rgba(var(--surf-rgb),.05);border:1px solid var(--line);user-select:none;
   /* 上面那层 `pointer-events:none` 是为了不挡线；节点自己必须收回点击权。 */
   pointer-events:auto;
   transition:border-color .15s,box-shadow .15s}
 .relnode:hover{border-color:var(--line2)}
 /* ★ v2.27（用户第 6 条）：拖到另一张卡上时高亮，提示"松开即合并"。 */
-.relnode.merge-ready{border-color:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.25),0 0 18px rgba(245,158,11,.35)}
+.relnode.merge-ready{border-color:var(--warn);box-shadow:0 0 0 3px rgba(var(--warn-rgb),.25),0 0 18px rgba(var(--warn-rgb),.35)}
 #relMergeHint{position:fixed;z-index:60;display:none;pointer-events:none;padding:5px 9px;border-radius:8px;
-  background:rgba(17,24,39,.94);border:1px solid #f59e0b;color:#fde68a;font-size:12px;white-space:nowrap}
+  background:var(--pop);border:1px solid var(--warn);color:var(--warn-fg);font-size:12px;white-space:nowrap}
 .rmsplit{position:absolute;right:6px;bottom:5px;font-size:10px;line-height:1.4;padding:2px 7px;
-  border-radius:7px;border:1px solid var(--line2);background:rgba(255,255,255,.06);
+  border-radius:7px;border:1px solid var(--line2);background:rgba(var(--surf-rgb),.06);
   color:var(--muted);cursor:pointer}
-.rmsplit:hover{color:#fbbf24;border-color:#fbbf24}
-.relnode.self{border-color:rgba(56,189,248,.45);
-  background:linear-gradient(180deg,rgba(56,189,248,.10),rgba(99,102,241,.06))}
-.relnode.bt{border-color:rgba(52,211,153,.35)}
+.rmsplit:hover{color:var(--warn);border-color:var(--warn)}
+.relnode.self{border-color:rgba(var(--acc-rgb),.45);
+  background:linear-gradient(180deg,rgba(var(--acc-rgb),.10),rgba(var(--acc2-rgb),.06))}
+.relnode.bt{border-color:rgba(var(--ok-rgb),.35)}
 .relnode.off{opacity:.5}
 .relnode .rn{font-weight:650;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap;color:var(--fg)}
@@ -503,7 +507,7 @@ pre{
   text-overflow:ellipsis;white-space:nowrap;
   font-family:ui-monospace,Menlo,Consolas,monospace}
 .relnode .rk{position:absolute;top:50%;width:12px;height:12px;margin-top:-6px;border-radius:50%;
-  background:#141c28;border:2px solid var(--line2)}
+  background:var(--bg2);border:2px solid var(--line2)}
 /* ★ 2026-10-18 用户第 2 条：「comfyui中应当只能控制电脑的主动发送声音。我刚刚连线发现，
    手机设备的发送线也能拖拽」——现在**只有本机那两个圆点能当拖拽起点**：
      本机右侧「送」→ 拖到某台设备 = 本机送给它（主动发）；
@@ -512,24 +516,24 @@ pre{
    拖出一条不存在的路由（蓝牙是物理链路，不是路由端点）。 */
 .relnode .rk.send{right:-7px;cursor:crosshair}
 .relnode .rk.recv{left:-7px;cursor:crosshair}
-.relnode .rk.drop{left:-7px;background:rgba(255,255,255,.05);border-color:var(--line)}
+.relnode .rk.drop{left:-7px;background:rgba(var(--surf-rgb),.05);border-color:var(--line)}
 .relnode .rk:hover{border-color:var(--acc);background:var(--acc)}
 .relnode.bt .rk{display:none}
 .rellegend{display:flex;gap:18px;flex-wrap:wrap;align-items:center;margin-top:10px;
   font-size:12px;color:var(--dim)}
 .rellegend .sw{display:inline-block;width:18px;height:3px;border-radius:2px;margin-right:6px;
   vertical-align:middle}
-.rellegend .sw.wifi{background:#38bdf8}
-.rellegend .sw.bt{background:#34d399}
-.rellegend .sw.bc{background:#fbbf24}
-.rellegend .sw.cyc{background:#f87171}
+.rellegend .sw.wifi{background:var(--acc)}
+.rellegend .sw.bt{background:var(--ok)}
+.rellegend .sw.bc{background:var(--warn)}
+.rellegend .sw.cyc{background:var(--err)}
 .rellegend .dim{color:var(--dim2)}
 /* ★ 2026-10-18 用户第 4 条：回环要在 UI 最上方警告。这一条是全局的（每一页都看得见），
    因为回环是**整套路由**的性质，不该非得点进「版本号」才知道。 */
 #loopWarn{display:none;margin:10px 18px 0;padding:10px 14px;border-radius:12px;
   font-size:13px;line-height:1.75;font-weight:600;
-  background:rgba(248,113,113,.10);border:1px solid rgba(248,113,113,.45);color:#ffc9c9}
-#loopWarn b{color:#fca5a5}
+  background:rgba(var(--err-rgb),.10);border:1px solid rgba(var(--err-rgb),.45);color:var(--err-fg)}
+#loopWarn b{color:var(--err-fg)}
 
 /* ---------------- display modes ----------------
    简洁 is the default: three things a person actually decides (谁在线 / 听什么 / 播到哪),
@@ -605,13 +609,13 @@ html:not(.fullui) .action { display: block !important; }
 }
 /* ★ 2026-10-16 用户（图4）：「蓝牙也要和图5一个风格……可以偏绿」——
    手机（蓝牙 / Wi-Fi 送声音）的方块给一层偏绿的描边与底色，和局域网设备方块同一套骨架、
-   但一眼能分出"这是手机的声音"。颜色用现成的 --ok（#34d399），不新造令牌。 */
-.dvcard.phone{border-color:rgba(52,211,153,.26);
-  background:linear-gradient(180deg,rgba(52,211,153,.06),transparent)}
-.dvcard.phone:hover{border-color:rgba(52,211,153,.45)}
+   但一眼能分出"这是手机的声音"。颜色用现成的 --ok（var(--ok)），不新造令牌。 */
+.dvcard.phone{border-color:rgba(var(--ok-rgb),.26);
+  background:linear-gradient(180deg,rgba(var(--ok-rgb),.06),transparent)}
+.dvcard.phone:hover{border-color:rgba(var(--ok-rgb),.45)}
 /* 多耳机画布顶部那一行（档位切换 + 状态摘要）。 */
 .mohead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:14px 0 8px;
-  padding:10px 13px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.03)}
+  padding:10px 13px;border:1px solid var(--line);border-radius:12px;background:rgba(var(--surf-rgb),.03)}
 .mohead .mochip{font-size:11.5px;color:var(--dim);border:1px solid var(--line);border-radius:999px;
   padding:2px 9px}
 /* ★ v2.42：原来「一台电脑，多个耳机」那张配置卡整块删掉，只把四样真有用的控件
@@ -624,7 +628,7 @@ html:not(.fullui) .action { display: block !important; }
 .molockinfo{font-size:12px;opacity:.8;line-height:1.7;margin:0 0 8px}
 .linkbtn {
   display: inline-flex; align-items: center; padding: 8px 14px; border-radius: 11px;
-  border: 1px solid var(--line); background: rgba(255,255,255,.03); color: var(--dim);
+  border: 1px solid var(--line); background: rgba(var(--surf-rgb),.03); color: var(--dim);
   font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap;
 }
 .linkbtn:hover { border-color: var(--acc); color: var(--acc); }
@@ -642,16 +646,16 @@ html.fullui table td, html.fullui table th { padding: 4px 7px; font-size: 12.5px
 
 /* 分段控件＝手机端 .seg：带内边距的圆角容器，选中项是渐变底 + 深色字。
    词也要和手机端一致：简洁 / 详细 / 监控（手机端这一轮定的三档浏览密度）。 */
-.seg{display:inline-flex;background:rgba(255,255,255,.03);border:1px solid var(--line);
+.seg{display:inline-flex;background:rgba(var(--surf-rgb),.03);border:1px solid var(--line);
      border-radius:14px;padding:4px;gap:4px}
 .seg button{
   border:0;background:transparent;color:var(--dim);font:inherit;font-weight:600;
   font-size:13px;padding:8px 14px;border-radius:11px;cursor:pointer;transition:.18s;
 }
-.seg button.on{background:linear-gradient(140deg,var(--acc),var(--acc2));color:#04121f}
-.seg button:not(.on):hover{color:var(--fg);background:rgba(255,255,255,.05)}
+.seg button.on{background:linear-gradient(140deg,var(--acc),var(--acc2));color:var(--on-acc)}
+.seg button:not(.on):hover{color:var(--fg);background:rgba(var(--surf-rgb),.05)}
 /* ★ 2.42.3：顶部「音质」三档用的是 .tiny 小按钮，选中态也必须有明确高亮。 */
-.tiny.on{color:#04121f !important;background:linear-gradient(140deg,var(--acc),var(--acc2));border-color:transparent}
+.tiny.on{color:var(--on-acc) !important;background:linear-gradient(140deg,var(--acc),var(--acc2));border-color:transparent}
 
 /* A little air: the panel is mostly cards, so the spacing between them carries the
    hierarchy better than any border or colour does. */
@@ -668,7 +672,7 @@ details summary:hover{color:var(--fg)}
   #streamsBox{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:9px}
 }
 /* ④ 因为"对端已经没了"而停发的那一行：红色，让人一眼看到为什么没声音 */
-.row.badrow{border-color:rgba(248,113,113,.35);background:rgba(248,113,113,.06)}
+.row.badrow{border-color:rgba(var(--err-rgb),.35);background:rgba(var(--err-rgb),.06)}
 .dvblocked{color:var(--err);font-size:12px;line-height:1.6;margin-top:8px}
 /* ★ 2026-10-16 用户（图5）：「已经连上的」那一段整块删掉了，原来给"简洁档把它藏起来"
    写的那条 display:none 规则也一并删掉（块都没了，留一条指着它的规则只会误导）。 */
@@ -687,12 +691,12 @@ details summary:hover{color:var(--fg)}
   /* ★ 2026-10-16 用户（图1）：「本机状态根本不需要这么大地方」——原来这里把球放大到
      208px，现在回落到基础值 150px（正好和手机端那套一致，主题也不分叉）。 */
   width:150px;height:150px;
-  background:radial-gradient(circle,rgba(56,189,248,.16),rgba(52,211,153,.05) 58%,transparent 70%);
+  background:radial-gradient(circle,rgba(var(--acc-rgb),.16),rgba(var(--ok-rgb),.05) 58%,transparent 70%);
   border-radius:50%;
 }
 /* 三圈的半径 86 / 72 / 58（周长 540.4 / 452.4 / 364.4 —— 下面 JS 用同一组数算偏移）。 */
-.ring #wifiProg{stroke:#38bdf8}
-.ring #btProg{stroke:#a78bfa}
+.ring #wifiProg{stroke:var(--acc)}
+.ring #btProg{stroke:var(--acc2)}
 /* ★ 2026-10-16 用户（图1）：「Wi-Fi —」「蓝牙 已连接」这两行圈名全删了 —— 圆心那三个
    轮换读数用**颜色**说明自己是哪一圈（见 RING_CELLS），不再在圈上写名字。 */
 /* 大圆球左右两侧那两列指标（用户：「这几个分别列在大圆球两侧」）。 */
@@ -706,7 +710,7 @@ details summary:hover{color:var(--fg)}
   .ballrow .stats.side{width:100%;
     grid-template-columns:repeat(auto-fit,minmax(96px,1fr))}
 }
-.col.hero > h2{background:linear-gradient(90deg,rgba(56,189,248,.10),transparent 62%)}
+.col.hero > h2{background:linear-gradient(90deg,rgba(var(--acc-rgb),.10),transparent 62%)}
 
 tr.offline td{opacity:.55}
 tr.offline .addr{color:var(--warn)}
@@ -715,7 +719,7 @@ tr.offline .addr{color:var(--warn)}
 .stage{display:flex;flex-direction:column;align-items:center;gap:6px;padding:6px 0 10px}
 .ring{position:relative;width:150px;height:150px;display:grid;place-items:center}
 .ring svg{position:absolute;inset:0;transform:rotate(-90deg)}
-.ring .track{fill:none;stroke:rgba(255,255,255,.07);stroke-width:8}
+.ring .track{fill:none;stroke:rgba(var(--surf-rgb),.07);stroke-width:8}
 .ring .prog{fill:none;stroke:url(#ringGrad);stroke-width:8;stroke-linecap:round;
             transition:stroke-dashoffset .12s linear}
 .ring .core{text-align:center;z-index:1}
@@ -726,13 +730,13 @@ tr.offline .addr{color:var(--warn)}
 .ring .core .big{font-size:26px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
 .bars{display:flex;gap:3px;height:26px;align-items:flex-end;justify-content:center;margin-top:2px;
       width:150px}
-.bars i{flex:1;height:6px;border-radius:3px;background:rgba(255,255,255,.10);
+.bars i{flex:1;height:6px;border-radius:3px;background:rgba(var(--surf-rgb),.10);
         transition:height .1s linear}
 .bars i.hot{background:linear-gradient(180deg,var(--acc),var(--ok))}
 .card > h2 .n {
   display: inline-flex; align-items: center; justify-content: center;
   width: 19px; height: 19px; border-radius: 6px; font-size: 11.5px;
-  background: #1e2735; color: var(--acc); font-weight: 600;
+  background: var(--bg2); color: var(--acc); font-weight: 600;
 }
 html:not(.fullui) .card > h2 { margin-bottom: 2px; }
 html:not(.fullui) .card .body { padding-top: 6px; }
@@ -744,18 +748,18 @@ html:not(.fullui) .card .body { padding-top: 6px; }
 .moseg button{font:inherit;font-size:12px;font-weight:600;color:var(--dim);
   background:transparent;border:0;padding:4px 12px;cursor:pointer}
 .moseg button.on{color:var(--fg);
-  background:linear-gradient(140deg,rgba(56,189,248,.18),rgba(99,102,241,.12))}
+  background:linear-gradient(140deg,rgba(var(--acc-rgb),.18),rgba(var(--acc2-rgb),.12))}
 #moStage{position:relative;height:min(58vh,600px);min-height:420px;margin:0 0 10px;
   border:1px solid var(--line);border-radius:12px;overflow:hidden;cursor:grab;
-  background:radial-gradient(rgba(255,255,255,.055) 1px, transparent 1px) 0 0/24px 24px,
-             rgba(255,255,255,.02)}
+  background:radial-gradient(rgba(var(--surf-rgb),.055) 1px, transparent 1px) 0 0/24px 24px,
+             rgba(var(--surf-rgb),.02)}
 #moStage.moPanning{cursor:grabbing}
 #moWorld{position:absolute;left:50%;top:50%;width:0;height:0;transform-origin:0 0}
 #moLines{position:absolute;left:-2000px;top:-2000px;width:4000px;height:4000px;pointer-events:none}
 /* ★ 2026-11-16 用户：线要能点。SVG 根不接收事件，但子元素可以单独打开命中区；
    透明加粗的那条就是「点线段断开」的命中区，细线只负责好看。 */
 #moLines line.moHit{pointer-events:stroke;cursor:pointer}
-#moLines line.moLinkTemp{stroke:rgba(56,189,248,.9);stroke-width:2;
+#moLines line.moLinkTemp{stroke:rgba(var(--acc-rgb),.9);stroke-width:2;
   stroke-dasharray:5 4;pointer-events:none}
 .moNode{position:absolute;transform:translate(-50%,-50%);display:flex;flex-direction:column;
   align-items:center;justify-content:center;text-align:center;cursor:pointer;border-radius:50%;
@@ -767,20 +771,20 @@ html:not(.fullui) .card .body { padding-top: 6px; }
 .moNode .s{font-size:10px;color:var(--dim);margin-top:2px}
 /* 修饰类统一 mo 前缀：.app/.in/.out 这些在页面别处已有含义，不能再撞。 */
 .moNode.moCenter{width:124px;height:124px;
-  background:linear-gradient(140deg,rgba(56,189,248,.22),rgba(99,102,241,.16));
-  border-color:rgba(56,189,248,.5);box-shadow:0 10px 40px rgba(56,189,248,.18)}
-.moNode.moIn{width:88px;height:88px;border-color:rgba(52,211,153,.55);
-  background:rgba(52,211,153,.10);box-shadow:0 0 24px rgba(52,211,153,.18)}
+  background:linear-gradient(140deg,rgba(var(--acc-rgb),.22),rgba(var(--acc2-rgb),.16));
+  border-color:rgba(var(--acc-rgb),.5);box-shadow:0 10px 40px rgba(var(--acc-rgb),.18)}
+.moNode.moIn{width:88px;height:88px;border-color:rgba(var(--ok-rgb),.55);
+  background:rgba(var(--ok-rgb),.10);box-shadow:0 0 24px rgba(var(--ok-rgb),.18)}
 .moNode.moOut{width:76px;height:76px;color:var(--dim)}
-.moNode.moOut:hover{border-color:rgba(255,255,255,.25);color:var(--fg)}
-.moNode.moApp{width:82px;height:82px;border-color:rgba(56,189,248,.5);background:rgba(56,189,248,.10)}
-.moNode.moRemote{width:82px;height:82px;border-color:rgba(167,139,250,.5);background:rgba(167,139,250,.10)}
-.moNode.moDead{border-color:rgba(248,113,113,.6);background:rgba(248,113,113,.10)}
-.moNode.moPass{border-color:rgba(56,189,248,.7);background:rgba(56,189,248,.12);
-  box-shadow:0 0 24px rgba(56,189,248,.2)}
-.moNode.moPass .s{color:#7dd3fc}
+.moNode.moOut:hover{border-color:rgba(var(--surf-rgb),.25);color:var(--fg)}
+.moNode.moApp{width:82px;height:82px;border-color:rgba(var(--acc-rgb),.5);background:rgba(var(--acc-rgb),.10)}
+.moNode.moRemote{width:82px;height:82px;border-color:rgba(var(--acc2-rgb),.5);background:rgba(var(--acc2-rgb),.10)}
+.moNode.moDead{border-color:rgba(var(--err-rgb),.6);background:rgba(var(--err-rgb),.10)}
+.moNode.moPass{border-color:rgba(var(--acc-rgb),.7);background:rgba(var(--acc-rgb),.12);
+  box-shadow:0 0 24px rgba(var(--acc-rgb),.2)}
+.moNode.moPass .s{color:var(--acc-fg)}
 .moNode.moFocus{transform:translate(-50%,-50%) scale(1.38);z-index:6;
-  box-shadow:0 0 0 3px rgba(56,189,248,.35),0 10px 40px rgba(56,189,248,.25)}
+  box-shadow:0 0 0 3px rgba(var(--acc-rgb),.35),0 10px 40px rgba(var(--acc-rgb),.25)}
 .moNode.moNear{transform:translate(-50%,-50%) scale(1.14);z-index:5}
 .moNode.moDim{opacity:.42}
 .moColLabel{position:absolute;transform:translate(-50%,-50%);font-size:11px;color:var(--dim2);
@@ -791,25 +795,25 @@ html:not(.fullui) .card .body { padding-top: 6px; }
   gap:10px;margin:0 0 10px}
 .mocards[hidden]{display:none}
 .mocard{border:1px solid var(--line);border-radius:12px;padding:10px 12px;cursor:pointer;
-  background:rgba(255,255,255,.03);color:var(--dim);min-width:0;
+  background:rgba(var(--surf-rgb),.03);color:var(--dim);min-width:0;
   transition:background .15s,border-color .15s,color .15s}
-.mocard:hover{border-color:rgba(255,255,255,.3);color:var(--fg)}
-.mocard.on{background:linear-gradient(140deg,rgba(56,189,248,.28),rgba(99,102,241,.20));
-  border-color:rgba(56,189,248,.65);color:var(--fg);
-  box-shadow:0 8px 26px rgba(56,189,248,.16)}
+.mocard:hover{border-color:rgba(var(--surf-rgb),.3);color:var(--fg)}
+.mocard.on{background:linear-gradient(140deg,rgba(var(--acc-rgb),.28),rgba(var(--acc2-rgb),.20));
+  border-color:rgba(var(--acc-rgb),.65);color:var(--fg);
+  box-shadow:0 8px 26px rgba(var(--acc-rgb),.16)}
 .mocard.pt{cursor:default}
-.mocard.pt:hover{border-color:rgba(56,189,248,.65)}
+.mocard.pt:hover{border-color:rgba(var(--acc-rgb),.65)}
 .mocard .nm{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap;color:inherit}
 .mocard .st{font-size:11px;opacity:.75;margin-top:2px;line-height:1.5}
 .mocard .ctr{display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:nowrap}
 .mocard .ctr .lb{font-size:11px;opacity:.65;min-width:24px}
 .mocard .ctr .u{font-size:10.5px;opacity:.6}
-.mocard .ctr input[type=range]{flex:1;min-width:64px;accent-color:#7dd3fc}
+.mocard .ctr input[type=range]{flex:1;min-width:64px;accent-color:var(--acc-fg)}
 .mocard .ctr input[type=number]{width:48px;font-size:11.5px;padding:1px 4px}
 .mocard .ctr .v{font-size:11px;opacity:.9;min-width:34px;text-align:right}
-.mocard .fb{font-size:10.5px;line-height:1.45;margin-top:5px;color:#fbbf24;
-  border-left:2px solid rgba(251,191,36,.55);padding-left:6px}
+.mocard .fb{font-size:10.5px;line-height:1.45;margin-top:5px;color:var(--warn);
+  border-left:2px solid rgba(var(--warn-rgb),.55);padding-left:6px}
 /* ★ 2026-11-26：详细档的「音源 × 输出设备」矩阵。
    格子蓝＝这条音源混进这台设备；最后一行/列折叠；左上全开、右下全关。 */
 .momatrixwrap{margin:0 0 10px;border:1px solid var(--line);border-radius:12px;
@@ -820,52 +824,52 @@ html:not(.fullui) .card .body { padding-top: 6px; }
   padding:0;height:40px;text-align:center;vertical-align:middle;background:transparent}
 .momatrix tr:last-child th,.momatrix tr:last-child td{border-bottom:0}
 .momatrix th:last-child,.momatrix td:last-child{border-right:0}
-.momatrix thead th{position:sticky;top:0;z-index:3;background:#0b1220;min-width:96px;max-width:150px;
+.momatrix thead th{position:sticky;top:0;z-index:3;background:var(--bg2);min-width:96px;max-width:150px;
   padding:0 8px;font-weight:600;color:var(--fg);white-space:nowrap;cursor:pointer}
-.momatrix tbody th.src{position:sticky;left:0;z-index:2;background:#0b1220;min-width:120px;
+.momatrix tbody th.src{position:sticky;left:0;z-index:2;background:var(--bg2);min-width:120px;
   max-width:180px;padding:0 10px;text-align:left;font-weight:600;color:var(--fg);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
-.momatrix thead th.corner{left:0;z-index:4;background:#151a12;color:#fde68a;
-  border-right:1px solid rgba(251,191,36,.35);cursor:pointer}
-.momatrix thead th.corner:hover{background:#1d2318}
+.momatrix thead th.corner{left:0;z-index:4;background:var(--ok-bg);color:var(--warn-fg);
+  border-right:1px solid rgba(var(--warn-rgb),.35);cursor:pointer}
+.momatrix thead th.corner:hover{background:var(--ok-bg2)}
 .momatrix th.dev .gear{float:right;margin-left:6px;background:none;border:0;color:var(--dim);
   cursor:pointer;font-size:12px;padding:0 2px;line-height:1}
 .momatrix th.dev .gear:hover{color:var(--acc)}
-.momatrix td.cell{width:84px;min-width:84px;cursor:pointer;background:rgba(255,255,255,.018);
+.momatrix td.cell{width:84px;min-width:84px;cursor:pointer;background:rgba(var(--surf-rgb),.018);
   transition:background .12s}
-.momatrix td.cell:hover{background:rgba(56,189,248,.10)}
-.momatrix td.cell.on{background:linear-gradient(140deg,rgba(56,189,248,.55),rgba(99,102,241,.42));
-  box-shadow:inset 0 0 0 1px rgba(56,189,248,.55)}
-.momatrix td.cell.on::after{content:'✓';color:#04121f;font-weight:700;font-size:12px}
-.momatrix td.cell.pt{background:rgba(56,189,248,.10);cursor:default}
+.momatrix td.cell:hover{background:rgba(var(--acc-rgb),.10)}
+.momatrix td.cell.on{background:linear-gradient(140deg,rgba(var(--acc-rgb),.55),rgba(var(--acc2-rgb),.42));
+  box-shadow:inset 0 0 0 1px rgba(var(--acc-rgb),.55)}
+.momatrix td.cell.on::after{content:'✓';color:var(--on-acc);font-weight:700;font-size:12px}
+.momatrix td.cell.pt{background:rgba(var(--acc-rgb),.10);cursor:default}
 .momatrix td.cell.off{opacity:.35;cursor:not-allowed;background:transparent}
-.momatrix th.fold{background:rgba(255,255,255,.035);color:var(--dim2);font-weight:500;
+.momatrix th.fold{background:rgba(var(--surf-rgb),.035);color:var(--dim2);font-weight:500;
   font-size:11.5px;cursor:pointer;min-width:84px;max-width:120px;padding:0 6px;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.momatrix th.fold:hover{color:var(--fg);background:rgba(255,255,255,.07)}
+.momatrix th.fold:hover{color:var(--fg);background:rgba(var(--surf-rgb),.07)}
 .momatrix th.fold.empty{cursor:default;background:transparent}
 /* 折叠列贴住右边：设备多的时候不用先滚到底才能折叠 */
-.momatrix tr > th.fold:last-child{position:sticky;right:0;z-index:2;background:#0b1220}
+.momatrix tr > th.fold:last-child{position:sticky;right:0;z-index:2;background:var(--bg2)}
 .momatrix tr > th.corner-off{position:sticky;right:0;z-index:3}
-.momatrix th.corner-off{background:rgba(248,113,113,.12);color:#fca5a5;font-weight:600;
+.momatrix th.corner-off{background:rgba(var(--err-rgb),.12);color:var(--err-fg);font-weight:600;
   cursor:pointer;min-width:96px;padding:0 8px}
-.momatrix th.corner-off:hover{background:rgba(248,113,113,.22)}
+.momatrix th.corner-off:hover{background:rgba(var(--err-rgb),.22)}
 .mofolded{margin-top:8px;font-size:12px;color:var(--dim);display:flex;gap:6px;
   flex-wrap:wrap;align-items:center}
 .mofolded button{font:inherit;font-size:11.5px;padding:2px 9px;border-radius:999px;
-  border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--fg);cursor:pointer}
+  border:1px solid var(--line);background:rgba(var(--surf-rgb),.04);color:var(--fg);cursor:pointer}
 .mofolded button:hover{border-color:var(--line2)}
 .mopeers{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;
   margin-top:12px}
 .mopeers .mohead2{grid-column:1/-1;font-size:12px;color:var(--dim);margin:0 0 -2px}
 .moeditpop{position:fixed;z-index:60;width:260px;padding:12px 14px;border-radius:12px;
-  background:#0b1220;border:1px solid rgba(56,189,248,.4);
+  background:var(--bg2);border:1px solid rgba(var(--acc-rgb),.4);
   box-shadow:0 18px 50px rgba(0,0,0,.5);font-size:12px;color:var(--fg)}
 .moeditpop .t{font-weight:600;margin-bottom:8px;overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap}
 .moeditpop .r{display:flex;align-items:center;gap:8px;margin:8px 0}
 .moeditpop .r label{width:38px;color:var(--dim);font-size:11.5px;flex:none}
-.moeditpop .r input[type=range]{flex:1;min-width:0;accent-color:#7dd3fc}
+.moeditpop .r input[type=range]{flex:1;min-width:0;accent-color:var(--acc-fg)}
 .moeditpop .r input[type=number]{width:64px;font-size:12px;padding:2px 4px}
 .moeditpop .r .v{width:46px;text-align:right;font-size:11.5px;color:var(--dim)}
 .moeditpop .acts{display:flex;justify-content:flex-end;margin-top:8px}
@@ -879,14 +883,14 @@ html:not(.fullui) .card .body { padding-top: 6px; }
    滑块用 transform 移动（GPU 合成，不跳格）；选中的字压成深色，保证在蓝块上可读。 */
 .chmode{position:relative;display:grid;grid-template-columns:repeat(3,1fr);
   width:min(100%,420px);padding:4px;border-radius:14px;isolation:isolate;
-  border:1px solid var(--line);background:rgba(255,255,255,.035);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 8px 26px rgba(0,0,0,.22)}
+  border:1px solid var(--line);background:rgba(var(--surf-rgb),.035);
+  box-shadow:inset 0 1px 0 rgba(var(--surf-rgb),.06),0 8px 26px rgba(0,0,0,.22)}
 .chmodeGlow{position:absolute;z-index:0;top:4px;bottom:4px;left:4px;
   width:calc((100% - 8px)/3);border-radius:10px;pointer-events:none;
-  background:linear-gradient(140deg,rgba(125,211,252,.96),rgba(99,102,241,.88));
-  border:1px solid rgba(255,255,255,.5);
-  box-shadow:0 10px 28px rgba(56,189,248,.34),
-    inset 0 1px 0 rgba(255,255,255,.7),inset 0 -1px 0 rgba(4,18,31,.18);
+  background:linear-gradient(140deg,rgba(var(--acc-rgb),.96),rgba(var(--acc2-rgb),.88));
+  border:1px solid rgba(var(--surf-rgb),.5);
+  box-shadow:0 10px 28px rgba(var(--acc-rgb),.34),
+    inset 0 1px 0 rgba(var(--surf-rgb),.7),inset 0 -1px 0 rgba(var(--shadow-rgb),.18);
   -webkit-backdrop-filter:blur(12px) saturate(160%);
   backdrop-filter:blur(12px) saturate(160%);
   transform:translateX(calc(var(--chmode-i,1) * 100%));
@@ -895,17 +899,17 @@ html:not(.fullui) .card .body { padding-top: 6px; }
   background:transparent;color:var(--dim);font-size:13.5px;font-weight:650;
   transition:color .18s}
 .chmodeSeg:hover{color:var(--fg);background:transparent}
-.chmodeSeg.on{color:#04121f}
-.chmodeSeg:focus-visible{outline:2px solid rgba(255,255,255,.55);outline-offset:-2px}
+.chmodeSeg.on{color:var(--on-acc)}
+.chmodeSeg:focus-visible{outline:2px solid rgba(var(--surf-rgb),.55);outline-offset:-2px}
 /* 「正在广播的设备」：点一下就切听/不听。蓝＝听（默认），灰＝不听。 */
 .chpeer .st{opacity:.85}
 .chpeer:not(.on) .st{color:var(--dim2)}
 #chLocalCard{cursor:pointer}
-.moNode.moLinkHit{box-shadow:0 0 0 3px rgba(56,189,248,.55),0 0 28px rgba(56,189,248,.4)}
+.moNode.moLinkHit{box-shadow:0 0 0 3px rgba(var(--acc-rgb),.55),0 0 28px rgba(var(--acc-rgb),.4)}
 #moCut{position:absolute;transform:translate(-50%,-50%);display:none;z-index:9;
   font:inherit;font-size:11.5px;padding:3px 10px;border-radius:7px;cursor:pointer;
-  color:#fecaca;background:rgba(248,113,113,.18);border:1px solid rgba(248,113,113,.55)}
-#moCut:hover{background:rgba(248,113,113,.32)}
+  color:var(--err-fg);background:rgba(var(--err-rgb),.18);border:1px solid rgba(var(--err-rgb),.55)}
+#moCut:hover{background:rgba(var(--err-rgb),.32)}
 .moLegend{display:flex;gap:16px;align-items:center;margin:0 0 8px;font-size:11.5px;color:var(--dim2)}
 .moLegend .dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:5px;
   vertical-align:middle}
@@ -913,17 +917,21 @@ html:not(.fullui) .card .body { padding-top: 6px; }
 #moZoom{position:absolute;right:10px;bottom:8px;display:flex;gap:6px}
 #moZoom .btn{padding:2px 9px;font-size:12px}
 </style>
+<!-- ★ 2026-12-14：语言（中/英/日/韩）与主题（亮暗 × 绿蓝紫橙）。共享一份，五个页面保持一致。 -->
+<script src="/ui/kit-dict.js"></script>
+<script src="/ui/kit-dict-extra.js"></script>
+<script src="/ui/kit.js"></script>
 </head>
 <body>
 
-<div id="boot" style="padding:22px;font:14px/1.7 system-ui,'Microsoft YaHei',sans-serif;color:#8b97a8">
-  <b style="color:#e8eef7">Audio Mixing 页面已下载，正在连接本机服务…</b><br>
+<div id="boot" style="padding:22px;font:14px/1.7 system-ui,'Microsoft YaHei',sans-serif;color:var(--dim)">
+  <b style="color:var(--fg)">乐桥AUDIO MIXING 页面已下载，正在连接本机服务…</b><br>
   如果这段文字一直停在这里没有消失，说明页面的脚本没有跑起来。<br>
-  <span style="color:#5e6b7d">请把这个情况告诉我，并顺便在手机浏览器里打开 <code>/plain</code> 试试。</span>
+  <span style="color:var(--dim2)">请把这个情况告诉我，并顺便在手机浏览器里打开 <code>/plain</code> 试试。</span>
 </div>
 
 <noscript>
-  <div style="padding:22px;font:15px/1.9 system-ui,'Microsoft YaHei',sans-serif;color:#fbbf24;background:#1a1405;border-bottom:1px solid #5c4a12">
+  <div style="padding:22px;font:15px/1.9 system-ui,'Microsoft YaHei',sans-serif;color:var(--warn);background:var(--warn-bg);border-bottom:1px solid var(--warn-line)">
     <b>这个页面需要开启 JavaScript</b>（控制台靠它实时刷新状态）。<br>
     请在浏览器设置里允许本站点的 JavaScript 后刷新。
   </div>
@@ -937,8 +945,8 @@ html:not(.fullui) .card .body { padding-top: 6px; }
 <div class="app">
   <aside class="rail" id="rail">
     <!-- ★ 2026-10-17 用户（图3）：「里面的字母改成「A」就好了」—— 方块里那个字原来是更名前的
-         旧标识「W」的遗留，品牌既然叫 Audio Mixing，方块里就该是 A。 -->
-    <div class="logo"><span class="mark">A</span>Audio Mixing</div>
+         旧标识「W」的遗留，品牌既然叫乐桥AUDIO MIXING，方块里就该是 A。 -->
+    <div class="logo"><span class="mark">A</span>乐桥AUDIO MIXING</div>
     <div class="node" id="nodeTag" title="本机节点名"><b>…</b></div>
 
     <!-- 一级菜单：监控（另一页）/ 简洁 / 详细（浏览密度）/ 二维码 / 版本号（都是本页的一级页） -->
@@ -1016,16 +1024,15 @@ html:not(.fullui) .card .body { padding-top: 6px; }
         </div>
         <details class="more" style="margin-top:12px">
           <summary><span class="ar"></span>为什么手机上装着浏览器、却不能被添加成设备？</summary>
-          <div style="padding:10px 2px 2px;font-size:12.5px;line-height:1.85;color:#9aa7b8">
-            Audio Mixing 要求<b>每台设备都运行一个节点程序</b>。手机上的浏览器只能<b>打开这个页面</b>
-            （当遥控器），它本身不是一个节点，所以：<br>
+          <div style="padding:10px 2px 2px;font-size:12.5px;line-height:1.85;color:var(--dim)">
+            乐桥AUDIO MIXING 要求<b>每台设备都运行一个节点程序</b>。手机上的浏览器只能<b>打开这个页面</b>            （当遥控器），它本身不是一个节点，所以：<br>
             · 手机可以看这个控制台、可以当"音响"播放（如果装了客户端）<br>
             · 手机<b>不能</b>被 ping 通，也<b>不能</b>被添加成设备——它上面没有任何东西在监听<br><br>
-            <b>想分享手机的声音</b>，先把手机声音送进任意一台电脑，再交给 Audio Mixing：<br>
+            <b>想分享手机的声音</b>，先把手机声音送进任意一台电脑，再交给乐桥AUDIO MIXING：<br>
             · <b>蓝牙</b>：手机蓝牙连电脑，或使用 Phone Link 的声音投射<br>
             · <b>数据线</b>：手机耳机口 → 电脑 Line-in / USB 声卡<br>
             声音一旦进入电脑，WASAPI 环回采集会<b>自动抓到它</b>，在路由里把"声音来自"选成那台电脑即可。<br><br>
-            <span style="color:#6b7785">Android 10+ 与 iOS 强制要求用户授权才能采集其它 App 的声音，
+            <span style="color:var(--dim2)">Android 10+ 与 iOS 强制要求用户授权才能采集其它 App 的声音，
             这是系统隐私策略，任何程序都无法绕过——所以手机端需要单独开发一个 App。</span>
           </div>
         </details>
@@ -1095,7 +1102,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
           <code>🎤 送给它</code>＝把本机的声音放到它的音箱。再点一次就断开。<br>
           想<b>同时听几台</b>（例如 3 台手机 + 2 台电脑混成一路）：展开上面的「高级」，
           两边各勾设备、再点「添加这条路由」。<br>
-          <span style="color:#8b97a8">一台设备的「收听它的」和「送给它」是两条独立的路由，互不影响。</span>
+          <span style="color:var(--dim)">一台设备的「收听它的」和「送给它」是两条独立的路由，互不影响。</span>
         </div>
 
         <!-- ★ 原来是独立的 ⑦，现在并进这里（2026-10-15 用户要求：
@@ -1115,7 +1122,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
           播放设备出来不是你所要的那一路时点它（等价于断开再重连，让蓝牙重新协商），不用去 Windows 设置里翻。
           要把手机声音<b>转发到别的设备/频道</b>，才到 <b>「频道（局域网广播）→ 音源」</b> 选中
           <code>麦克风 (&lt;手机名&gt; A2DP SNK)</code> 并把上方工作状态切到「广播」；「本机广播监听」会让本机再放一遍，和系统播放重复，慎用。<br>
-          <span style="color:#8b97a8">蓝牙是点对点的：<b>一块适配器同时只能接一台手机</b>。要同时接多台，插多个 USB 蓝牙适配器，
+          <span style="color:var(--dim)">蓝牙是点对点的：<b>一块适配器同时只能接一台手机</b>。要同时接多台，插多个 USB 蓝牙适配器，
           然后把它们全部选进频道音源（程序会混成一路）。</span>
         </div>
 
@@ -1153,7 +1160,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
               <svg viewBox="0 0 200 200">
                 <defs>
                   <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
-                    <stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#34d399"/>
+                    <stop offset="0%" style="stop-color:var(--acc)"/><stop offset="100%" style="stop-color:var(--ok)"/>
                   </linearGradient>
                 </defs>
                 <circle class="track" cx="100" cy="100" r="86"></circle>
@@ -1203,6 +1210,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
         <div class="motools">
           <button id="moStop" class="btn" type="button">全部停止</button>
           <button id="moRefresh" class="btn" type="button">刷新设备</button>
+          <button id="moRepair" class="btn" type="button" title="重新枚举设备并按当前配置重建路由，不会重启接收端">重新应用路由</button>
           <label class="molock">锁定默认播放到
             <select id="moLockDevice"></select>
           </label>
@@ -1338,7 +1346,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
             <code>麦克风 (&lt;手机名&gt; A2DP SNK)</code> 卡片，点亮它（或开「智连」自动播放）就会一起混进去；
             放回本机时跟着 Windows 默认播放设备<span id="outDevice"></span>。
             要单独指定某块声卡/麦克风、换输出设备、改抖动缓冲或编码，点右上角 <b>详细</b> →「频道」的卡片 /「设置」。
-            <br><b>这些开关会被记住</b>：下次启动 Audio Mixing 时自动恢复到你现在选的状态。
+            <br><b>这些开关会被记住</b>：下次启动乐桥AUDIO MIXING 时自动恢复到你现在选的状态。
           </span>
         </div>
       </div>
@@ -1353,6 +1361,8 @@ html:not(.fullui) .card .body { padding-top: 6px; }
     <section class="card" id="cardSettings" data-card="settings" data-pane="ver">
       <h2>设置</h2>
       <div class="body">
+        <!-- ★ 2026-12-14：语言与主题。跟随系统是默认，手动选过就记住（localStorage）。 -->
+        <div data-kit-prefs style="margin:-2px 0 14px;padding-bottom:12px;border-bottom:1px solid var(--line)"></div>
         <div class="fields" style="margin-top:0;padding-top:0;border:0">
           <div class="f grow"><label>节点名称</label><input type="text" id="setName"></div>
         </div>
@@ -1362,7 +1372,8 @@ html:not(.fullui) .card .body { padding-top: 6px; }
           <div class="f grow"><label title="同一 Wi-Fi 下的其它电脑/手机要修改设置或路由时需要它；在本机操作不需要。">局域网写操作令牌</label>
             <input type="text" id="setLanToken" readonly placeholder="只有在本机上才显示" style="min-width:240px">
           </div>
-          <button class="ghost" onclick="copyLanToken()" title="复制后到局域网设备的面板里粘贴">复制令牌</button>
+          <button class="ghost" id="copyLanTokenBtn" onclick="copyLanToken()" title="复制后到局域网设备的面板里粘贴">复制令牌</button>
+          <button class="ghost" id="rotateLanTokenBtn" onclick="rotateLanToken()" title="换新后，局域网设备需要重新填写">换一个</button>
         </div>
         <div class="hint" style="font-size:12px;opacity:.75;margin:-4px 0 8px">
           只在运行本程序的电脑上显示；每次启动会换新。局域网设备第一次改设置时，面板会提示填入。
@@ -1437,7 +1448,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
               点「打开配置文件 / 复制配置」，把 mcpServers 段粘到 AI 客户端里，只需登记一次。
             </div>
             <div id="mcpConfigBox" style="display:none;margin-top:8px">
-              <pre id="mcpConfigPre" style="white-space:pre-wrap;word-break:break-all;background:#0f1115;border:1px solid #2a2f3a;border-radius:8px;padding:10px;font-size:12px;max-height:220px;overflow:auto"></pre>
+              <pre id="mcpConfigPre" style="white-space:pre-wrap;word-break:break-all;background:var(--bg2);border:1px solid var(--line2);border-radius:8px;padding:10px;font-size:12px;max-height:220px;overflow:auto"></pre>
               <div id="mcpConfigHint" class="hint" style="font-size:12px;opacity:.8"></div>
             </div>
           </div>
@@ -2602,6 +2613,19 @@ html:not(.fullui) .card .body { padding-top: 6px; }
           apply(true);
         };
         document.getElementById('moRefresh').onclick = () => refresh(true);
+        document.getElementById('moRepair').onclick = async () => {
+          const btn = document.getElementById('moRepair');
+          btn.disabled = true;
+          try {
+            await api('/api/repair', {});
+            note('已重新应用路由并刷新设备');
+            refresh(true);
+          } catch (e) {
+            note('修复失败：' + (e.message || e));
+          } finally {
+            btn.disabled = false;
+          }
+        };
 
         // 侧边栏 简洁/详细 切换时立刻换版式（不用等下一轮 1 秒轮询）。
         window.addEventListener('am-ui-mode', () => {
@@ -2706,6 +2730,14 @@ function copyLanToken(){
   }catch(e){
     toast('复制失败：' + e.message, 'err');
   }
+}
+
+function rotateLanToken(){
+  if(!confirm('换新令牌后，已连接的局域网设备需要重新填写。继续？')) return;
+  api('/api/token/rotate', {}).then(r => {
+    if($('setLanToken')) $('setLanToken').value = r.access_token || '';
+    toast('令牌已更换；局域网设备下次写操作会要求重新填写', 'ok');
+  }).catch(e => toast('更换失败：' + e.message, 'err'));
 }
 
 function nodeLabel(n){
@@ -3334,7 +3366,7 @@ function renderDeviceCards(){
   const nodes = allNodes().filter(n => !n.local);
   const routes = state.routes || [];
   box.innerHTML = nodes.map(n => deviceCard(n, routes)).join('')
-    || '<div class="empty">还没有发现别的设备。在另一台电脑上也启动 Audio Mixing，或在上方手动填它的 IP。</div>';
+    || '<div class="empty">还没有发现别的设备。在另一台电脑上也启动乐桥AUDIO MIXING，或在上方手动填它的 IP。</div>';
 }
 
 /* 卡片上的按钮：一条路由的开关。
@@ -3464,7 +3496,7 @@ function showTemplates(){
     '办公室：把 3 台手机 + 2 台电脑都收进自己的耳机\n' +
     '     「设备与路由」→ 展开「高级」→ 「要听谁的」勾选所有其它设备 →\n' +
     '     「用谁的耳机听」勾本机 → 点「添加这条路由」（多选就是混成一路）\n\n' +
-    (has ? '' : '提示：现在只发现了一台设备，先在另一台电脑上也启动 Audio Mixing。')
+    (has ? '' : '提示：现在只发现了一台设备，先在另一台电脑上也启动乐桥AUDIO MIXING。')
   );
 }
 
@@ -3496,9 +3528,9 @@ let levelSmooth = 0;
 
 /* 圆心的三个轮换读数。颜色就是各自那一圈的颜色（和上面的 CSS 一一对应）。 */
 const RING_CELLS = [
-  {key: 'wifi', color: '#38bdf8'},   // 外圈：Wi-Fi 链路（含点对点）
-  {key: 'bt',   color: '#a78bfa'},   // 中圈：蓝牙链路
-  {key: 'vol',  color: '#34d399'},   // 内圈：声音大小
+  {key: 'wifi', color: 'var(--acc)'},   // 外圈：Wi-Fi 链路（含点对点）
+  {key: 'bt',   color: 'var(--acc2)'},   // 中圈：蓝牙链路
+  {key: 'vol',  color: 'var(--ok)'},   // 内圈：声音大小
 ];
 const RING_CELL_MS = 3000;
 let ringCellIndex = 0;
@@ -3900,7 +3932,7 @@ function renderChannelHealth(){
   if(ch.broadcast && eff.length){
     const live = new Set((ch.live || []).map(x => String(x).toLowerCase()));
     const bad = new Set(missing.map(x => String(x).toLowerCase()));
-    html += `<div style="margin-top:8px;font-size:12px;color:#8b97a8">广播现在采的是：`
+    html += `<div style="margin-top:8px;font-size:12px;color:var(--dim)">广播现在采的是：`
       + eff.map(n => `${esc(n)}${live.has(String(n).toLowerCase()) ? '（有音频 ✓）'
           : (bad.has(String(n).toLowerCase()) ? '（不是本机设备 ✗）' : '（没有音频 ✗）')}`).join('　')
       + `　· 能收到的在线设备 ${ch.receivers || 0} 台</div>`;
@@ -4144,7 +4176,7 @@ async function loadNetMics(){
     const html = !mics.length
       ? ''
       : '<span class="meta">' + mics.map(x =>
-          `<b>${esc(x.name)}</b> ${x.live ? '<span style="color:#3ddc84">●</span>' : '○'}`
+          `<b>${esc(x.name)}</b> ${x.live ? '<span style="color:var(--ok)">●</span>' : '○'}`
         ).join('　') + '</span>';
     // The two ways this silently fails: the phone is sending but was never picked as a
     // source (so nothing plays it), or the pass-through was refused because the source
@@ -4297,7 +4329,7 @@ function renderChannelDevices(){
     const ok = r.state === '已收听';
     const card = document.createElement('div');
     card.className = 'mocard pt' + (ok ? ' on' : '');
-    if(!ok) card.style.borderColor = 'rgba(248,113,113,.55)';
+    if(!ok) card.style.borderColor = 'rgba(var(--err-rgb),.55)';
     const nm = document.createElement('div');
     nm.className = 'nm';
     nm.textContent = (r.online ? '' : '○ ') + (r.name || r.node_id || '设备');
@@ -4328,11 +4360,11 @@ function renderChannelDevices(){
            + Number(sent.targets || 0) + ' 台。')
         : '广播开着，但还没有一个包送出去 —— 先看上面的音源体检（没有音源 / 没有在线设备）。');
     let html = '<div style="font-size:12px;line-height:1.7;padding:6px 0;color:'
-      + (blocked ? '#8b97a8' : (packets > 0 ? 'var(--ok)' : 'var(--warn)')) + '">'
+      + (blocked ? 'var(--dim)' : (packets > 0 ? 'var(--ok)' : 'var(--warn)')) + '">'
       + esc(headline) + '</div>';
     const nd = (state.status && state.status.node) || {};
     if(nd.broadcast_port){
-      html += '<div style="padding:0 0 4px;font-size:11.5px;color:#8b97a8">'
+      html += '<div style="padding:0 0 4px;font-size:11.5px;color:var(--dim)">'
         + '广播端口 ' + Number(nd.broadcast_port) + '（独立）、点对点端口 '
         + Number(nd.audio_port || 0) + '。</div>';
     }
@@ -4517,7 +4549,7 @@ async function loadBluetooth(force = true){
       const text = st === 'connecting' ? '正在连它…'
         : (st === 'already' ? '电脑这边早就连着/已就绪了'
         : (q.ok ? '已打开接收，等手机把媒体音频发过来' : ('没连上：' + (q.error || st || '?'))));
-      return '<div style="font-size:12px;color:#9aa7b8;margin:6px 0 2px;line-height:1.7">'
+      return '<div style="font-size:12px;color:var(--dim);margin:6px 0 2px;line-height:1.7">'
         + '手机「' + esc(q.name || '') + '」点了「走蓝牙」 → ' + esc(text) + '</div>';
     }).join('');
     // ★ v2.42：「智连」整条线（config.autoconnect）已下线，不再读那份名单。
@@ -5306,10 +5338,10 @@ function relArrowId(l){
 /** 箭头（SVG 不支持 context-stroke，按链路本色各定义一份；回环另有一份红色）。 */
 var REL_ARROWS =
   '<defs>' +
-  '  <marker id="arr-wifi" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#38bdf8"/></marker>' +
-  '  <marker id="arr-bt" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#34d399"/></marker>' +
-  '  <marker id="arr-bc" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#fbbf24"/></marker>' +
-  '  <marker id="arr-cycle" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#f87171"/></marker>' +
+  '  <marker id="arr-wifi" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto" style="color:var(--acc)"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
+  '  <marker id="arr-bt" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto" style="color:var(--ok)"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
+  '  <marker id="arr-bc" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto" style="color:var(--warn)"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
+  '  <marker id="arr-cycle" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto" style="color:var(--err)"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
   '</defs>';
 
 /** 只重画线（拖节点时每次 mousemove 都要调，绝不能顺手重建 DOM，否则拖到一半就被换掉）。 */
@@ -5812,7 +5844,7 @@ async function savePorts(){
     if(r.restart_scheduled){
       toast('端口已保存，正在自动重启…', 'ok');
     }else if(r.restart_required){
-      toast('端口已保存：请手动重启 Audio Mixing 后生效', 'ok');
+      toast('端口已保存：请手动重启乐桥AUDIO MIXING 后生效', 'ok');
     }else{
       toast('端口没有变化', 'ok');
     }
@@ -5984,8 +6016,8 @@ function showBootError(msg){
   const el = document.getElementById('boot');
   if(!el) return;
   el.style.display = 'block';
-  el.innerHTML = `<b style="color:#f87171">页面脚本出错了</b><br>
-    <span style="font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#fca5a5">${esc(msg)}</span><br><br>
+  el.innerHTML = `<b style="color:var(--err)">页面脚本出错了</b><br>
+    <span style="font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--err-fg)">${esc(msg)}</span><br><br>
     服务本身是好的（这个页面就是它给你的）。请在手机浏览器里打开 <code>/plain</code>：
     如果那个页面正常，问题就在这个控制台的脚本上，把上面这行错误发我即可。`;
 }
@@ -6041,6 +6073,10 @@ async function refreshAll(){
         const cfg = c.config || {};
         $('setName').value = cfg.name || '';
         if($('setLanToken')) $('setLanToken').value = c.access_token || '';
+        const hasLanToken = !!c.access_token;
+        ['copyLanTokenBtn', 'rotateLanTokenBtn'].forEach(id => {
+          if($(id)) $(id).style.display = hasLanToken ? '' : 'none';
+        });
         $('setJitter').value = cfg.jitter_ms || 55;
         $('setCodec').value = cfg.codec || 'pcm_s16';
         // 静音档乘数固定为 last_nonzero（跟随手机音量），设置页只显示生效值，没有可写控件。

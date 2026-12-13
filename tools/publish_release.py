@@ -17,32 +17,33 @@ import urllib.parse
 import urllib.request
 
 REPO = "haop2922-ai/AudioMixing"
-TAG = "v2.47.0"
-NAME = "Audio Mixing v2.47.0（PC）+ 手机端 v2.32"
+TAG = "v2.47.4"
+NAME = "Audio Mixing v2.47.4（PC）+ 手机端 v2.32"
 TARGET = "main"
 ASSETS = [
-    (r"release\AudioMixing-v2.47.0.exe", "AudioMixing-v2.47.0.exe"),
+    (r"release\AudioMixing-v2.47.4.exe", "AudioMixing-v2.47.4.exe"),
     (r"release\GOGO\AudioMixing-手机版-v2.32.apk", "AudioMixing-手机版-v2.32.apk"),
 ]
 BODY = """## 下载
 
 | 文件 | 平台 | 说明 |
 |---|---|---|
-| **AudioMixing-v2.47.0.exe** | Windows 10/11 x64 | 单文件，双击即用，无需安装 |
+| **AudioMixing-v2.47.4.exe** | Windows 10/11 x64 | 单文件，双击即用，无需安装 |
 | **AudioMixing-手机版-v2.32.apk** | Android 8.0+ | 手机端（versionCode 62） |
 
 ## 版本
 
-- 电脑端 **v2.47.0**（`audiomixing/__init__.py: __version__ = "2.47.0"`）
+- 电脑端 **v2.47.4**（`audiomixing/__init__.py: __version__ = "2.47.4"`）
 - 手机端 **v2.32**（`versionName 2.32` / `versionCode 62`）
 
 ## 这一版改了什么
 
-- 收口 2.46.27–30：多网卡本机令牌、旧 `listen` 兼容、静音统计/身份、
-  设置事务与待重启端口、广播收听证据、同 IP 反查、蓝牙重启释放旧 A2DP。
-- 2.47 基线核对：三档性能预算、按 App 采音、USB 自动触发、MCP 本地工具层、
-  默认播放设备锁、Android HostGate / Opus FEC/PLC。
-- 手机端 2.32 只有版本号/BUILD_TAG 变化，协议与音频行为不变。
+- 蓝牙「常开」助手不再每 20 分钟无条件断开重连：正在放音时不再打断成一声爆鸣。
+- 心跳改为只认手机链路：读 `麦克风 (<手机> A2DP SNK)` 采集端点自己的峰值表，
+  电脑本地放歌不会再把“手机链路已静默”盖住。
+- 手机长时间不播、再播没声的 A2DP 假死场景，仍会在心跳过期（10 分钟无音频）、
+  20 分钟到点时回收连接恢复。
+- 手机端 2.32 未改；本次只动电脑端。
 
 ## 怎么用（纯局域网，无账号）
 
@@ -54,7 +55,7 @@ BODY = """## 下载
 ## 校验（sha256）
 
 ```
-7AEEF9D529CD404FB524F8F5D87EE3D9F5DFD7108837451008D19ED94FFCA8F9  AudioMixing-v2.47.0.exe        (22,887,424 B)
+0251A37CA0905333B431BE1397D76E7AC07042A61BB63FE0945E158517A4A96E  AudioMixing-v2.47.4.exe        (22,899,200 B)
 1D13ECD7074E8C519358E3FB50FCF66B0B9A315B55350FF05113D72B6CDB6496  AudioMixing-手机版-v2.32.apk  (460,853 B)
 ```
 

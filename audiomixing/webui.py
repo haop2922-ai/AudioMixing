@@ -1,6 +1,6 @@
 """The control panel: a dependency-free HTTP server plus a single-page UI.
 
-Runs inside the Audio Mixing node process, so one command gives you both the audio
+Runs inside the 乐桥AUDIO MIXING node process, so one command gives you both the audio
 engine and the thing you click on. The page itself lives in ``audiomixing/ui/index.html``
 (plain HTML/CSS/JS — no build step, no node_modules, no CDN, so it works on an
 isolated LAN); this module only serves it and exposes the JSON API it talks to.
@@ -439,7 +439,7 @@ def _normalize_exe_path(value: str) -> str:
         end = text.find('"', 1)
         text = text[1:end] if end > 0 else text[1:]
     text = os.path.expandvars(text)
-    # 没加引号的路径也可能带空格（「Audio Mixing v2.35.exe - 快捷方式」）：
+    # 没加引号的路径也可能带空格（「乐桥AUDIO MIXING v2.35.exe - 快捷方式」）：
     # 先按第一个 ".exe" 截断，剩下的才是参数；没有 .exe 才退回"第一段"的老办法。
     cut = text.lower().find(".exe")
     if cut >= 0:
@@ -888,7 +888,7 @@ def _host_allowed(raw: str) -> bool:
 def _packaging_style() -> str:
     """这次跑的是源码、单文件还是免解包文件夹。
 
-    ★ 2026-10-26：用户看到任务管理器里有两个 Audio Mixing，怀疑是重复启动。
+    ★ 2026-10-26：用户看到任务管理器里有两个 乐桥AUDIO MIXING，怀疑是重复启动。
       单文件（Nuitka onefile）本来就是两个进程：引导器负责解包并等待，真正的
       程序在它拉起来的子进程里。报告里必须先说清楚形态，用户才知道该不该紧张。
     """
@@ -1167,7 +1167,7 @@ class AudioMixingApi:
     # -- 版本可见性 --------------------------------------------------------
     @staticmethod
     def _version_tuple(text: str) -> tuple[int, ...]:
-        """"1.9" / "v1.9" / "Audio Mixing v1.9.exe" → (1, 9)。解析不出来就是空元组。"""
+        """"1.9" / "v1.9" / "乐桥AUDIO MIXING v1.9.exe" → (1, 9)。解析不出来就是空元组。"""
         import re
 
         found = re.search(r"(\d+(?:\.\d+)*)", str(text or ""))
@@ -1304,7 +1304,7 @@ class AudioMixingApi:
                         "size_mb": round(item.stat().st_size / 1048576.0, 1),
                         "built_at": datetime.fromtimestamp(item.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
                     }
-        text = "Audio Mixing v%s · %s · 构建于 %s" % (__version__, channel, build_time or "未知")
+        text = "乐桥AUDIO MIXING v%s · %s · 构建于 %s" % (__version__, channel, build_time or "未知")
         return {
             "version": __version__,
             "channel": channel,
@@ -1733,11 +1733,11 @@ class AudioMixingApi:
         # 我们先确定"当前程序是谁"：防火墙规则绑的是程序路径，判定必须以它为准。
         #
         # ★ 2026-10-16 修正（用户图2 里两个永久红叉的根因）：这里原来按
-        #   `Program -like '*avelink*'` 过滤程序路径 —— 改名成 Audio Mixing 之后，
+        #   `Program -like '*avelink*'` 过滤程序路径 —— 改名成 乐桥AUDIO MIXING 之后，
         #   规则绑的程序路径里根本没有 "avelink" 这串字（连 "AudioMixing" 都不含它），
         #   所以**一条规则都匹配不到**，现场就是「入站 TCP 放行 ✗ / 入站 UDP 放行 ✗」
         #   永远红着，用户点多少次「放行防火墙」都不会变。
-        #   现在按**规则名**取（新版 Audio Mixing* / 旧版 WaveLink*），并把绑定的
+        #   现在按**规则名**取（新版 乐桥AUDIO MIXING* / 旧版 WaveLink*），并把绑定的
         #   程序路径一起读回来 —— 只有这样才能回答"覆盖的是不是当前这份 exe"。
         #
         # ★ 2026-10-27 用户：「用户如果和我一样拥有大量近似版本，应该也会这样子」。
@@ -1900,7 +1900,7 @@ class AudioMixingApi:
         #
         # ★ 2026-10-16 修正（同一个红叉的第二个根因）：原来靠
         #   `Get-Process -Name AudioMixing` 找正在跑的 exe，而桌面那份叫
-        #   「Audio Mixing v1.27.exe」—— 进程名带空格又带版本号，按 AudioMixing
+        #   「乐桥AUDIO MIXING v1.27.exe」—— 进程名带空格又带版本号，按 AudioMixing
         #   **一个都匹配不到**，于是永远写「读不到」（用户截图就是这一行）。
         #   改成本进程**自己**的路径：tray._real_exe() 在 Nuitka onefile 下会去取
         #   __compiled__.original_argv0，也就是用户双击的那颗 exe，这才是"规则该覆盖
@@ -2014,7 +2014,7 @@ class AudioMixingApi:
             lines.append("")
             lines.append("===== %s =====" % title)
 
-        lines.append("Audio Mixing 诊断报告")
+        lines.append("乐桥AUDIO MIXING 诊断报告")
         lines.append("生成时间 %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
         try:
             import platform
@@ -2042,7 +2042,7 @@ class AudioMixingApi:
         except Exception as exc:
             lines.append("版本读取失败: %s: %s" % (type(exc).__name__, exc))
 
-        # ★ 2026-10-26 用户现场：「双击后任务管理器里有两个 Audio Mixing，音频一卡一卡」。
+        # ★ 2026-10-26 用户现场：「双击后任务管理器里有两个 乐桥AUDIO MIXING，音频一卡一卡」。
         #   必须把"是不是两个实例"当场说清楚 —— 单文件打包的引导器本来就和真正的
         #   程序是两个进程，和"重复启动"是两回事。这段只读，不改任何东西。
         head("进程（任务管理器里那两个是什么）")
@@ -2061,9 +2061,9 @@ class AudioMixingApi:
             except Exception:
                 real = ""
             if real and parent_exe and os.path.normcase(parent_exe) == os.path.normcase(real):
-                lines.append("已核对：父进程就是本程序 exe（引导器），不是第二个 Audio Mixing 实例。")
+                lines.append("已核对：父进程就是本程序 exe（引导器），不是第二个 乐桥AUDIO MIXING 实例。")
         elif style.startswith("免解包"):
-            lines.append("说明：免解包版只有一个 Audio Mixing 进程；如果任务管理器里还有第二个")
+            lines.append("说明：免解包版只有一个 乐桥AUDIO MIXING 进程；如果任务管理器里还有第二个")
             lines.append("      同名进程，那才是重复启动 —— 请右键「结束任务」后重新打开。")
 
         # ★ 2026-10-26 用户：「部分 inter（Intel）电脑蓝牙没声音」；同一天又指出
@@ -2557,7 +2557,7 @@ class AudioMixingApi:
         path = ""
         try:
             base = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
-                                "Audio Mixing")
+                                "乐桥AUDIO MIXING")
             os.makedirs(base, exist_ok=True)
             path = os.path.join(base, "诊断报告.txt")
             with open(path, "w", encoding="utf-8") as fh:
@@ -2611,7 +2611,7 @@ class AudioMixingApi:
         except Exception as exc:
             bt_info = {"error": "%s: %s" % (type(exc).__name__, exc)}
         env_lines = [
-            "Audio Mixing 诊断包",
+            "乐桥AUDIO MIXING 诊断包",
             "生成时间 %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
             "版本 %s" % (build.get("text") or "?"),
             "构建时间 %s" % (build.get("built_at") or "?"),
@@ -3229,7 +3229,7 @@ class AudioMixingApi:
             "config": json.dumps(block, ensure_ascii=False, indent=2),
             "hint": "把下面的配置粘到 AI 客户端的 MCP 设置里（只需一次）。"
                     "Claude Desktop：设置 → 开发者 → 编辑配置；Trae：设置 → MCP。"
-                    "Audio Mixing 运行时，AI 就能看到 audiomixing 工具，不需要读文档。",
+                    "乐桥AUDIO MIXING 运行时，AI 就能看到 audiomixing 工具，不需要读文档。",
         }
 
     def mcp_open(self) -> dict[str, Any]:
@@ -3370,7 +3370,7 @@ class AudioMixingApi:
             raise ApiError("missing host")
         if not disc.is_lan_address(host):
             raise ApiError(
-                "%s 不是局域网地址。Audio Mixing 只在同一局域网内工作（不做穿透/中继）。" % host,
+                "%s 不是局域网地址。乐桥AUDIO MIXING 只在同一局域网内工作（不做穿透/中继）。" % host,
                 400,
             )
         # ★ 2.46.10：端口来自外部输入（页面/CLI/MCP）；非数字不能抛 500。
@@ -3575,8 +3575,25 @@ class AudioMixingApi:
             os._exit(0)
 
         threading.Thread(target=exit_soon, name="audiomixing-restart", daemon=True).start()
-        self.node.note("端口已保存：正在自动重启 Audio Mixing（等待本进程退出后由辅助进程拉起）")
+        self.node.note("端口已保存：正在自动重启 乐桥AUDIO MIXING（等待本进程退出后由辅助进程拉起）")
         return True, ""
+
+    def repair(self) -> dict[str, Any]:
+        """重新枚举设备并重建路由。
+
+        不重启接收端：重启会打断正在播放的所有流，误伤面太大。
+        这里只做两件安全的事——强制刷新设备、按当前配置重新应用路由，
+        用来拉回“设备换了/路由卡住但配置还在”的场景。
+        """
+        with self._settings_lock:
+            self.node.refresh_devices(force=True)
+            self.node.apply_routes()
+        return {"ok": True, "actions": ["refresh_devices", "apply_routes"]}
+
+    def rotate_access_token(self) -> str:
+        """换一个新的局域网写操作令牌；旧令牌立即失效。"""
+        self.access_token = secrets.token_urlsafe(9)
+        return self.access_token
 
     def set_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         # 整个事务串行：锁必须覆盖“读旧名单→修改→save”，不能只包 save。
@@ -3877,7 +3894,7 @@ class AudioMixingApi:
         # 端口自定义：别的软件占着端口、或同一局域网多人各用一套时，
         # 用户可以在「设置」页里改成自己机器空闲的端口。
         # ★ 端口在进程启动时就绑死了，所以这里只落盘，返回 restart_required，
-        #   由用户重启 Audio Mixing 后再生效 —— 绝不假装"已经生效"。
+        #   由用户重启 乐桥AUDIO MIXING 后再生效 —— 绝不假装"已经生效"。
         wanted_ports: dict[str, int] = {}
         for key, label in (("web_port", "面板端口"),
                            ("audio_port", "音频端口（UDP）"),
@@ -3998,7 +4015,7 @@ class AudioMixingApi:
                 "restart_note": (
                     "端口已保存，正在自动重启；面板端口如果也改了，新窗口会打开在新地址。"
                     if restart_scheduled else
-                    ("端口已保存，请手动重启 Audio Mixing 后生效。"
+                    ("端口已保存，请手动重启 乐桥AUDIO MIXING 后生效。"
                      if real_port_changes else "端口没有变化。")),
                 "pending_ports": dict(real_port_changes)}
 
@@ -4560,6 +4577,17 @@ class _Handler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html"):
                 self._send(200, index_html().encode("utf-8"), "text/html; charset=utf-8")
                 return
+            # ★ 2026-12-14：多语言 / 多主题的共享运行时（PC 面板 + 手机网页共用同一份）。
+            #   白名单形式，不接受任意路径 —— 别让这个静态入口变成读文件的通道。
+            if path.startswith("/ui/"):
+                name = path[len("/ui/"):]
+                if name in _UI_ASSETS:
+                    body = ui_asset(name)
+                    if body is None:
+                        self._send(404, b"ui asset missing", "text/plain; charset=utf-8")
+                    else:
+                        self._send(200, body.encode("utf-8"), _UI_ASSETS[name])
+                    return
             if path in ("/listen", "/listen.html", "/radio"):
                 self._send(200, listen_html().encode("utf-8"), "text/html; charset=utf-8")
                 return
@@ -4669,7 +4697,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(
                     200,
                     (
-                        "Audio Mixing OK\n"
+                        "乐桥AUDIO MIXING OK\n"
                         "server=%s\n"
                         "web_port=%d\n"
                         "time=%s\n"
@@ -4692,8 +4720,8 @@ class _Handler(BaseHTTPRequestHandler):
                     (
                         "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
                         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                        "<title>Audio Mixing 测试页</title></head><body>"
-                        "<h1>Audio Mixing 可以访问</h1>"
+                        "<title>乐桥AUDIO MIXING 测试页</title></head><body>"
+                        "<h1>乐桥AUDIO MIXING 可以访问</h1>"
                         "<p>这个页面没有任何 JavaScript 和 CSS。你能看到这段文字，说明：</p>"
                         "<ul><li>手机和电脑网络互通</li><li>HTTP 正常</li><li>页面能渲染</li></ul>"
                         "<p>那问题就在完整控制台的脚本渲染上，请把这句话告诉我。</p>"
@@ -4739,7 +4767,7 @@ class _Handler(BaseHTTPRequestHandler):
                 # 不用新窗口链接（应用窗口会把它拦掉，点了没反应），也不依赖脚本。
                 data = self.api.diagnose()
                 body = ("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
-                        "<title>Audio Mixing 诊断</title><style>"
+                        "<title>乐桥AUDIO MIXING 诊断</title><style>"
                         "body{margin:0;background:#0e1116;color:#e8edf5;"
                         "font:13px/1.6 'Microsoft YaHei UI',system-ui,sans-serif}"
                         "header{display:flex;align-items:center;gap:8px;padding:14px 20px}"
@@ -4749,7 +4777,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "pre{margin:0 20px 24px;padding:14px;background:#171c24;"
                         "border:1px solid #242c38;border-radius:10px;white-space:pre-wrap;"
                         "word-break:break-all}</style></head><body><header>"
-                        "<b>Audio Mixing</b>"
+                        "<b>乐桥AUDIO MIXING</b>"
                         "<a class=\"tab\" href=\"/monitor\">监控</a>"
                         "<a class=\"tab\" href=\"/\">控制台</a>"
                         "<a class=\"tab on\" href=\"/diagnose\">诊断</a>"
@@ -4939,6 +4967,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self._mic_stream(parsed)
                 return
             body = self._read_json()
+            if path == "/api/token/rotate":
+                # 只允许本机面板换令牌；局域网设备即使拿着旧令牌也不能换。
+                if not _is_local_client(self.client_address[0]):
+                    self._json(403, {"error": "只有运行本程序的电脑可以更换令牌"})
+                    return
+                self._json(200, {"access_token": self.api.rotate_access_token()})
+                return
+            if path == "/api/repair":
+                # 重新枚举设备 + 重建路由；不重启接收端，避免打断正在播放的流。
+                self._json(200, self.api.repair())
+                return
             if path == "/api/multiout/restore_default":
                 # ★ Q2：异常退出后系统默认还钉在目标设备上时，点一下还原。
                 self._json(200, self.api.node.restore_multi_default())
@@ -5345,10 +5384,10 @@ class WebUI:
 # placeholder below is only used if the file is genuinely missing, so the server
 # can still explain itself instead of returning a stack trace.
 FALLBACK_HTML = """<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>Audio Mixing</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>乐桥AUDIO MIXING</title>
 <style>body{background:#0b0e14;color:#e8eef7;font:14px/1.7 system-ui,"Microsoft YaHei";padding:40px;max-width:720px;margin:auto}
 code{background:#1a202c;padding:2px 6px;border-radius:4px}a{color:#60a5fa}</style></head><body>
-<h2>Audio Mixing 控制台页面文件缺失</h2>
+<h2>乐桥AUDIO MIXING 控制台页面文件缺失</h2>
 <p>后端正在运行，但没找到 <code>audiomixing/ui/index.html</code>。接口仍然可用：</p>
 <ul>
   <li><a href="/api/status">/api/status</a> — 节点状态</li>
@@ -5420,6 +5459,37 @@ def _multi_view(node: Any, out: dict[str, Any]) -> dict[str, Any]:
     out["lock_optional"] = True
     out["playing_now"] = [str(d.get("name") or d.get("device") or "") for d in rows]
     return out
+
+
+# ★ 2026-12-14：多语言 / 多主题运行时的静态资源白名单（/ui/<名字>）。
+#   只认这三个文件，且目录查找规则与 index.html / phone.html 完全一致 ——
+#   否则打包成 exe 后页面能打开、脚本却 404（Nuitka onefile 的解包目录和源码目录不是同一个）。
+_UI_ASSETS = {
+    "kit.js": "application/javascript; charset=utf-8",
+    "kit-dict.js": "application/javascript; charset=utf-8",
+    "kit-dict-extra.js": "application/javascript; charset=utf-8",
+}
+_UI_CACHE: dict[str, str] = {}
+
+
+def ui_asset(name: str) -> str | None:
+    """读一份 /ui/ 下的共享前端资源（找不到返回 None，由调用方回 404）。"""
+    if name in _UI_CACHE:
+        return _UI_CACHE[name]
+    candidates: list[Path] = []
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        candidates.append(Path(base) / "audiomixing" / "ui" / name)
+        candidates.append(Path(base) / "ui" / name)
+    candidates.append(Path(__file__).resolve().parent / "ui" / name)
+    for path in candidates:
+        try:
+            if path.is_file():
+                _UI_CACHE[name] = path.read_text(encoding="utf-8")
+                return _UI_CACHE[name]
+        except OSError:
+            continue
+    return None
 
 
 def _phone_html(kind: str) -> str:
@@ -5800,7 +5870,7 @@ def monitor_html() -> str:
     """监控窗。谁给谁、走哪个通道、多少数据、延迟多少。"""
     return """<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
-<title>Audio Mixing 监控</title>
+<title>乐桥AUDIO MIXING 监控</title>
 <!-- ★ favicon：2026-10-17 用户（图2）反馈监控窗「logo 不显示」。和主页面同款内联 SVG
      （蓝色渐变圆角方块 + 白 A），不引外部文件 —— 局域网里外链图片加载不出来，
      tools/check_ui_syntax.py 也会把 http(s) 外链判为不合格。 -->
@@ -5816,32 +5886,36 @@ def monitor_html() -> str:
  /* ★ 2026-10-17：原来标题上只有一个绿点「●」，用户（图2）说 logo 不显示。
     这里换成和主页面同一套的蓝色渐变方块 + 白 A（品牌字形变了，方块里的字跟着改成 A）。 */
  .mark{width:22px;height:22px;border-radius:7px;flex:0 0 auto;
-       background:linear-gradient(140deg,#38bdf8,#6366f1);
-       display:grid;place-items:center;color:#04121f;font-size:12px;font-weight:800}
+       background:linear-gradient(140deg,var(--acc),var(--acc2));
+       display:grid;place-items:center;color:var(--on-acc);font-size:12px;font-weight:800}
  .dot{color:var(--ok)}
  .dim{color:var(--dim);font-size:12px}
  .tabs{display:flex;gap:6px;margin-left:6px}
- .tab{padding:4px 12px;border-radius:8px;background:#1d2634;color:var(--fg);
+ .tab{padding:4px 12px;border-radius:8px;background:rgba(var(--surf-rgb),.06);color:var(--fg);
       text-decoration:none;font-size:13px}
- .tab.on{background:var(--accent);color:#06121f;font-weight:600}
+ .tab.on{background:var(--accent);color:var(--on-acc);font-weight:600}
  table{width:100%;border-collapse:collapse;margin:0 20px;width:calc(100% - 40px)}
  th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);
        font-size:13px;vertical-align:top}
  th{color:var(--dim);font-weight:600;font-size:12px}
- .chip{display:inline-block;padding:2px 8px;border-radius:6px;background:#1d2634;
+ .chip{display:inline-block;padding:2px 8px;border-radius:6px;background:rgba(var(--surf-rgb),.06);
        font-size:12px}
- .wifi{background:rgba(47,129,247,.18);color:#8ec1ff}
- .bt{background:rgba(63,185,80,.16);color:#7ee787}
- .p2p{background:rgba(210,153,34,.16);color:#e3b341}
+ .wifi{background:rgba(var(--acc-rgb),.18);color:var(--acc-fg)}
+ .bt{background:rgba(var(--ok-rgb),.16);color:var(--ok-fg)}
+ .p2p{background:rgba(var(--warn-rgb),.16);color:var(--warn-fg)}
  .num{font-family:Consolas,monospace}
- .disc{padding:2px 10px;border-radius:6px;border:1px solid #3d2a2a;background:#2a1a1a;
-       color:#ffb3b3;cursor:pointer;font-size:12px}
+ .disc{padding:2px 10px;border-radius:6px;border:1px solid rgba(var(--err-rgb),.45);background:rgba(var(--err-rgb),.12);
+       color:var(--err-fg);cursor:pointer;font-size:12px}
  .empty{padding:30px 20px;color:var(--dim)}
  footer{padding:14px 20px;color:var(--dim);font-size:12px}
-</style></head>
+</style>
+<script src="/ui/kit-dict.js"></script>
+<script src="/ui/kit-dict-extra.js"></script>
+<script src="/ui/kit.js"></script>
+</head>
 <body>
 <header>
-  <h1><span class="mark">A</span>Audio Mixing</h1>
+  <h1><span class="mark">A</span>乐桥AUDIO MIXING</h1>
   <nav class="tabs">
     <a class="tab on" href="/monitor">监控</a>
     <a class="tab" href="/">控制台</a>
@@ -5850,7 +5924,7 @@ def monitor_html() -> str:
   <span class="dim" id="listenQ" style="font-size:12px"></span>
   <a id="dgLink" href="/diagnose"
      title="诊断报告页：可一键下载诊断包（zip），不用再全选复制"
-     style="padding:4px 12px;border-radius:8px;background:#1d2634;color:#e8edf5;
+     style="padding:4px 12px;border-radius:8px;background:rgba(var(--surf-rgb),.06);color:var(--fg);
             text-decoration:none">诊断</a>
   <!-- ★ 2026-10-20 用户：「监控模式右上角『放行防火墙』的左侧添一个『本机』激活按钮，
        就仅监控与本机有关的设备，而不是整个局域网的设备全部监控，同时在激活情况下隐藏时钟通道。
@@ -5891,6 +5965,10 @@ def monitor_html() -> str:
   <div id="chkRows" class="dim" style="font-size:12px">还没有检查</div>
 </section>
 <footer id="foot"></footer>
+<details class="kitdet" style="margin:6px 20px 22px">
+  <summary>显示与语言</summary>
+  <div data-kit-prefs style="margin-top:10px;max-width:760px"></div>
+</details>
 <script>
 function fmtBytes(n){
   if(n === null || n === undefined) return '不计量';
@@ -6103,9 +6181,9 @@ _PHONE_CACHE: dict[str, str] = {}
 FALLBACK_LISTEN_HTML = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Audio Mixing 收音机</title></head>
+<title>乐桥AUDIO MIXING 收音机</title></head>
 <body style="background:#0e1116;color:#e8edf5;font:15px system-ui;padding:24px">
-<h1>Audio Mixing 收音机</h1>
+<h1>乐桥AUDIO MIXING 收音机</h1>
 <p>这个页面需要 WebSocket 支持。请用手机上的 Chrome / Safari 打开本机地址的 <code>/listen</code>，
 例如 <code>http://192.168.x.x:17800/listen</code>。</p>
 </body></html>"""

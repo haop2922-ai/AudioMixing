@@ -2285,6 +2285,34 @@ class TestBluetoothBridge(unittest.TestCase):
 
     # ---- ★ v2.41.3「常开」 ---------------------------------------------------
 
+    def test_always_recycle_waits_until_the_audio_beat_is_stale(self):
+        """★ 2.47.3：20 分钟到点先看心跳；正在放音时不许断开重连。
+
+        真机观察器实测 22:29:04 / 22:49:05 每 20 分钟断一次 A2DP，听感是一声爆鸣。
+        """
+        from audiomixing import bluetooth as bt
+
+        script = bt._ALWAYS_SCRIPT
+        self.assertIn("AUDIOMIXING_BT_BEAT", script)
+        self.assertIn("always:recycle:stale", script, "长时间没有音频时仍要回收治假死")
+        self.assertIn("-not $busy", script)
+        self.assertIn("600", script, "心跳 10 分钟内算有音频")
+        at = script.index("always:recycle:stale")
+        self.assertIn("-not $busy", script[max(0, at - 800):at],
+                      "回收必须在「心跳过期」分支里，不能回到无条件回收")
+
+    def test_helper_env_carries_the_audio_beat_path(self):
+        from audiomixing import bluetooth as bt
+
+        original = bt._STATE_DIR
+        sandbox = _mkdtemp(prefix="audiomixing-bt-env-")
+        try:
+            bt._STATE_DIR = sandbox
+            env = bt._helper_env("dev", sandbox / "x.keep", sandbox / "x.status")
+            self.assertTrue(env["AUDIOMIXING_BT_BEAT"].endswith("audio-heartbeat"))
+        finally:
+            bt._STATE_DIR = original
+
     def test_always_on_tries_one_connection_then_keeps_waiting(self):
         """★ 2.42.1：按下「打开」主动尝试连接一次，然后继续常驻等待。
 
@@ -4668,6 +4696,46 @@ class TestHttpSecurity(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotIn("access_token", json.loads(body), "局域网页面拿不到令牌")
 
+    def test_a_local_panel_can_rotate_the_lan_token(self) -> None:
+        """★ 2.47.1：本机可以换新令牌；旧令牌立即失效，新令牌可用。"""
+        old = self.ui.api.access_token
+        status, _, body = self._request("POST", "/api/token/rotate", {})
+        self.assertEqual(status, 200)
+        new = json.loads(body).get("access_token")
+        self.assertTrue(new, "换新后必须返回新令牌")
+        self.assertNotEqual(new, old, "换新必须真的换一串")
+        self.assertEqual(self.ui.api.access_token, new)
+        with mock.patch("audiomixing.webui._is_local_client", return_value=False):
+            status_old, _, _ = self._request(
+                "POST", "/api/settings", {"codec": "pcm_s16"},
+                headers={"X-AudioMixing-Token": old})
+        self.assertEqual(status_old, 403, "旧令牌必须立刻失效")
+        with mock.patch("audiomixing.webui._is_local_client", return_value=False):
+            status_new, _, _ = self._request(
+                "POST", "/api/settings", {"codec": "pcm_s16"},
+                headers={"X-AudioMixing-Token": new})
+        self.assertEqual(status_new, 200, "新令牌必须能用")
+
+    def test_a_lan_client_cannot_rotate_the_token(self) -> None:
+        """★ 2.47.1：局域网设备即使拿着旧令牌也不能换令牌。"""
+        token = self.ui.api.access_token
+        with mock.patch("audiomixing.webui._is_local_client", return_value=False):
+            status, _, body = self._request(
+                "POST", "/api/token/rotate", {},
+                headers={"X-AudioMixing-Token": token})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.ui.api.access_token, token, "被拒绝时不能偷偷换掉")
+
+    def test_repair_reapplies_routes_and_refreshes_devices(self) -> None:
+        """★ 2.47.1：一键修复只做安全动作，不重启接收端。"""
+        with mock.patch.object(self.node, "refresh_devices", return_value=[]) as refresh, \
+                mock.patch.object(self.node, "apply_routes") as apply_routes:
+            status, _, body = self._request("POST", "/api/repair", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body).get("ok"))
+        refresh.assert_called_once_with(force=True)
+        apply_routes.assert_called_once()
+
     def test_a_second_local_nic_ip_is_also_treated_as_local(self) -> None:
         """★ 2.46.27（用户反馈）：本机有 .102 / .103 两块网卡时，用哪个 IP
         打开面板都要能拿到令牌，不能因为 hostname 只解析出一个地址就当成局域网设备。
@@ -5180,7 +5248,7 @@ class TestQuickStartAndVersion(unittest.TestCase):
                 info = self.api.build_info()
         # 版本号每轮都涨，测试跟着 __version__ 走，别把某一版写死
         self.assertEqual(info["version"], __version__)
-        self.assertIn("Audio Mixing v%s" % __version__, info["text"])
+        self.assertIn("乐桥AUDIO MIXING v%s" % __version__, info["text"])
         self.assertTrue(info["build_time"], "必须给出构建时间")
         self.assertTrue(AudioMixingApi._version_tuple("9.9") > AudioMixingApi._version_tuple(__version__))
         self.assertIsNotNone(info["newer"], "应该发现 v9.9")
@@ -5376,7 +5444,7 @@ class TestQuickStartAndVersion(unittest.TestCase):
         （他实机就装错过一次）。
         """
         html = (ROOT / "audiomixing" / "ui" / "app.html").read_text(encoding="utf-8")
-        self.assertIn("Audio Mixing 手机端", html)
+        self.assertIn("乐桥AUDIO MIXING 手机端", html)
         self.assertIn("AudioMixing-手机版-v", html, "要写明文件名形如 …-v版本号.apk")
         self.assertNotIn("WaveLink 手机端", html)
         self.assertNotIn("wavelink-mic.apk", html)
@@ -7613,7 +7681,7 @@ class TestTask16PanelTexts(unittest.TestCase):
         self.assertIn('id="loopWarn"', html)
         self.assertIn("function routeCycleInfo(", html)
         self.assertIn("function renderLoopWarn(", html)
-        self.assertIn("#relSvg .ln.cycle{stroke:#f87171", html, "回环的线要单独一个红色类")
+        self.assertIn("#relSvg .ln.cycle{stroke:var(--err)", html, "回环的线要单独一个红色类（颜色走主题令牌）")
         self.assertIn("检测到声音回环", html)
         self.assertIn("程序照常运行，后果自负", html, "只警告，不拦着跑")
         # 警告必须**每一页**都刷（回环是整套路由的性质，不该非得点进「版本号」才知道）
@@ -7831,7 +7899,7 @@ class TestPhoneLogoIsTheSameSquareEverywhere(unittest.TestCase):
 
     def test_the_header_badge_is_the_blue_square_with_a_white_a(self) -> None:
         body = self._logo()
-        self.assertIn('cv.drawText("A"', body, "角标里画的必须是字母 A")
+        self.assertIn('cv.drawText("A"', body, "角标里画的必须还是字母 A（用户要求图标不改）")
         self.assertIn("drawRoundRect", body, "还是那个圆角方块")
         self.assertIn("LinearGradient", body, "还是蓝色渐变")
         self.assertNotIn("HEIGHTS", body, "旧的四条音频柱不许再回来")
@@ -8605,6 +8673,107 @@ class TestOutputLevelAndBluetoothCleanup(unittest.TestCase):
         self.assertTrue(top["meter_on"])
         self.assertTrue(top["meter_ok"])
 
+    def test_output_meter_follows_the_windows_default(self) -> None:
+        """默认输出换端点后，电平表必须跟着换，不能还读旧端点显示 0。"""
+        from audiomixing import engine as engine_mod
+
+        node = self._node()
+        node.config.sink_device = "@default"
+        old = types.SimpleNamespace(peak=0.0, device="测试输出 A", error="",
+                                    stop=mock.Mock())
+        node._out_meter = old
+        node._default_render_name = lambda: "测试输出 B"
+        with mock.patch.object(engine_mod, "_OutputLevelMeter") as meter_cls:
+            replacement = meter_cls.return_value
+            replacement.device = "测试输出 B"
+            replacement.peak = 0.5
+            replacement.error = ""
+            out = node.output_level()
+        old.stop.assert_called_once()
+        meter_cls.assert_called_once_with({"backend": "wasapi", "device": "测试输出 B"})
+        replacement.start.assert_called_once()
+        self.assertIs(node._out_meter, replacement)
+        self.assertAlmostEqual(out["peak"], 0.5)
+        self.assertEqual(out["device"], "测试输出 B")
+
+    def test_default_source_follows_the_windows_default(self) -> None:
+        """音源是“跟随默认”时，Windows 默认换端点后必须解析到新端点。"""
+        node = AudioMixingNode(
+            _config_stub("本机", "node-follow"),
+            audio_port=free_udp_port(), discovery_port=free_udp_port(),
+            simulate=False)
+        node.config.source_device = "@default"
+        node.devices = [
+            audio_base.AudioDevice("a", "测试输出 A", audio_base.KIND_SINK,
+                                   "wasapi", "render", is_default=True),
+            audio_base.AudioDevice("b", "测试输出 B", audio_base.KIND_SINK,
+                                   "wasapi", "render", is_default=False),
+        ]
+        with mock.patch.object(audio_base, "available_backends", return_value={"wasapi": True}):
+            first = node.default_source_spec()
+            node.devices[0].is_default = False
+            node.devices[1].is_default = True
+            second = node.default_source_spec()
+        self.assertEqual(first["device"], "测试输出 A")
+        self.assertEqual(second["device"], "测试输出 B")
+
+    def test_bt_heartbeat_is_refreshed_only_while_audio_is_playing(self) -> None:
+        """★ 2.47.3：蓝牙常开助手 20 分钟回收连接前要看心跳；有声音时必须刷新它。"""
+        from audiomixing import bluetooth as bt
+
+        original = bt._STATE_DIR
+        sandbox = _mkdtemp(prefix="audiomixing-bt-beat-")
+        try:
+            bt._STATE_DIR = sandbox
+            node = self._node()
+            node.config.bt_always = ["dev"]
+            beat = bt.audio_beat_path()
+            node._out_meter = types.SimpleNamespace(peak=0.2)
+            node._bt_beat_at = 0.0
+            node._touch_bt_audio_beat()
+            self.assertTrue(beat.is_file(), "有音频时必须刷新心跳，不能让它过期")
+            beat.unlink()
+            node._out_meter = types.SimpleNamespace(peak=0.0)
+            node._bt_beat_at = 0.0
+            node._touch_bt_audio_beat()
+            self.assertFalse(beat.is_file(), "没有音频时不该伪造心跳")
+        finally:
+            bt._STATE_DIR = original
+
+    def test_bt_heartbeat_ignores_pc_audio_when_the_phone_link_is_silent(self) -> None:
+        """★ 2.47.4：电脑在放歌不能把“手机链路已静默”盖住，否则假死不会被回收。"""
+        from audiomixing import bluetooth as bt
+        from audiomixing import engine as engine_mod
+
+        original = bt._STATE_DIR
+        sandbox = _mkdtemp(prefix="audiomixing-bt-a2dp-")
+        try:
+            bt._STATE_DIR = sandbox
+            node = self._node()
+            node.config.bt_always = ["dev-a2dp"]
+            node.devices = [
+                audio_base.AudioDevice("a2dp", "麦克风 (测试手机 A2DP SNK)",
+                                       audio_base.KIND_SOURCE, "wasapi", "capture")]
+            node._out_meter = types.SimpleNamespace(peak=0.5, device="测试耳机")
+            node._bt_beat_at = 0.0
+            with mock.patch.object(engine_mod, "_OutputLevelMeter") as meter_cls:
+                phone = meter_cls.return_value
+                phone.peak = 0.0
+                phone.device = "麦克风 (测试手机 A2DP SNK)"
+                node._touch_bt_audio_beat()
+                meter_cls.assert_called_once_with({
+                    "backend": "wasapi", "device": "麦克风 (测试手机 A2DP SNK)",
+                    "kind": "capture"})
+                beat = bt.audio_beat_path()
+                self.assertFalse(beat.is_file(),
+                                 "电脑本地有声音、手机链路没声音时，不能刷新心跳")
+                phone.peak = 0.02
+                node._bt_beat_at = 0.0
+                node._touch_bt_audio_beat()
+                self.assertTrue(beat.is_file(), "手机链路真的有声音时必须刷新心跳")
+        finally:
+            bt._STATE_DIR = original
+
     def test_enable_output_meter_is_off_in_tests_and_on_when_asked(self) -> None:
         """直读表只由真正的服务进程打开：模拟运行/没有 wasapi 时必须拒绝，
         否则跑一次单元测试就会去碰用户的真实声卡。"""
@@ -8818,7 +8987,8 @@ class TestTheFigureTwoShell(unittest.TestCase):
         html = self._html()
         self.assertIn('<div class="app">', html)
         self.assertIn('<aside class="rail"', html, "一级菜单是左边那一竖条")
-        self.assertIn(">Audio Mixing</div>", html, "LOGO")
+        # ★ 2026-12-14：用户定了中文名「乐桥」（YUE QIAO），面板上写全称 乐桥AUDIO MIXING。
+        self.assertIn(">乐桥AUDIO MIXING</div>", html, "LOGO")
         for label in (">监控<", ">简洁<", ">详细<", ">二维码<", ">设置<"):
             self.assertIn(label, html, "一级菜单少了 %s" % label)
         # v2.10 用户要求：原来那一页叫「版本号」，改名为「设置」
@@ -10760,9 +10930,9 @@ class Test20261104V224(unittest.TestCase):
                       "marker-end=\"url(#' + relArrowId(l)", "if(u === v) return;"):
             self.assertIn(token, html, "缺少左进右出/自环/箭头：%s" % token)
         # ★ 第四轮：颜色 = 链路种类，状态只改变线型/透明度（不再覆盖 stroke）。
-        self.assertIn("#relSvg .ln.wifi{stroke:#38bdf8}", html)
-        self.assertIn("#relSvg .ln.bt{stroke:#34d399}", html)
-        self.assertIn("#relSvg .ln.bc{stroke:#fbbf24}", html)
+        self.assertIn("#relSvg .ln.wifi{stroke:var(--acc)}", html)
+        self.assertIn("#relSvg .ln.bt{stroke:var(--ok)}", html)
+        self.assertIn("#relSvg .ln.bc{stroke:var(--warn)}", html)
         self.assertIn("#relSvg .ln.nodata{opacity:.55}", html, "no_data 只压透明度，不改色")
         self.assertIn("#relSvg .ln.offline{opacity:.3}", html, "offline 只压透明度，不改色")
         self.assertNotIn("#relSvg .ln.nodata{stroke:", html)
@@ -10868,9 +11038,9 @@ class Test20261104V225(unittest.TestCase):
     def test_link_colour_is_stable_and_state_only_changes_opacity(self) -> None:
         """颜色 = 链路种类；状态类里不许再出现 `stroke:`。"""
         html = self._html()
-        for line in ("#relSvg .ln.wifi{stroke:#38bdf8}",
-                     "#relSvg .ln.bt{stroke:#34d399}",
-                     "#relSvg .ln.bc{stroke:#fbbf24}"):
+        for line in ("#relSvg .ln.wifi{stroke:var(--acc)}",
+                     "#relSvg .ln.bt{stroke:var(--ok)}",
+                     "#relSvg .ln.bc{stroke:var(--warn)}"):
             self.assertIn(line, html, "链路颜色固定：%s" % line)
         i = html.index("#relSvg .ln.nodata")
         j = html.index("#relSvg .ln.cycle")
@@ -13880,3 +14050,61 @@ class Test20261201ColdDeviceCompat(unittest.TestCase):
 
         sink = node._sink_spec_for({"sink_device": "2- C34CHR (Realtek(R) Audio)"})
         self.assertEqual(sink["device"], phones)
+
+class TestThemeAndLanguage20261214(unittest.TestCase):
+    """★ 2026-12-14：中文名「乐桥」+ 界面多语言（中英日韩）+ 8 套主题色。
+
+    这轮改动大多是"看上去对不对"，单测抓不到；但有三条硬事实可以钉住：
+      ① 五个页面都真的引入了共享运行时 —— 否则改了 kit.js 某些页面不跟着变；
+      ② `:root` 必须保留字面量兜底 —— 曾经令牌化把 `--bg` 写成 `var(--bg)`，
+         kit.js 一旦没加载整页就没有颜色（自引用）；
+      ③ 译文表三种语言都在，且不是空壳（防止以后只留一个 en 键占位）。
+    """
+
+    UI = ROOT / "audiomixing" / "ui"
+    PAGES = ("index.html", "phone.html", "listen.html", "mic.html", "app.html")
+
+    def test_every_page_loads_the_shared_kit(self) -> None:
+        for name in self.PAGES:
+            html = (self.UI / name).read_text(encoding="utf-8")
+            self.assertIn("/ui/kit.js", html, "%s 没引入主题/语言运行时" % name)
+            self.assertIn("/ui/kit-dict.js", html, "%s 没引入译文表" % name)
+            self.assertIn("/ui/kit-dict-extra.js", html, "%s 没引入补充译文层" % name)
+
+    def test_root_keeps_literal_fallbacks_not_self_reference(self) -> None:
+        for name in self.PAGES:
+            html = (self.UI / name).read_text(encoding="utf-8")
+            self.assertNotIn("--bg:var(--bg)", html, "%s 的 :root 自引用了" % name)
+            self.assertIn("--bg:#", html, "%s 的 :root 少了兜底底色" % name)
+
+
+    def test_switching_language_twice_keeps_the_original_text(self) -> None:
+        """★ 用户第 3 条：切英文再切日文，菜单要跟着变（不能停在英文）。
+
+        根因：旧实现拿"当前屏上的文字"和"当前语言的译文"比，第二次切换时会把
+        英文译文当成新的中文原文存起来，于是那一段永远不再翻译。
+        这里钉住修复用的两个记号：用"上次渲染的语言"算出旧译文、切完再更新它。
+        """
+        js = (self.UI / "kit.js").read_text(encoding="utf-8")
+        self.assertIn("trIn(renderedLang", js)
+        self.assertIn("renderedLang = code", js)
+        self.assertIn("var renderedLang = lang", js)
+
+    def test_translation_table_has_all_three_languages(self) -> None:
+        js = (self.UI / "kit-dict.js").read_text(encoding="utf-8")
+        for code in ("en:{", "ja:{", "ko:{"):
+            self.assertIn(code, js, "译文表缺 %s" % code)
+        self.assertGreater(js.count("':'"), 300, "译文条数太少，像是被截断了")
+
+    def test_android_has_loc_and_palette(self) -> None:
+        base = ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "audiomixing" / "app"
+        loc = (base / "Loc.java").read_text(encoding="utf-8")
+        pal = (base / "Palette.java").read_text(encoding="utf-8")
+        act = (base / "MainActivity.java").read_text(encoding="utf-8")
+        self.assertIn("put(JA", loc)
+        self.assertIn("put(KO", loc)
+        for accent in ("green", "purple", "orange"):
+            self.assertIn('"%s"' % accent, pal)
+        self.assertIn("buildLookSettings", act, "设置里要有语言/主题入口")
+        self.assertIn("Loc.tr(", act)
+

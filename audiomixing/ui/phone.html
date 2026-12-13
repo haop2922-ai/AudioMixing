@@ -3,22 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
-<meta name="theme-color" content="#070b12">
+<meta name="theme-color" content="var(--bg)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Audio Mixing</title>
+<title>乐桥AUDIO MIXING</title>
 <style>
   :root{
+    /* 兜底值；实际主题由 /ui/kit.js 覆盖（亮暗 × 绿蓝紫橙）。 */
     --bg:#070b12; --card:rgba(255,255,255,.045); --line:rgba(255,255,255,.09);
     --fg:#eaf1fb; --dim:#8ea0b8; --acc:#38bdf8; --acc2:#6366f1;
     --ok:#34d399; --warn:#fbbf24; --err:#f87171;
+    --glow1:#14324d; --glow2:#2a1b52; --on-acc:#04121f;
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{height:100%}
   body{
     margin:0;background:
-      radial-gradient(120% 70% at 50% -10%, #14324d 0%, transparent 60%),
-      radial-gradient(90% 60% at 110% 110%, #2a1b52 0%, transparent 55%),
+      radial-gradient(120% 70% at 50% -10%, var(--glow1) 0%, transparent 60%),
+      radial-gradient(90% 60% at 110% 110%, var(--glow2) 0%, transparent 55%),
       var(--bg);
     color:var(--fg); font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",system-ui,sans-serif;
     padding:calc(env(safe-area-inset-top) + 14px) 18px calc(env(safe-area-inset-bottom) + 18px);
@@ -29,7 +31,7 @@
   .logo{
     width:34px;height:34px;border-radius:11px;flex:0 0 auto;
     background:linear-gradient(140deg,var(--acc),var(--acc2));
-    display:grid;place-items:center;box-shadow:0 6px 18px rgba(56,189,248,.28)
+    display:grid;place-items:center;box-shadow:0 6px 18px rgba(var(--acc-rgb),.28)
   }
   .logo svg{width:19px;height:19px}
   .titles{min-width:0;flex:1}
@@ -37,10 +39,10 @@
   .titles span{display:block;font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .pill{
     font-size:11.5px;color:var(--dim);border:1px solid var(--line);border-radius:999px;
-    padding:5px 10px;white-space:nowrap;background:rgba(255,255,255,.03)
+    padding:5px 10px;white-space:nowrap;background:rgba(var(--surf-rgb),.03)
   }
-  .pill.on{color:var(--ok);border-color:rgba(52,211,153,.35)}
-  .pill.err{color:var(--err);border-color:rgba(248,113,113,.35)}
+  .pill.on{color:var(--ok);border-color:rgba(var(--ok-rgb),.35)}
+  .pill.err{color:var(--err);border-color:rgba(var(--err-rgb),.35)}
 
   /* 模式切换 */
   .seg{display:flex;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:4px;gap:4px}
@@ -48,14 +50,14 @@
     flex:1;border:0;background:transparent;color:var(--dim);font:inherit;font-weight:600;
     padding:11px 6px;border-radius:11px;cursor:pointer;transition:.18s;font-size:14px
   }
-  .seg button.sel{background:linear-gradient(140deg,var(--acc),var(--acc2));color:#04121f}
+  .seg button.sel{background:linear-gradient(140deg,var(--acc),var(--acc2));color:var(--on-acc)}
   .seg button:disabled{opacity:.4}
 
   /* 大圆环 */
   .stage{flex:1;display:grid;place-items:center;position:relative;min-height:230px}
   .ring{position:relative;width:min(62vw,230px);height:min(62vw,230px);display:grid;place-items:center}
   .ring svg{position:absolute;inset:0;transform:rotate(-90deg)}
-  .ring .track{fill:none;stroke:rgba(255,255,255,.07);stroke-width:8}
+  .ring .track{fill:none;stroke:rgba(var(--surf-rgb),.07);stroke-width:8}
   .ring .prog{fill:none;stroke:url(#g);stroke-width:8;stroke-linecap:round;
               transition:stroke-dashoffset .12s linear}
   .core{text-align:center;z-index:1}
@@ -68,7 +70,7 @@
 
   /* 电平条 */
   .bars{display:flex;gap:3px;height:34px;align-items:flex-end;justify-content:center;margin-top:4px}
-  .bars i{width:5px;border-radius:3px;background:rgba(255,255,255,.10);transition:height .1s linear}
+  .bars i{width:5px;border-radius:3px;background:rgba(var(--surf-rgb),.10);transition:height .1s linear}
   .bars i.hot{background:linear-gradient(180deg,var(--acc),var(--ok))}
 
   .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 15px}
@@ -80,10 +82,10 @@
 
   .main{
     border:0;border-radius:16px;padding:17px;font:inherit;font-size:17px;font-weight:700;
-    background:linear-gradient(140deg,var(--acc),var(--acc2));color:#04121f;cursor:pointer;
-    box-shadow:0 10px 26px rgba(56,189,248,.22);width:100%
+    background:linear-gradient(140deg,var(--acc),var(--acc2));color:var(--on-acc);cursor:pointer;
+    box-shadow:0 10px 26px rgba(var(--acc-rgb),.22);width:100%
   }
-  .main.stop{background:linear-gradient(140deg,#f87171,#fb923c);color:#220a0a}
+  .main.stop{background:linear-gradient(140deg,var(--err),var(--warn));color:var(--on-err)}
   .main:disabled{opacity:.55;box-shadow:none}
 
   details{border-top:1px solid var(--line);margin-top:2px;padding-top:10px}
@@ -95,21 +97,24 @@
       font:12.5px ui-monospace,Menlo,Consolas,monospace;color:var(--dim)}
   .kv b{color:var(--fg);font-weight:600}
   .note{color:var(--dim);font-size:12px;line-height:1.7}
-  .note b{color:#cbd8ea;font-weight:600}
+  .note b{color:var(--fg2);font-weight:600}
   .flash{animation:fl .5s ease}
   @keyframes fl{from{opacity:.35}to{opacity:1}}
 </style>
+<script src="/ui/kit-dict.js"></script>
+<script src="/ui/kit-dict-extra.js"></script>
+<script src="/ui/kit.js"></script>
 </head>
 <body>
 
 <header>
   <div class="logo">
-    <svg viewBox="0 0 24 24" fill="none" stroke="#04121f" stroke-width="2.4" stroke-linecap="round">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" style="color:var(--on-acc)">
       <path d="M4 12h2M9 7v10M14 4v16M19 9v6"/>
     </svg>
   </div>
   <div class="titles">
-    <b>Audio Mixing</b>
+    <b>乐桥AUDIO MIXING</b>
     <span id="peer">正在读取电脑信息…</span>
   </div>
   <div class="pill" id="pill">未连接</div>
@@ -125,7 +130,7 @@
     <svg viewBox="0 0 120 120">
       <defs>
         <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#34d399"/>
+          <stop offset="0%" style="stop-color:var(--acc)"/><stop offset="100%" style="stop-color:var(--ok)"/>
         </linearGradient>
       </defs>
       <circle class="track" cx="60" cy="60" r="52"></circle>
@@ -151,8 +156,8 @@
   </div>
   <div class="row" id="qualityRow" style="margin-top:10px">
     <label>音质</label>
-    <select id="quality" style="flex:1;padding:8px;border-radius:8px;background:#0f141b;
-            color:var(--fg);border:1px solid #2a3140">
+    <select id="quality" style="flex:1;padding:8px;border-radius:8px;background:var(--bg2);
+            color:var(--fg);border:1px solid var(--line2)">
       <option value="saver">省电 · 24kHz 单声道</option>
       <option value="balanced">均衡 · 48kHz 单声道</option>
       <option value="quality">音质 · 48kHz 立体声</option>
@@ -169,6 +174,13 @@
     <b>收听</b>：把<b>这台电脑正在播放的声音</b>放到手机上。<br>
     手机和电脑要在同一个 Wi-Fi。iPhone 需要点一下按钮才会出声（系统限制）。
   </div>
+</div>
+
+<div class="card">
+  <details class="kitdet">
+    <summary>显示与语言</summary>
+    <div data-kit-prefs style="margin-top:10px"></div>
+  </details>
 </div>
 
 <script>

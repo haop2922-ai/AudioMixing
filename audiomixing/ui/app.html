@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0e1116">
-<title>Audio Mixing 手机端</title>
+<meta name="theme-color" content="var(--bg)">
+<title>乐桥AUDIO MIXING 手机端</title>
 <style>
-  :root{--bg:#0e1116;--card:#171c24;--line:#242c38;--fg:#e8edf5;--dim:#8b97a8;--acc:#4da3ff;--ok:#3ddc84}
+  :root{--bg:#0e1116;--card:#171c24;--line:#242c38;--fg:#e8edf5;--dim:#8b97a8;--acc:#4da3ff;--ok:#3ddc84;--on-acc:#06121f}
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   body{margin:0;background:var(--bg);color:var(--fg);
        font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
@@ -15,7 +15,7 @@
   .sub{color:var(--dim);font-size:13px;margin-bottom:18px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
   .big{display:block;width:100%;padding:18px;border:0;border-radius:12px;font-size:18px;font-weight:600;
-       background:var(--acc);color:#06121f;cursor:pointer;text-align:center;text-decoration:none}
+       background:var(--acc);color:var(--on-acc);cursor:pointer;text-align:center;text-decoration:none}
   .big.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
   ol{padding-left:20px;margin:10px 0 0}
   li{margin-bottom:6px}
@@ -23,10 +23,13 @@
   .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
   .ok{color:var(--ok)}
 </style>
+<script src="/ui/kit-dict.js"></script>
+<script src="/ui/kit-dict-extra.js"></script>
+<script src="/ui/kit.js"></script>
 </head>
 <body>
-<div id="buildStamp" style="font-size:12px;color:#8b97a8;margin:10px 0">读取中…</div>
-<h1>Audio Mixing 手机端</h1>
+<div id="buildStamp" style="font-size:12px;color:var(--dim);margin:10px 0">读取中…</div>
+<h1>乐桥AUDIO MIXING 手机端</h1>
 <div class="sub" id="host">把这部手机的声音（麦克风或系统声音）送进电脑</div>
 
 <div class="card" id="dlCard">
@@ -55,12 +58,19 @@
   </div>
 </div>
 
+<div class="card">
+  <details class="kitdet">
+    <summary>显示与语言</summary>
+    <div data-kit-prefs style="margin-top:10px"></div>
+  </details>
+</div>
+
 <script>
 fetch('/api/app', {cache:'no-store'}).then(r => r.json()).then(d => {
   if(!d.available){
     document.getElementById('dlCard').innerHTML =
       '<div class="dim">这台电脑上还没有手机端安装包（文件名应形如 <span class="mono">AudioMixing-手机版-v版本号.apk</span>）。<br>'
-      + '把它放到<b>程序（Audio Mixing.exe）旁边</b>，然后刷新本页。</div>';
+      + '把它放到<b>程序（AudioMixing.exe）旁边</b>，然后刷新本页。</div>';
     return;
   }
   document.getElementById('size').textContent = '安装包 ' + d.name + ' · ' + d.size_mb + ' MB';

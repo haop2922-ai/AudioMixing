@@ -212,7 +212,7 @@ public class MixService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         // ★ 2026-11-01 真机：从最近任务里划掉 App 后，系统仍显示
-        //   「Audio Mixing 正在获取屏幕」。前台服务是 START_STICKY，任务被移除时
+        //   「乐桥AUDIO MIXING 正在获取屏幕」。前台服务是 START_STICKY，任务被移除时
         //   系统默认不会停它，引擎和 MediaProjection 就一直活着。
         //   这里明确收尾：先停引擎（内部会 stop 投屏授权），再摘前台/通知、停服务。
         if (engine != null) {
@@ -531,6 +531,9 @@ public class MixService extends Service {
 
     @SuppressWarnings("deprecation")
     private Notification build(String text) {
+        // ★ 2026-12-14：常驻通知也要跟界面语言/主题色走（服务可能先于 Activity 起来）。
+        Loc.load(this);
+        Palette.load(this);
         Intent open = new Intent(this, MainActivity.class);
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(this, 0, open,
@@ -543,7 +546,7 @@ public class MixService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("Audio Mixing 正在运行")
+                .setContentTitle(Loc.tr("乐桥AUDIO MIXING 正在运行"))
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setContentIntent(content)
@@ -552,8 +555,8 @@ public class MixService extends Service {
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setColor(0xFF38BDF8)
-                .addAction(new Notification.Action.Builder(null, "停止", stop).build());
+                .setColor(Palette.ACC)
+                .addAction(new Notification.Action.Builder(null, Loc.tr("停止"), stop).build());
         return b.build();
     }
 }

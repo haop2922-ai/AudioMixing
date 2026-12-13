@@ -1653,7 +1653,7 @@ public final class Engine {
                 }
             }
             syncSenderTargets();
-            // ★ 2026-11-01 真机：关闭 App 后系统仍挂着「Audio Mixing 正在获取屏幕」，
+            // ★ 2026-11-01 真机：关闭 App 后系统仍挂着「乐桥AUDIO MIXING 正在获取屏幕」，
             //   卸载后也还在。根因是 MediaProjection 被刻意长期持有，只有 Engine.stop()
             //   才释放；而前台服务是 START_STICKY、界面关了它还活着。
             //   现在只要不再采「本机声音」（手动停止 / 切到麦克风），就立刻 stop() 掉授权：

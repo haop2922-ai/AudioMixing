@@ -40,6 +40,21 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win3
 _STATE_DIR = pathlib.Path(tempfile.gettempdir()) / "audiomixing-bt"
 _LOCK = threading.Lock()
 
+
+def audio_beat_path() -> pathlib.Path:
+    """蓝牙「常开」助手读的音频活动心跳文件（引擎只刷新它的 mtime）。"""
+    return _STATE_DIR / "audio-heartbeat"
+
+
+def touch_audio_beat() -> None:
+    """有音频在走时刷新心跳；失败静默 —— 心跳只是让助手别打断播放。"""
+    try:
+        _STATE_DIR.mkdir(parents=True, exist_ok=True)
+        audio_beat_path().touch()
+    except OSError:
+        pass
+
+
 # Shared by both scripts: awaits a WinRT IAsyncOperation from PowerShell 5.1.
 _AWAIT = r"""
 # Windows PowerShell 5.1 writes its output in the OEM code page, which mangles the
@@ -190,7 +205,9 @@ try {
       #   底层流会假死（表现：面板一直 open:Opened，但手机放歌电脑没声；断开重连就好）。
       #   这里加两道保活：
       #   1) State 连续 5 次（约 3.5 秒）不是 Opened → 跳出内层，外层重建连接；
-      #   2) Opened 连续 20 分钟 → 主动回收一次（手机重连只要 1 秒左右），避免假死拖到半小时。
+      #   2) Opened 连续 20 分钟 **且引擎心跳显示已经没有音频** → 回收一次，
+      #      避免假死拖到半小时。★ 2.47.3：正在放音时不再断（以前无条件断，
+      #      真机听感是一声“磁~”爆鸣）；心跳由 engine._touch_bt_audio_beat() 刷新。
       #   回收时把 $triedOpen 复位，外层会对新连接再 Open 一次。
       $openedAt = Get-Date
       $notOpen = 0
@@ -200,9 +217,25 @@ try {
         if ($state -eq "Opened") {
           $notOpen = 0
           if (((Get-Date) - $openedAt).TotalMinutes -ge 20) {
-            Write-Status "always:recycle:stale"
-            $triedOpen = $false
-            break
+            # ★ 2.47.3：以前 20 分钟一到就无条件断开重连，正在播的声音会被
+            #   打断成一声"磁~"爆鸣（真机观察器实测 22:29:04 / 22:49:05 各断一次）。
+            #   现在先看引擎写的音频活动心跳：心跳还新（10 分钟内有过音频）就
+            #   继续挂着，不打断播放；真的长时间没有音频，才回收连接治假死。
+            $busy = $false
+            $beat = $env:AUDIOMIXING_BT_BEAT
+            if ($beat) {
+              try {
+                if (Test-Path $beat) {
+                  $age = ((Get-Date) - (Get-Item $beat).LastWriteTime).TotalSeconds
+                  if ($age -lt 600) { $busy = $true }
+                }
+              } catch { }
+            }
+            if (-not $busy) {
+              Write-Status "always:recycle:stale"
+              $triedOpen = $false
+              break
+            }
           }
           Write-Status ("always:open:" + $state)
         } else {
@@ -805,6 +838,20 @@ def connect_by_name(name: str) -> dict[str, Any]:
             "error": "「%s」不在蓝牙列表里 —— 要先在 Windows 蓝牙设置里配对一次" % name}
 
 
+def _helper_env(device_id: str, sentinel: pathlib.Path,
+                status_file: pathlib.Path) -> dict[str, str]:
+    """helper 子进程的环境变量（单独一个函数，测试能直接核对）。"""
+    env = dict(os.environ)
+    env.update({
+        "AUDIOMIXING_BT_ID": device_id,
+        "AUDIOMIXING_BT_SENTINEL": str(sentinel),
+        "AUDIOMIXING_BT_STATUS": str(status_file),
+        # 引擎刷新这个文件的 mtime 表示"现在有音频在走"；常开助手据此推迟回收。
+        "AUDIOMIXING_BT_BEAT": str(audio_beat_path()),
+    })
+    return env
+
+
 def _launch(device_id: str, script_text: str, initial_status: str) -> dict[str, Any]:
     """给一台设备起一个 helper 子进程（调用方负责持有 `_LOCK`）。
 
@@ -832,12 +879,7 @@ def _launch(device_id: str, script_text: str, initial_status: str) -> dict[str, 
     # 每次连接丢一个 .ps1 —— 那些临时文件以前从来没被删过。
     script_path = _STATE_DIR / ("%s.ps1" % key)
     script_path.write_text(script_text, encoding="utf-8-sig")
-    env = dict(os.environ)
-    env.update({
-        "AUDIOMIXING_BT_ID": device_id,
-        "AUDIOMIXING_BT_SENTINEL": str(sentinel),
-        "AUDIOMIXING_BT_STATUS": str(status_file),
-    })
+    env = _helper_env(device_id, sentinel, status_file)
     # A fully detached process (DETACHED_PROCESS) could not bring up WinRT and
     # silently died before writing anything; CREATE_NO_WINDOW alone is enough to
     # keep it invisible, and its output goes to a log so a failure is visible.

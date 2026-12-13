@@ -1090,6 +1090,10 @@ class WasapiMeter:
     def __init__(self, spec: dict[str, Any] | None = None) -> None:
         self.spec = dict(spec or {})
         self.device_name = str(self.spec.get("device") or "@default")
+        # ★ 2.47.4：kind="capture" 时读采集端点（蓝牙 A2DP SNK 这类）。
+        #   实测 IAudioMeterInformation 在 A2DP SNK 采集端点上可用，读到的就是
+        #   手机链路自己的音频，不受电脑本地播放影响。
+        self.kind = str(self.spec.get("kind") or "render").lower()
         self._dev: wc.IMMDevice | None = None
         self._meter: wc.IAudioMeterInformation | None = None
         self.name = ""
@@ -1100,7 +1104,10 @@ class WasapiMeter:
         self.close()
         try:
             _ensure_com()
-            self._dev = _find_endpoint(self.device_name, eRender, KIND_SINK)
+            if self.kind == "capture":
+                self._dev = _find_endpoint(self.device_name, eCapture, KIND_SOURCE)
+            else:
+                self._dev = _find_endpoint(self.device_name, eRender, KIND_SINK)
             self.name = wc.device_friendly_name(self._dev) or self.device_name
             self._meter = wc.IAudioMeterInformation.from_ptr(
                 self._dev.activate(wc.IID_IAudioMeterInformation)

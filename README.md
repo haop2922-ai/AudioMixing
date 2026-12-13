@@ -4,6 +4,8 @@
 
 > 让两个人各戴各的耳机，一起打游戏 / 看电影。
 
+> 中文名：**乐桥**（YUE QIAO）· 界面全称 **乐桥AUDIO MIXING**。界面支持中 / 英 / 日 / 韩，主题色有亮暗 × 绿蓝紫橙 8 套。
+
 ![两台电脑互传](docs/images/pc-to-pc.gif)
 ![手机扫码当喇叭](docs/images/phone-as-speaker.gif)
 

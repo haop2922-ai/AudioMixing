@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0e1116">
-<title>Audio Mixing 收音机</title>
+<meta name="theme-color" content="var(--bg)">
+<title>乐桥AUDIO MIXING 收音机</title>
 <style>
-  :root{--bg:#0e1116;--card:#171c24;--line:#242c38;--fg:#e8edf5;--dim:#8b97a8;--acc:#4da3ff;--ok:#3ddc84;--err:#ff6b6b}
+  :root{--bg:#0e1116;--card:#171c24;--line:#242c38;--fg:#e8edf5;--dim:#8b97a8;--acc:#4da3ff;--ok:#3ddc84;--err:#ff6b6b;--on-acc:#06121f}
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   body{margin:0;background:var(--bg);color:var(--fg);
        font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
@@ -15,22 +15,25 @@
   .sub{color:var(--dim);font-size:13px;margin-bottom:18px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
   .big{display:block;width:100%;padding:18px;border:0;border-radius:12px;font-size:18px;font-weight:600;
-       background:var(--acc);color:#06121f;cursor:pointer}
-  .big.stop{background:var(--err);color:#2a0b0b}
+       background:var(--acc);color:var(--on-acc);cursor:pointer}
+  .big.stop{background:var(--err);color:var(--on-err)}
   .big:disabled{opacity:.5}
   .row{display:flex;align-items:center;gap:10px;margin-top:14px}
   .row label{color:var(--dim);font-size:13px;min-width:56px}
   input[type=range]{flex:1;accent-color:var(--acc)}
   .stat{font-size:13px;color:var(--dim);margin-top:12px;line-height:1.7}
-  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#555;margin-right:6px}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--dim2);margin-right:6px}
   .dot.on{background:var(--ok)}.dot.err{background:var(--err)}
   .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
-  .warn{color:#ffcc66;font-size:12.5px;margin-top:10px}
+  .warn{color:var(--warn);font-size:12.5px;margin-top:10px}
   .tip{color:var(--dim);font-size:12.5px}
 </style>
+<script src="/ui/kit-dict.js"></script>
+<script src="/ui/kit-dict-extra.js"></script>
+<script src="/ui/kit.js"></script>
 </head>
 <body>
-<h1>Audio Mixing 收音机</h1>
+<h1>乐桥AUDIO MIXING 收音机</h1>
 <div class="sub" id="who">正在读取节点信息…</div>
 
 <div class="card">
@@ -42,7 +45,7 @@
   </div>
   <div class="row">
     <label>音质</label>
-    <select id="qsel" style="flex:1;padding:8px;border-radius:8px;background:#0f141b;
+    <select id="qsel" style="flex:1;padding:8px;border-radius:8px;background:var(--bg2);
             color:var(--fg);border:1px solid var(--line)">
       <option value="saver">省电 · 24kHz 单声道</option>
       <option value="balanced">均衡 · 48kHz 单声道</option>
@@ -60,9 +63,16 @@
 
 <div class="card">
   <div class="tip"><b>这是什么</b><br>
-  这台手机并不是 Audio Mixing 的音频节点（浏览器拿不到 UDP，也拿不到手机的系统声音），
+  这台手机并不是乐桥AUDIO MIXING 的音频节点（浏览器拿不到 UDP，也拿不到手机的系统声音），
   它只是<b>收听</b>：服务器把「这台电脑正在播放的声音」转发过来。<br>
   想听到声音，那台电脑上要么有路由把它在播的声音送到本机，要么打开「频道 → 广播我的声音」。</div>
+</div>
+
+<div class="card">
+  <details class="kitdet">
+    <summary>显示与语言</summary>
+    <div data-kit-prefs style="margin-top:10px"></div>
+  </details>
 </div>
 
 <script>

@@ -2645,6 +2645,329 @@ lan_ips = _ordered_lan_ips(node, lan_report)
 
 ---
 
+## BUG-20261210-01 系统默认输出换端点后“罢工”：音源停在旧端点 + 电平表只绑一次
+
+**位置**
+- `audiomixing/engine.py` → `AudioMixingNode.default_source_spec()`
+- `audiomixing/engine.py` → `AudioMixingNode._follow_output_meter_default()`（新增）、`AudioMixingNode.output_level()`
+- `audiomixing/audio/capture.py` → `CaptureHub.reader()`（按 `(backend, device, loopback)` 复用，已有逻辑）
+- `audiomixing/audio/multiout.py` → `MultiOut.configure()`（`spec_key` 变化即重建，已有逻辑）
+
+**现象**
+用户把 Windows 默认输出从一块设备换成另一块后，本工具像“罢工”：采不到声音、
+面板「声音大小」一直是 0；把默认切回原来那块又恢复正常。重启本工具也无效
+（配置里还记着旧的那块设备）。
+
+**原因**
+1. 配置里的 `source_device` 被固定成了某块具体设备（历史选择或旧版自动写入）。
+   Windows 默认换到别的端点后，采集仍打开旧端点 —— 旧端点没有声音，对端自然收不到。
+2. `_OutputLevelMeter` 只在 `enable_output_meter()` 时打开一次，绑定的是**端点**。
+   默认端点换了以后，旧表还读旧端点，界面就一直显示 0。
+3. 这是“默认/端点身份”层面的通用问题，和具体设备型号无关（项目规矩：
+   不对特定设备做专项优化，代码里不出现型号名）。
+
+**修复**
+```python
+# engine.py：音源跟随默认 —— 配置为空/default/@default 时每轮重新解析当前默认输出；
+# 明确指定了某块设备则尊重用户选择（已有逻辑，本轮补测试钉住）。
+selector = (self.config.source_device or "").strip() or "@default"
+if selector.lower() in ("default", "@default"):
+    picked = self._default_render_name()
+    if picked:
+        selector = picked
+
+# engine.py：电平表跟随默认 —— 只有“播放设备跟随默认”时才自动换表
+configured = str(getattr(self.config, "sink_device", "") or "").strip().lower()
+if configured not in ("", "default", "@default"):
+    return
+current = self._default_render_name() or ""
+if not current or current == str(getattr(meter, "device", "") or ""):
+    return
+# 停旧表 → 按新端点重开；打开失败就置空并说明，不假装有数据
+```
+
+**回归**
+- `TestOutputLevelAndBluetoothCleanup::test_output_meter_follows_the_windows_default`
+- `TestOutputLevelAndBluetoothCleanup::test_default_source_follows_the_windows_default`
+- `TestNoMachineSpecificCode::test_the_shipped_package_names_no_particular_machine`（确认交付代码无型号名）
+- 全量 650 项 OK；UI 语法 PASS
+
+**兼容性**
+只改电脑端；不改协议，手机 2.32 无需重装。旧配置里固定了某块设备的用户
+不受影响（仍按用户选择），想跟随系统默认请在音源/播放设备里选「跟随默认」。
+
+---
+
+## BUG-20261213-01 长时间使用后“磁~”爆鸣：蓝牙常开 20 分钟无条件断开重连
+
+**位置**
+- `audiomixing/bluetooth.py` → `_ALWAYS_SCRIPT`（`Opened` 满 20 分钟的分支）、`_helper_env()`、`audio_beat_path()`、`touch_audio_beat()`
+- `audiomixing/engine.py` → `AudioMixingNode._touch_bt_audio_beat()`、`AudioMixingNode.tick()`、`__init__`
+
+**现象**
+长时间使用（蓝牙直放/蓝牙送音）时偶发“磁~”的爆鸣声，用户怀疑是“计时器刷新”。
+
+**原因**
+2.44.2 为了治“连接对象假死（面板一直 Opened 但没声）”在常开助手里加了硬定时器：
+`Opened` 连续 20 分钟 → `always:recycle:stale` → 断开并重建 A2DP 连接。
+真机观察器（`%TEMP%\am-audio-watch\watch2.log`）抓到两次：
+```
+22:29:04.256 BT always:starting
+22:29:04.881 BT always:ready:Opened
+22:29:05.769 BT always:open:Opened
+22:49:05.478 BT always:starting
+22:49:06.294 BT always:ready:Opened
+22:49:06.984 BT always:open:Opened
+```
+间隔正好 20 分钟，而这段时间输出一直在放音（峰值 0.03–0.16）。这不是渲染/抖动缓冲
+（当时 `sinks=0 / receiver.packets=0`），而是助手主动拆掉正在使用的蓝牙链路，
+重连瞬态被听成爆鸣。
+
+**修复**
+```powershell
+# bluetooth.py：20 分钟到点先看引擎写的音频活动心跳，不再无条件断
+$busy = $false
+$beat = $env:AUDIOMIXING_BT_BEAT
+if ($beat) {
+  if (Test-Path $beat) {
+    $age = ((Get-Date) - (Get-Item $beat).LastWriteTime).TotalSeconds
+    if ($age -lt 600) { $busy = $true }
+  }
+}
+if (-not $busy) {
+  Write-Status "always:recycle:stale"
+  $triedOpen = $false
+  break
+}
+```
+```python
+# engine.py：有音频在走时刷新心跳（输出电平表 / 播放端 / 本机直通 / 采集块增长）
+if meter is not None and meter.peak > 0.005:
+    active = True
+...
+_bt.touch_audio_beat()
+```
+保留原有“State 连续 5 次不是 Opened → 回收”的状态判据；只有连续 10 分钟没有音频时，
+20 分钟定时回收才会执行，治假死能力不丢，但不再打断正在播放的声音。
+
+**回归**
+- `TestOutputLevelAndBluetoothCleanup::test_bt_heartbeat_is_refreshed_only_while_audio_is_playing`
+- `TestBluetoothBridge::test_always_recycle_waits_until_the_audio_beat_is_stale`
+- `TestBluetoothBridge::test_helper_env_carries_the_audio_beat_path`
+- 常开脚本 PowerShell 解析 0 错误；心跳判定实测：新鲜/9 分钟 → 顺延，20 分钟/缺失 → 回收
+- 全量 653 项 OK；UI 语法 PASS
+
+**兼容性**
+只改电脑端；协议不变，手机 2.32 无需重装。旧版助手进程仍带旧脚本，必须重启本程序
+才会换成新的常开助手。
+
+---
+
+## BUG-20261213-02 心跳必须代表手机链路：电脑本地放歌会盖住 A2DP 假死
+
+**位置**
+- `audiomixing/audio/backends/wasapi.py` → `WasapiMeter.__init__()` / `open()`（新增 `kind="capture"`）
+- `audiomixing/engine.py` → `AudioMixingNode._a2dp_capture_name()`、`_ensure_a2dp_meter()`、`_stop_a2dp_meter()`、`_touch_bt_audio_beat()`、`stop()`
+
+**现象**
+手机长时间不播放声音，再次播放时电脑没声（用户追问是否与 2.47.3 的 20 分钟回收同因）。
+
+**原因**
+这是同一类 **A2DP 连接假死**（2.44.2 的 20 分钟回收就是治它）。但 2.47.3 的心跳取的是
+“电脑输出电平表”，电脑本地放歌时心跳一直是新的，手机链路即使已经假死也不会被回收，
+就重现“手机再播放没声”。心跳必须只代表**手机 → 电脑这条 A2DP 链路**。
+
+**修复**
+- 实测 `IAudioMeterInformation` 在 `麦克风 (<手机> A2DP SNK)` 采集端点上可用（只读、
+  不占用音频流，读到的就是手机链路的音频）。`WasapiMeter` 新增 `kind="capture"`，
+  走 `_find_endpoint(..., eCapture, KIND_SOURCE)`。
+- 引擎按设备类别认端点（名字含 `A2DP` + `SNK`，不写型号），优先用它的峰值刷新心跳；
+  找不到这块端点时才退回旧信号。手机链路静默 = 心跳过期 = 20 分钟到点照常回收，
+  电脑本地放歌不会再把它盖住。
+
+**回归**
+- `TestOutputLevelAndBluetoothCleanup::test_bt_heartbeat_ignores_pc_audio_when_the_phone_link_is_silent`
+- 真实端点探针：`麦克风 (瘾控 A2DP SNK)` 峰值表可打开，手机放音时心跳写入 PASS
+- 全量 654 项 OK
+
+**兼容性**
+只改电脑端；协议不变，手机 2.32 无需重装。仍需重启本程序才会换掉旧的常开助手。
+
+---
+
+## FEAT-20261214-01 「乐桥」中文名 + 界面多语言（中英日韩）+ 8 套主题色
+
+**位置**
+- 新增 `audiomixing/ui/kit.js`（主题令牌 + 语言运行时 + 设置面板）、
+  `audiomixing/ui/kit-dict.js`（中文原文 → 英/日/韩译文表）
+- `audiomixing/webui.py` → `ui_asset()`（`/ui/` 白名单静态路由）、`do_GET()`、
+  `monitor_html()`（引入 kit、颜色令牌化、加设置入口）
+- `audiomixing/ui/index.html`、`phone.html`、`listen.html`、`mic.html`、`app.html`：
+  `:root` 兜底值、颜色令牌化、`<script src="/ui/kit*.js">`、`[data-kit-prefs]` 设置入口
+- Android 新增 `Loc.java`（108 条译文）、`Palette.java`（8 套色板）；
+  `MainActivity.java` → `onCreate()` / `text()` / `setTextIfChanged()` / `chip()` /
+  `buildLookSettings()` / `LogoView.onDraw()` / `PageBg.draw()`；`MixService.build()`；
+  `AndroidManifest.xml` 的 `android:label`
+- 版本：`audiomixing/__init__.py`（2.47.5 / 手机 2.33）、`android/app/build.gradle`
+  （versionCode 63）、`tools/check_apk.py`（版本号、交付副本名、新符号）
+- 回归用例调整：`tests/test_audiomixing.py` 里 5 处断言（品牌名 2 处、链路颜色 3 处）
+
+**现象 / 需求**
+用户提出：软件是中国人做的，应当有中文名（定为「乐桥」，读音 YUE QIAO）；
+并指出缺少多语言（至少中英日韩）与多主题色（亮暗 × 绿蓝紫橙）。
+原来只有一套暗色，文案全部是硬编码中文。
+
+**原因**
+- 网页端颜色散在 CSS 与 JS 模板里（index.html 单文件就有 154 种字面量），没有令牌层；
+- Android 端颜色是 12 个 `static final int` 常量，文案由代码里的中文字符串直接拼出；
+- 没有任何"语言/主题"设置项，也没有持久化。
+
+**修复**
+- 主题：网页端颜色统一换成 CSS 变量（`--bg/--card/--line/--fg/--dim/--acc/--acc2/
+  --ok/--warn/--err`，透明叠色写成 `rgba(var(--acc-rgb),…)`），由 `kit.js` 按
+  「亮暗 + 强调色」算一套值写进 `html:root` —— 特异性 (0,1,1) 高于页面自己的
+  `:root` (0,1,0)，一定赢。Android 端 `Palette` 在 `onCreate` 里算同一套色值，
+  替换原来的常量；`PageBg` 的辉光色、`LogoView` 的渐变也跟着换。
+- 语言：网页端用「中文原文 → 译文」字典 + 遍历文本节点/属性 + `MutationObserver`
+  （运行时插进来的设备卡、弹窗也会翻）；Android 端在 `text()` 与
+  `setTextIfChanged()` 两个出口查 `Loc.tr()`，没译文就原样显示中文，不会空白。
+- 跟随系统：首次按 `navigator.language` / `Locale` 与 `prefers-color-scheme` /
+  `UI_MODE_NIGHT`；手动选过写 localStorage / SharedPreferences；Android 用
+  `recreate()` 让整页立刻换语言与配色。
+- 品牌：用户可见处改为「乐桥AUDIO MIXING」，英/日/韩界面写「乐桥AUDIO MIXING」；
+  exe 文件名、包名、仓库名一律不动（避免破坏自启动/防火墙/安装器链路）。
+
+**回归**
+- `python -m unittest discover -s tests -q` → **658 项 OK**（新增 4 项：五页共享运行时 / :root 不许自引用 / 三语译文表 / Android 的 Loc+Palette）
+- `python tools/check_ui_syntax.py` → PASS（无外链 / id 完整 / 32 个接口都在 / Node 解析通过）
+- `python tools/check_page_js.py http://127.0.0.1:18777` → 全部页面脚本可解析
+- `python tools/check_apk.py --release` → PASS（2.33，六处副本 sha256 一致）
+- `python tools/check_ui_residue.py --url …` → PASS
+- 真渲染（Edge headless `--dump-dom`）：
+  `?lang=en` 下可见中文只剩 36 条，且大半是设备名/Windows 设备类别名（按铁律不翻译）；
+  `?lang=ja`、`?lang=ko` 的导航、标题、设置项均为日文/韩文
+- 截图：亮色橙主题手机页（韩文）、亮色紫主题设置页（英文）逐张看过
+
+**兼容性**
+协议、端口、音频链路一行没动；电脑 2.47.5 与手机 2.32/2.33 可互通。
+两端都要安装新包才能看到新界面。
+
+**踩过的坑（给下一个接手的人）**
+颜色令牌化时不能把 `:root` 里的 `--bg:#070b12` 直接替换成 `--bg:var(--bg)` ——
+那会变成自引用，`kit.js` 没加载时整页没有颜色。`:root` 必须保留字面量兜底值。
+
+---
+
+## FEAT-20261214-02 品牌写法/图标回退 + 语言切换不必刷新 + 补译动态文案
+
+**位置**
+- `audiomixing/ui/kit.js` → `trIn()` / `translateText()` / `translateAttr()` / `setLang()`
+- 新增 `audiomixing/ui/kit-dict-extra.js`（补充译文层：152 条 + 16 条动态规则）
+- `audiomixing/webui.py` → `_UI_ASSETS`、`monitor_html()`
+- `audiomixing/ui/index.html`、`phone.html`、`listen.html`、`mic.html`、`app.html`：
+  引入补充译文层；logo 方块恢复「A」
+- `android/.../MainActivity.java` → `LogoView.onDraw()` 恢复 `drawText("A")`
+- 品牌字符串全局改为 **乐桥AUDIO MIXING**（含 Android `Loc.java`、清单 label、文档、测试）
+
+**现象（用户第 2 轮真机反馈）**
+1. 图标被改动了（方块里的字从 A 变成了「乐」/「Y」）；
+2. 品牌写法错了：应为「乐桥AUDIO MIXING」，不是音译的「YueQiao AudioMixing」；
+3. 软件内还有大量未翻译内容；切换语言后菜单部分文字不自动切换，还要手动刷新。
+
+**原因**
+1. 上一轮把 logo 方块里的字母换成了品牌首字——用户要的是**不动图标**。
+2. 上一轮把英文/日文/韩文界面的品牌音译成了 YueQiao AudioMixing；用户要的是
+   各语言都写「乐桥AUDIO MIXING」。
+3. 语言切换的根因在 `translateText()`：
+   ```js
+   var shown = zh ? tr(zh) : null;            // 用【当前】语言算
+   if (zh === undefined || (raw !== zh && raw !== shown)) {
+     if (!CJK.test(raw)) { SRC.delete(node); return; }   // ← 把英文译文当成新原文
+     zh = raw; SRC.set(node, zh);
+   }
+   ```
+   从英文切日文时 `raw` 是英文、`zh` 是中文、`shown` 已经是**日文**，
+   三者互不相等 → 代码判定"页面改写了文本"，而英文不含汉字 → `SRC.delete()`，
+   那一段从此停在英文。第二次切换必然失效。
+
+**修复**
+- 图标：`LogoView` 恢复 `drawText("A")`；面板/监控页方块恢复「A」；APK 图标、
+  favicon、手机网页的音柱 logo 一律没动。
+- 品牌：所有用户可见处写「乐桥AUDIO MIXING」；主表里三种语言的品牌译文也统一为
+  「乐桥AUDIO MIXING」，不再音译。
+- 语言切换：新增 `renderedLang`（DOM 里**当前显示**的语言）：
+  ```js
+  var prev = zh ? trIn(renderedLang, zh) : null;   // 用上次渲染的语言算旧译文
+  if (zh === undefined || (raw !== zh && raw !== prev)) { ... }
+  ```
+  `setLang()` 里先 `retranslate()`（此时 renderedLang 仍是旧语言），再
+  `renderedLang = code`。这样第二次、第三次切换都能正确重译。
+- 补译：新增 `kit-dict-extra.js` 作为补充层（主表是脚本生成的，键顺序敏感；
+  补丁层只补缺、不覆盖，重新生成主表也不会丢）。覆盖设备卡状态、矩阵按钮、
+  频道/广播、蓝牙卡、快速上手、日志表头、注册表告警等；数字/路径类动态句用
+  16 条正则规则（`构建 …`、`自动 · 当前 N`、`默认设备「…」直出`、
+  `系统默认播放：…｜锁定目标：…｜状态：…` 等）。
+
+**回归**
+- `python -m unittest discover -s tests -q` → **659 项 OK**（新增 1 项钉住"二次切换"）
+- 真机渲染（Edge + CDP）实测：默认中文 → 点 English（菜单/标签立即全英文）→
+  点日本語（**立即全日文，无刷新**）→ 截图逐张确认
+- `AMKIT.untranslated()` 复查：除品牌「乐桥」、设备名（Windows 设备类别名，按铁律
+  不翻译）、语言母语名外，可见中文只剩运行时注册表告警一处（已加规则）
+- `check_ui_syntax` PASS；`check_apk --release` PASS（2.34 六处一致）
+
+**兼容性**
+协议、端口、音频链路一行没动；电脑 2.47.6 与手机 2.32/2.33/2.34 互通。
+两端都要装新包才能看到新文案。
+
+---
+
+## FEAT-20261214-03 监控页/控制台漏译 + 品牌收口到页面标题与命令行（v2.48.0）
+
+**位置**
+- `audiomixing/ui/kit-dict-extra.js`：补 31 条监控页文案 + 6 条组合句规则
+- `audiomixing/webui.py` → `monitor_html()`、5 个页面的 `<title>`、`cli.py` 的命令行横幅
+- 版本：`audiomixing/__init__.py`（2.48.0 / 手机 2.35）、`android/app/build.gradle`
+  （versionCode 65 / BUILD_TAG `b20261214c`）、`tools/check_apk.py`
+
+**现象（用户第 3 轮真机反馈，图 1）**
+监控页切到英文后，「控制台」以及表头/自检区/底部状态仍是中文；用户要求这轮出 V2.48 并给源码包。
+
+**原因**
+监控页不是 `audiomixing/ui/*.html` 里的文件，而是 `webui.py` 里 `monitor_html()`
+拼出来的字符串。之前的译文主表是按五个 HTML 页面的真实 DOM 文本节点生成的，
+**监控页整个不在采集范围**，所以它的静态标签与 JS 动态句一条都没进字典。
+另外 `webui.py` 的页面 `<title>` 与 `cli.py` 的横幅还留着旧英文名
+`Audio Mixing`，全局替换时只处理了中文品牌与新音译，漏了这两处。
+
+**修复**
+- 监控页：`控制台 / 从谁 / 给谁 / 通道 / 数据量 / 速率 / 延迟 / 网络自检 /
+  检查 / 还没有检查 / 不计量 / 时钟 / 手机听众 / 更新于 …` 等补进补充译文层；
+  `手机听众：…`、`本机输出电平 … 已运行 … 分钟 数据每秒刷新` 这类整句由
+  专用规则处理（音质档位名做值映射，不硬编码整句）。
+- 品牌：`webui.py` 的 5 个页面标题（监控/诊断/测试页/降级面板/收音机降级页）
+  与 `cli.py` 的 16 处命令行提示统一为 乐桥AUDIO MIXING。
+- 刻意保留：exe 的 Windows 产品名与防火墙规则名仍是 `Audio Mixing`
+  （规则名由 exe 元数据生成，改了「放行防火墙」会认不出自己登记的规则）；
+  `_STARTUP_LEGACY_LNK` 里的旧快捷方式名也保持原样（用于清理旧版本遗留）。
+
+**回归**
+- 监控页英文渲染复查：可见中文只剩「乐桥AUDIO MIXING」（品牌按用户要求保留）、
+  设备名（`书房电脑`）、语言母语名（`中文 / 日本語`）；`<title>` 为
+  `乐桥AUDIO MIXING Monitor`
+- 全量单测 **659 项 OK**；`check_ui_syntax` PASS；`check_apk --release` PASS（2.35）
+- 成品 exe 上 `check_page_js` / `check_ui_residue` PASS；`verify_exe` 13/13 PASS
+
+**兼容性**
+协议、端口、音频链路零变化；电脑 2.48.0 与手机 2.32–2.35 互通。
+手机 2.35 只有版本号与品牌字符串变化，图标未动。
+
+**交付**
+- 另外按用户要求出了源码包：`AudioMixing-源码-2.48.0-2.35.zip`
+  （电脑端 / 手机端 / 文档 三段，不含构建产物、APK、本机配置）。
+
+---
+
 ## 交付前检查（缺一项不算完成）
 
 - [ ] 本次每个 bug 都有一条完整记录（位置/现象/原因/修复/回归）

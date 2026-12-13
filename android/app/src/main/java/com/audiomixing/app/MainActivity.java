@@ -80,18 +80,20 @@ import java.util.Map;
  */
 public class MainActivity extends Activity {
 
-    // ── 配色：和手机网页版 phone.html 同一套 ──
-    private static final int BG = 0xFF070B12;
-    private static final int FG = 0xFFEAF1FB;
-    private static final int DIM = 0xFF8EA0B8;
-    private static final int ACC = 0xFF38BDF8;
-    private static final int ACC2 = 0xFF6366F1;
-    private static final int OK = 0xFF34D399;
-    private static final int WARN = 0xFFFBBF24;
-    private static final int CARD_BG = 0x0BFFFFFF;   // rgba(255,255,255,.045)
-    private static final int LINE = 0x17FFFFFF;      // rgba(255,255,255,.09)
-    private static final int TRACK = 0x1AFFFFFF;     // 电平条底槽
-    private static final int ON_TEXT = 0xFF04121F;   // 亮色按钮上的深色字
+    // ── 配色：和网页版共用同一套令牌（Palette 在 onCreate 里按「亮暗 + 强调色」算好）──
+    //    ★ 2026-12-14：原来是 static final 常量（只有一套暗色）。改主题色必须能变，
+    //      所以去掉 final，在 onCreate 里从 Palette 赋值；默认值仍写原来那套，防止有代码早于 onCreate 用到。
+    private static int BG = 0xFF070B12;
+    private static int FG = 0xFFEAF1FB;
+    private static int DIM = 0xFF8EA0B8;
+    private static int ACC = 0xFF38BDF8;
+    private static int ACC2 = 0xFF6366F1;
+    private static int OK = 0xFF34D399;
+    private static int WARN = 0xFFFBBF24;
+    private static int CARD_BG = 0x0BFFFFFF;   // rgba(255,255,255,.045)
+    private static int LINE = 0x17FFFFFF;      // rgba(255,255,255,.09)
+    private static int TRACK = 0x1AFFFFFF;     // 电平条底槽
+    private static int ON_TEXT = 0xFF04121F;   // 亮色按钮上的深色字
 
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -376,6 +378,22 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        // ★ 2026-12-14：先按「语言 + 亮暗 + 强调色」算好，再搭界面。
+        //   顺序不能反：buildUi() 里所有 text()/chip() 都要查字典、所有颜色都读这些字段，
+        //   晚一步就会闪出第一帧中文/暗色。
+        Loc.load(this);
+        Palette.load(this);
+        BG = Palette.BG;
+        FG = Palette.FG;
+        DIM = Palette.DIM;
+        ACC = Palette.ACC;
+        ACC2 = Palette.ACC2;
+        OK = Palette.OK;
+        WARN = Palette.WARN;
+        ON_TEXT = Palette.ON_TEXT;
+        CARD_BG = Palette.CARD_BG;
+        LINE = Palette.LINE;
+        TRACK = Palette.TRACK;
         // ★ 2026-11-02：手机音量键要作用在媒体流上。
         //   以前没有 setVolumeControlStream，界面在前台时音量键可能落到铃声/通知流，
         //   表现为"按音量键声音不变"。我们播放用的就是 STREAM_MUSIC（AudioTrack 的
@@ -779,7 +797,7 @@ public class MainActivity extends Activity {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundRect(0xF5070B12, dp(18), LINE, Math.max(1, dpi(1))));
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
         int pad = dpi(16);
         box.setPadding(pad, pad, pad, pad);
 
@@ -896,7 +914,7 @@ public class MainActivity extends Activity {
         refreshNow();
     }
 
-    /** 弹系统授权窗口（「是否允许 Audio Mixing 录制或投放？」）。返回 false = 连窗口都拉不起来。 */
+    /** 弹系统授权窗口（「是否允许乐桥AUDIO MIXING 录制或投放？」）。返回 false = 连窗口都拉不起来。 */
     private boolean requestProjection() {
         try {
             MediaProjectionManager mgr =
@@ -960,7 +978,7 @@ public class MainActivity extends Activity {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundRect(0xF5070B12, dp(18), LINE, Math.max(1, dpi(1))));
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
         int pad = dpi(16);
         box.setPadding(pad, pad, pad, pad);
 
@@ -1017,7 +1035,7 @@ public class MainActivity extends Activity {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundRect(0xF5070B12, dp(18), LINE, Math.max(1, dpi(1))));
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
         int pad = dpi(16);
         box.setPadding(pad, pad, pad, pad);
 
@@ -1036,7 +1054,7 @@ public class MainActivity extends Activity {
         et.setTextColor(FG);
         et.setHintTextColor(DIM);
         et.setHint("例如：小红的手机");
-        et.setBackground(roundRect(0x12FFFFFF, dp(10), LINE, Math.max(1, dpi(1))));
+        et.setBackground(roundRect(Palette.INPUT_BG, dp(10), LINE, Math.max(1, dpi(1))));
         et.setPadding(dpi(10), dpi(10), dpi(10), dpi(10));
         box.addView(et, margins(MATCH, WRAP, 0, 0, 0, dpi(12)));
 
@@ -1104,7 +1122,7 @@ public class MainActivity extends Activity {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundRect(0xF5070B12, dp(18), LINE, Math.max(1, dpi(1))));
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
         int pad = dpi(16);
         box.setPadding(pad, pad, pad, pad);
 
@@ -1161,7 +1179,7 @@ public class MainActivity extends Activity {
         copy.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                copyToClipboard("Audio Mixing 诊断报告", body.getText().toString());
+                copyToClipboard("乐桥AUDIO MIXING 诊断报告", body.getText().toString());
             }
         });
         LinearLayout.LayoutParams clp = margins(0, dpi(46), 0, dpi(12), dpi(8), 0);
@@ -1638,7 +1656,7 @@ public class MainActivity extends Activity {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundRect(0xF5070B12, dp(18), LINE, Math.max(1, dpi(1))));
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
         int pad = dpi(16);
         box.setPadding(pad, pad, pad, pad);
 
@@ -1646,6 +1664,8 @@ public class MainActivity extends Activity {
 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
+        // ★ 2026-12-14：语言与主题放在最上面 —— 用户换语言时不用先翻到底。
+        body.addView(buildLookSettings(), margins(MATCH, WRAP, 0, dpi(14), 0, 0));
         body.addView(buildQualitySettings(), margins(MATCH, WRAP, 0, dpi(14), 0, 0));
         body.addView(buildLinkSettings(), margins(MATCH, WRAP, 0, dpi(18), 0, 0));
         body.addView(buildDiscoverySettings(), margins(MATCH, WRAP, 0, dpi(18), 0, 0));
@@ -1697,6 +1717,83 @@ public class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.addView(text(title, 12.5f, FG, true));
         return box;
+    }
+
+    /**
+     * ★ 2026-12-14：语言（中/英/日/韩）与主题（亮暗 × 绿蓝紫橙）。
+     * 改完直接 recreate()：颜色和文案在 onCreate 里统一算，重建一次就全局生效，
+     * 比逐个控件改文字/颜色可靠 —— 不会出现"设置页变了、主界面还是旧语言"。
+     */
+    private View buildLookSettings() {
+        LinearLayout box = settingsSection("语言与主题");
+
+        box.addView(text("语言", 11.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(4), 0, dpi(4)));
+        LinearLayout langs = new LinearLayout(this);
+        langs.setOrientation(LinearLayout.HORIZONTAL);
+        final String[] codes = {"zh", "en", "ja", "ko"};
+        for (int i = 0; i < codes.length; i++) {
+            final String code = codes[i];
+            langs.addView(lookChip(Loc.langName(code), code.equals(Loc.lang()), new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (!code.equals(Loc.lang())) {
+                        Loc.setLang(MainActivity.this, code);
+                        recreate();
+                    }
+                }
+            }));
+        }
+        box.addView(langs);
+
+        box.addView(text("外观", 11.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(10), 0, dpi(4)));
+        LinearLayout modes = new LinearLayout(this);
+        modes.setOrientation(LinearLayout.HORIZONTAL);
+        final String[] modeValues = {"auto", "light", "dark"};
+        final String[] modeLabels = {"跟随系统", "亮色", "暗色"};
+        for (int i = 0; i < modeValues.length; i++) {
+            final String v = modeValues[i];
+            modes.addView(lookChip(modeLabels[i], v.equals(Palette.mode), new View.OnClickListener() {
+                @Override
+                public void onClick(View view) {
+                    if (!v.equals(Palette.mode)) {
+                        Palette.setMode(MainActivity.this, v);
+                        recreate();
+                    }
+                }
+            }));
+        }
+        box.addView(modes);
+
+        box.addView(text("主题色", 11.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(10), 0, dpi(4)));
+        LinearLayout accents = new LinearLayout(this);
+        accents.setOrientation(LinearLayout.HORIZONTAL);
+        final String[] accentValues = {"green", "blue", "purple", "orange"};
+        final String[] accentLabels = {"绿", "蓝", "紫", "橙"};
+        for (int i = 0; i < accentValues.length; i++) {
+            final String v = accentValues[i];
+            accents.addView(lookChip(accentLabels[i], v.equals(Palette.accent), new View.OnClickListener() {
+                @Override
+                public void onClick(View view) {
+                    if (!v.equals(Palette.accent)) {
+                        Palette.setAccent(MainActivity.this, v);
+                        recreate();
+                    }
+                }
+            }));
+        }
+        box.addView(accents);
+        return box;
+    }
+
+    /** 设置里那一排等宽小按钮。 */
+    private TextView lookChip(String label, boolean on, View.OnClickListener l) {
+        TextView b = chip(label);
+        styleChip(b, on, Loc.tr(label));
+        b.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dpi(38), 1f);
+        lp.rightMargin = dpi(6);
+        b.setLayoutParams(lp);
+        return b;
     }
 
     /** 音质：手机只显示「自动跟随电脑」的结果，不再提供手动三档。 */
@@ -1989,7 +2086,7 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
             // 取不到就只显示名字
         }
-        box.addView(text("Audio Mixing 手机端" + (ver.length() > 0 ? " v" + ver : ""),
+        box.addView(text("乐桥AUDIO MIXING 手机端" + (ver.length() > 0 ? " v" + ver : ""),
                 11.5f, FG, false), margins(MATCH, WRAP, 0, dpi(4), 0, 0));
         TextView id = text(engine.nodeIdText(), 10.5f, DIM, false);
         id.setLineSpacing(dp(2), 1f);
@@ -2115,7 +2212,7 @@ public class MainActivity extends Activity {
         tlp.weight = 1f;
         row.addView(titles, tlp);
 
-        titles.addView(text("Audio Mixing", 16f, FG, true));
+        titles.addView(text("乐桥AUDIO MIXING", 16f, FG, true));
         TextView sub = text(engine.localName() + " ✏️ · " + engine.platform(), 12f, DIM, false);
         sub.setSingleLine(true);
         // ★ 点名字就能改（用户原话：「本机id最好支持自己编辑，不排除多人用同型号设备」）
@@ -2306,7 +2403,7 @@ public class MainActivity extends Activity {
         pb.setIndeterminateTintList(ColorStateList.valueOf(ACC));
         card.addView(pb, margins(MATCH, dpi(4), 0, dpi(14), 0, 0));
 
-        TextView h = text("让另一台手机 / 电脑打开 Audio Mixing，它就会自动出现在这里。", 12f, DIM, false);
+        TextView h = text("让另一台手机 / 电脑打开乐桥AUDIO MIXING，它就会自动出现在这里。", 12f, DIM, false);
         h.setGravity(Gravity.CENTER);
         card.addView(h, margins(MATCH, WRAP, 0, dpi(12), 0, 0));
         registerLong(dynLongTextViews, h);      // 教学文字：简洁档收起来
@@ -2375,7 +2472,7 @@ public class MainActivity extends Activity {
 
     private TextView text(String s, float sizeSp, int color, boolean bold) {
         TextView t = new TextView(this);
-        t.setText(s);
+        t.setText(Loc.tr(s));
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
         t.setTextColor(color);
         t.setTypeface(Typeface.create("sans-serif-medium",
@@ -2385,7 +2482,9 @@ public class MainActivity extends Activity {
 
     private static void setTextIfChanged(TextView t, String s) {
         String cur = (t.getText() == null) ? "" : t.getText().toString();
-        String next = (s == null) ? "" : s;
+        // ★ 2026-12-14：运行时拼出来的状态句（"正在收听 · 已挂断"）也在这里查一次字典；
+        //   没有译文的原样显示，不会被吞掉。
+        String next = Loc.tr((s == null) ? "" : s);
         if (!next.equals(cur)) {
             t.setText(next);
         }
@@ -2393,7 +2492,7 @@ public class MainActivity extends Activity {
 
     private void stylePill(int color) {
         int stroke = (color & 0x00FFFFFF) | 0x59000000;   // 同色 35% 透明描边
-        pill.setBackground(roundRect(0x0AFFFFFF, dp(999), stroke, Math.max(1, dpi(1))));
+        pill.setBackground(roundRect(Palette.PILL_BG, dp(999), stroke, Math.max(1, dpi(1))));
         pill.setTextColor(color);
     }
 
@@ -2407,9 +2506,9 @@ public class MainActivity extends Activity {
         }
         chip.setEnabled(available);
         chip.setAlpha(available ? 1f : 0.45f);
-        chip.setText(available ? "智连" : "智连·广播中不可用");
-        chip.setContentDescription(available ? "智连"
-                : "广播模式不能和智连组合：智连只服务具名点对点");
+        chip.setText(Loc.tr(available ? "智连" : "智连·广播中不可用"));
+        chip.setContentDescription(Loc.tr(available ? "智连"
+                : "广播模式不能和智连组合：智连只服务具名点对点"));
     }
 
     /** 开关按钮：关 = 透明底 + 细描边；开 = 蓝紫渐变实底（对齐网页版 .seg button.sel）。 */
@@ -2421,11 +2520,11 @@ public class MainActivity extends Activity {
             d.setColors(new int[]{ACC, ACC2});
             v.setTextColor(ON_TEXT);
         } else {
-            d.setColor(0x12FFFFFF);
+            d.setColor(Palette.INPUT_BG);
             d.setStroke(Math.max(1, dpi(1)), LINE);
             v.setTextColor(DIM);
         }
-        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), d, null));
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(Palette.RIPPLE), d, null));
         setTextIfChanged(v, label);
     }
 
@@ -2812,7 +2911,7 @@ public class MainActivity extends Activity {
         t.setGravity(Gravity.CENTER);
         t.setClickable(true);
         t.setFocusable(true);
-        styleChip(t, false, label);
+        styleChip(t, false, Loc.tr(label));
         return t;
     }
 
@@ -2922,10 +3021,10 @@ public class MainActivity extends Activity {
             }
             c.drawColor(BG);
             p.setShader(new RadialGradient(w * 0.5f, -h * 0.10f, Math.max(1f, w * 0.78f),
-                    0xFF14324D, 0x0014324D, Shader.TileMode.CLAMP));
+                    Palette.GLOW1, Palette.fade(Palette.GLOW1), Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, p);
             p.setShader(new RadialGradient(w * 1.10f, h * 1.10f, Math.max(1f, w * 0.72f),
-                    0xFF2A1B52, 0x002A1B52, Shader.TileMode.CLAMP));
+                    Palette.GLOW2, Palette.fade(Palette.GLOW2), Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, p);
             p.setShader(null);
         }

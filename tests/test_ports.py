@@ -43,16 +43,20 @@ class TestPortGuard(unittest.TestCase):
     def _cfg(self) -> Config:
         cfg = Config()
         cfg.web_port = _free_tcp()
-        cfg.audio_port = _free_udp()
-        cfg.discovery_port = _free_udp()
+        # 四个端口都必须显式选空闲的：默认广播口可能被别的程序占用，
+        # 也可能落在 Windows 的 UDP 排除端口段里（Hyper-V/WSL 常见）。
+        used: set[int] = set()
+        while len(used) < 3:
+            used.add(_free_udp())
+        cfg.audio_port, cfg.discovery_port, cfg.broadcast_port = sorted(used)
         return cfg
 
     def test_free_ports_are_kept(self) -> None:
         cfg = self._cfg()
-        before = (cfg.web_port, cfg.audio_port, cfg.discovery_port)
+        before = (cfg.web_port, cfg.audio_port, cfg.discovery_port, cfg.broadcast_port)
         moved = ensure_ports(cfg, save=False)
         self.assertEqual(moved, {}, "空闲端口不该被改动")
-        self.assertEqual((cfg.web_port, cfg.audio_port, cfg.discovery_port), before)
+        self.assertEqual((cfg.web_port, cfg.audio_port, cfg.discovery_port, cfg.broadcast_port), before)
 
     def test_occupied_web_port_moves_to_a_free_pair(self) -> None:
         cfg = self._cfg()

@@ -1,4 +1,4 @@
-"""Audio Mixing command line interface.
+"""乐桥AUDIO MIXING command line interface.
 
     audiomixing devices                 list capture/playback devices
     audiomixing serve                   run the node + web control panel
@@ -74,7 +74,7 @@ def _short(text: str, width: int = 46) -> str:
 
 
 def _existing_instance(port: int) -> dict[str, Any] | None:
-    """Talk to an already-running Audio Mixing control panel on `port`, if any.
+    """Talk to an already-running 乐桥AUDIO MIXING control panel on `port`, if any.
 
     Double-clicking the exe twice is the single most confusing thing a user can do
     here: the second process cannot bind the ports, looks alive in Task Manager, and
@@ -151,7 +151,7 @@ def _restore_config(previous: str | None) -> None:
 # --------------------------------------------------------------------------
 
 def cmd_net(args: argparse.Namespace) -> int:
-    """Show this machine's LAN interfaces and what Audio Mixing can reach."""
+    """Show this machine's LAN interfaces and what 乐桥AUDIO MIXING can reach."""
     report = disc.lan_report(refresh_types=True)
     cfg = Config.load()
     if args.json:
@@ -159,7 +159,7 @@ def cmd_net(args: argparse.Namespace) -> int:
         return 0
     local = [i for i in report["interfaces"] if i["kind"] == "private"]
     public = [i for i in report["interfaces"] if i["kind"] != "private"]
-    print("Audio Mixing 只在局域网内工作（没有服务器、没有穿透、没有中继）")
+    print("乐桥AUDIO MIXING 只在局域网内工作（没有服务器、没有穿透、没有中继）")
     print("=" * 62)
     if not local:
         print("没有找到局域网接口：请确认已连接 Wi-Fi / 网线。")
@@ -173,7 +173,7 @@ def cmd_net(args: argparse.Namespace) -> int:
     if public:
         print()
         print("  注意：以下地址看起来不在局域网内（可能是 VPN / 虚拟网卡 / 公网），")
-        print("        Audio Mixing 不会向它们投射，也不会被它们投射：")
+        print("        乐桥AUDIO MIXING 不会向它们投射，也不会被它们投射：")
         for iface in public:
             print("       %s (%s)" % (iface["address"], iface["subnet"] or "未知网段"))
     print()
@@ -262,7 +262,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     running = _existing_instance(requested_web)
     if running is not None:
         node_info = running.get("node", {})
-        print("Audio Mixing 已经在这台电脑上运行了 —— 不需要再启动一个。")
+        print("乐桥AUDIO MIXING 已经在这台电脑上运行了 —— 不需要再启动一个。")
         print("  节点名称 : %s" % node_info.get("name"))
         print("  已运行   : %.0f 秒" % float(node_info.get("uptime_s") or 0))
         print("  发送/播放: %s / %s" % (running.get("totals", {}).get("active_senders", 0),
@@ -287,11 +287,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 0
 
     if _port_in_use(requested_web, "tcp"):
-        print("⚠ 端口 %d 被其它程序占用（不是 Audio Mixing）。改用其它端口启动。" % requested_web)
+        print("⚠ 端口 %d 被其它程序占用（不是 乐桥AUDIO MIXING）。改用其它端口启动。" % requested_web)
         print()
     if _port_in_use(requested_audio, "udp"):
         print("⚠ 音频端口 udp/%d 被其它程序占用 —— 这台机器将无法接收音频。" % requested_audio)
-        print("  请关闭占用它的程序后重启 Audio Mixing。")
+        print("  请关闭占用它的程序后重启 乐桥AUDIO MIXING。")
         print()
 
     # ★ 2026-11-01：exe serve 也支持保存端口后自动重启（源码运行会因未打包而跳过）。
@@ -332,7 +332,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     local_url = "http://127.0.0.1:%d" % port
     lan_urls = ["http://%s:%d" % (ip, port) for ip in lan_ips]
     print("=" * 70)
-    print(" Audio Mixing %s 已启动" % __version__)
+    print(" 乐桥AUDIO MIXING %s 已启动" % __version__)
     print("=" * 70)
     if lan_urls:
         print("  给『别的电脑/手机』用这个网址（复制到它的浏览器里打开）:")
@@ -376,7 +376,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     try:
         log_path = config_path().with_name("last-run.txt")
         log_path.write_text(
-            "Audio Mixing %s\n启动时间: %s\n给别的设备用: %s\n本机用: %s\n"
+            "乐桥AUDIO MIXING %s\n启动时间: %s\n给别的设备用: %s\n本机用: %s\n"
             % (
                 __version__,
                 time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -618,7 +618,7 @@ def cmd_peer(args: argparse.Namespace) -> int:
             print("需要 host")
             return 2
         if not disc.is_lan_address(args.host):
-            print("拒绝添加 %s：不是局域网地址（Audio Mixing 不做跨网穿透）。" % args.host)
+            print("拒绝添加 %s：不是局域网地址（乐桥AUDIO MIXING 不做跨网穿透）。" % args.host)
             return 2
         cfg.manual_peers = [p for p in cfg.manual_peers if p.get("host") != args.host]
         cfg.manual_peers.append({"host": args.host, "port": cfg.discovery_port, "audio_port": cfg.audio_port, "name": args.name or ""})
@@ -638,10 +638,10 @@ def cmd_peer(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------
 
 def cmd_send(args: argparse.Namespace) -> int:
-    """Capture this machine's audio and stream it to a remote Audio Mixing node."""
+    """Capture this machine's audio and stream it to a remote 乐桥AUDIO MIXING node."""
     if not disc.is_lan_address(args.host) and not args.allow_wan:
         print("拒绝发送到 %s：这不是局域网地址。" % args.host)
-        print("Audio Mixing 是局域网内工具（不做穿透/中继）。想强制发送请加 --allow-wan，")
+        print("乐桥AUDIO MIXING 是局域网内工具（不做穿透/中继）。想强制发送请加 --allow-wan，")
         print("但请确认这是你自己的网络，跨公网传输未加密。")
         return 2
     spec: dict[str, Any] = {"backend": args.backend or audio_base.default_backend_name()}
@@ -682,7 +682,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_play(args: argparse.Namespace) -> int:
-    """Receive Audio Mixing audio on this machine and play it to a chosen device."""
+    """Receive 乐桥AUDIO MIXING audio on this machine and play it to a chosen device."""
     import numpy as np  # noqa: F401  (only to fail fast if numpy is missing)
 
     from .audio.format import CHANNELS, SAMPLE_RATE
@@ -756,7 +756,7 @@ def _doctor_body(args: argparse.Namespace) -> int:
 
     failures: list[str] = []
     notes: list[str] = []
-    print("Audio Mixing %s 自检" % __version__)
+    print("乐桥AUDIO MIXING %s 自检" % __version__)
     print("=" * 62)
 
     # 1. backends ---------------------------------------------------------
@@ -1132,7 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:  # a packaged exe must not vanish without a trace
-        print("\n[Audio Mixing] 出错了: %s: %s" % (type(exc).__name__, exc))
+        print("\n[乐桥AUDIO MIXING] 出错了: %s: %s" % (type(exc).__name__, exc))
         import traceback
 
         traceback.print_exc()

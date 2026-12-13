@@ -498,6 +498,14 @@ class AudioMixingNode:
         self._loop_key = None
         self._local_note = ''
         self._out_meter = None
+        self._out_meter_lock = threading.RLock()
+        # ★ 2.47.3：蓝牙「常开」助手的心跳。有音频在走时刷新它，助手就不会
+        #   在 20 分钟到点时把正在听的 A2DP 连接断开重连（听感是一声爆鸣）。
+        self._bt_beat_at = 0.0
+        self._bt_capture_seen = {}
+        self._a2dp_meter = None
+        self._a2dp_meter_name = ""
+        self._a2dp_meter_lock = threading.RLock()
         self._silent_captures = {}
         self._local_logged = ''
         self._last_capture_switch = None
@@ -1073,6 +1081,7 @@ class AudioMixingNode:
         if self._out_meter is not None:
             self._out_meter.stop()
             self._out_meter = None
+        self._stop_a2dp_meter()
         self._restore_send_mute()
         self.sender.stop_all()
         for engine in list(self.sinks.values()):
@@ -3166,6 +3175,10 @@ class AudioMixingNode:
         self._send_peer_stats()
         self._track_dead_captures()
         self._recover_stalled_capture()
+        try:
+            self._touch_bt_audio_beat()
+        except Exception as exc:
+            self._note_once('蓝牙心跳刷新出错（已忽略）：%s' % exc)
         self._sample_quality()
         try:
             from . import bluetooth as _bt_refresh
@@ -6188,6 +6201,112 @@ class AudioMixingNode:
         except Exception as exc:
             self.note("多设备输出出错: %s" % exc)
 
+    def _a2dp_capture_name(self) -> str:
+        """蓝牙 A2DP SNK 采集端点名（手机把声音送进来的那一块）。
+
+        只按**设备类别/协议标签**认（名字含 A2DP + SNK），不写任何型号。
+        """
+        for item in self.devices:
+            if item.kind != audio_base.KIND_SOURCE:
+                continue
+            if str(item.kind_detail or "").lower() != "capture":
+                continue
+            low = str(item.name or "").lower()
+            if "a2dp" in low and "snk" in low:
+                return str(item.name or "")
+        return ""
+
+    def _ensure_a2dp_meter(self, name: str):
+        """给 A2DP 采集端点起一个峰值表（只读，不占用音频流）。"""
+        with self._a2dp_meter_lock:
+            if self._a2dp_meter is not None and self._a2dp_meter_name == name:
+                return self._a2dp_meter
+            old = self._a2dp_meter
+            self._a2dp_meter = None
+            self._a2dp_meter_name = ""
+            if old is not None:
+                try:
+                    old.stop()
+                except Exception:
+                    pass
+            try:
+                meter = _OutputLevelMeter({"backend": "wasapi", "device": name, "kind": "capture"})
+                meter.start()
+            except Exception:
+                return None
+            self._a2dp_meter = meter
+            self._a2dp_meter_name = name
+            return meter
+
+    def _stop_a2dp_meter(self) -> None:
+        with self._a2dp_meter_lock:
+            meter = self._a2dp_meter
+            self._a2dp_meter = None
+            self._a2dp_meter_name = ""
+        if meter is not None:
+            try:
+                meter.stop()
+            except Exception:
+                pass
+
+    def _touch_bt_audio_beat(self) -> None:
+        """有音频在走时刷新蓝牙「常开」助手的心跳。
+
+        ★ 2.47.3 真机（观察器 22:29:04 / 22:49:05 各一次）：常开助手原来
+          「Opened 满 20 分钟就断开重连」，正在听的蓝牙音频会被打断成一声
+          “磁~”爆鸣。助手现在只在心跳过期（10 分钟没有音频）时才回收连接。
+
+        ★ 2.47.4：心跳必须代表**手机那条 A2DP 链路**，不能用电脑输出电平代替。
+          否则电脑本地在放歌时心跳一直是新的，手机链路即使已经假死也不会被回收，
+          用户看到的就是“手机长时间不播、再播电脑没声”。
+          这里优先读 `麦克风 (<手机> A2DP SNK)` 采集端点自己的峰值表（实测可用，
+          只读 IAudioMeterInformation，不占用音频流）；只有找不到这块端点时，
+          才退回输出电平表 / 播放端 / 本机直通 / 采集块增长。
+        """
+        if not (getattr(self.config, "bt_always", None) or []):
+            self._stop_a2dp_meter()
+            return
+        now = time.monotonic()
+        if now - self._bt_beat_at < 2.0:
+            return
+        active = False
+        a2dp_name = self._a2dp_capture_name()
+        if a2dp_name:
+            meter = self._ensure_a2dp_meter(a2dp_name)
+            if meter is not None:
+                active = float(getattr(meter, "peak", 0.0) or 0.0) > 0.005
+            else:
+                a2dp_name = ""  # 打不开就退回旧信号，别让心跳永远不刷新
+        if not a2dp_name:
+            meter = self._out_meter
+            if meter is not None and float(getattr(meter, "peak", 0.0) or 0.0) > 0.005:
+                active = True
+            if not active:
+                for engine in self.sinks.values():
+                    if float(getattr(engine, "peak", 0.0) or 0.0) > 0.005:
+                        active = True
+                        break
+            if not active and self._loop is not None:
+                active = float(getattr(self._loop, "peak", 0.0) or 0.0) > 0.005
+            if not active:
+                try:
+                    for item in self.hub.stats():
+                        key = str(item.get("name") or "")
+                        blocks = int(item.get("blocks_read") or 0)
+                        if blocks > int(self._bt_capture_seen.get(key, 0)):
+                            active = True
+                        self._bt_capture_seen[key] = blocks
+                except Exception:
+                    pass
+        if not active:
+            return
+        try:
+            from . import bluetooth as _bt
+            _bt.touch_audio_beat()
+            self._bt_beat_at = now
+        except Exception:
+            pass
+
     def _local_loop_spec(self) -> tuple[Any, dict[str, Any], tuple]:
         """(source, sink spec, change key) for the local capture->render path."""
         channels, missing = self._live_channel_sources()
@@ -6626,6 +6745,43 @@ class AudioMixingNode:
             state["note"] = self._local_note
         return state
 
+    def _follow_output_meter_default(self) -> None:
+        """系统默认输出端点变了，就把电平表切到新的默认端点。
+
+        电平表只在 enable_output_meter() 时打开一次，绑定的是**端点**而不是名字。
+        用户把 Windows 默认输出从一块设备换到另一块后，旧表还读旧端点，界面就会
+        一直显示 0。这里只处理“播放设备跟随默认”的情况；用户明确指定了某块设备
+        时尊重用户选择，不自动切。
+        """
+        meter = self._out_meter
+        if meter is None:
+            return
+        configured = str(getattr(self.config, "sink_device", "") or "").strip().lower()
+        if configured not in ("", "default", "@default"):
+            return
+        try:
+            current = self._default_render_name() or ""
+        except Exception:
+            return
+        if not current or current == str(getattr(meter, "device", "") or ""):
+            return
+        with self._out_meter_lock:
+            meter = self._out_meter
+            if meter is None or current == str(getattr(meter, "device", "") or ""):
+                return
+            try:
+                meter.stop()
+            except Exception:
+                pass
+            replacement = _OutputLevelMeter({"backend": "wasapi", "device": current})
+            try:
+                replacement.start()
+            except Exception as exc:
+                self._out_meter = None
+                self._note_once("输出电平表跟随默认设备失败：%s" % exc)
+                return
+            self._out_meter = replacement
+
     def enable_output_meter(self) -> bool:
         """打开「当前输出设备电平直读」。返回是否真的开起来了。
 
@@ -6660,6 +6816,7 @@ class AudioMixingNode:
           * ``sink``  —— 我们自己开的播放端实际渲染的数据。
         三者都沉默时才是真的 0（本机确实没在出声），不会再像以前那样"明明在响却恒为 0"。
         """
+        self._follow_output_meter_default()
         candidates: list[tuple[str, float]] = []
         meter = self._out_meter
         if meter is not None:
