@@ -142,7 +142,7 @@ python tools/audiomixing_mcp.py --selftest       # self-test (Audio Mixing must 
 ```
 
 Code: audiomixing/mcp_server.py, tools/audiomixing_mcp.py.
-Docs: tools/audiomixing_mcp.README.md.
+Docs: `docs/开发与设计.md` §6.4 (Chinese).
 
 ## Building it yourself
 

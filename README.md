@@ -132,7 +132,7 @@ python tools/audiomixing_mcp.py --selftest       # 自检（需 Audio Mixing 正
 ```
 
 相关代码：audiomixing/mcp_server.py、tools/audiomixing_mcp.py，
-使用说明见 tools/audiomixing_mcp.README.md。
+详见 [docs/开发与设计.md](docs/开发与设计.md)「6.4 本机 MCP 工具层」。
 
 ## 怎么自己编译
 
