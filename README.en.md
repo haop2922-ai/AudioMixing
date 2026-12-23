@@ -165,7 +165,7 @@ If devices cannot find each other, check in this order:
   loss, clock drift, and the web listener's current tier and real bitrate;
 - The "Diagnostics" page downloads a zip bundle with logs, config, device list and
   network self-checks;
-- The "Report" page files a report (reuses the last diagnostic bundle within 60 s);
+- The "Report" page generates and copies diagnostic information locally (includes the diagnostic bundle; reuses the last one within 60 s);
 - Every fix is documented (location / cause / change / regression test) in
   [docs/BUG修复明细.md](docs/BUG修复明细.md) (Chinese).
 
