@@ -325,8 +325,14 @@ def from_float32_fmt(samples: Sequence[float], fmt: str) -> bytes:
     raise ValueError("unsupported output sample format %r" % (fmt,))
 
 
-def channel_map(samples: Sequence[float], src_ch: int, dst_ch: int) -> array:
-    """Cheap interleaved channel conversion (mono<->stereo by duplicate/average)."""
+def channel_map(samples: Sequence[float], src_ch: int, dst_ch: int, dst_mask: int = 0) -> array:
+    """Cheap interleaved channel conversion (mono<->stereo by duplicate/average).
+
+    ★ 2.52.9（用户："要符合市面上常见设备的适配"）：`dst_mask` 是 WASAPI 的
+    `dwChannelMask`。多声道端点（5.1/7.1/空间音频）的声道顺序按**扬声器位**
+    从低到高排，前左(bit0)/前右(bit1) 不一定永远在第 0/1 个位置。这里按 mask
+    找到 FL/FR 的真实下标，其余声道补 0 —— 而不是盲目前两个。
+    """
     if src_ch == dst_ch:
         return as_float_array(samples)
     out = array("f")
@@ -340,6 +346,32 @@ def channel_map(samples: Sequence[float], src_ch: int, dst_ch: int) -> array:
     if src_ch == 2 and dst_ch == 1:
         for i in range(n_frames):
             out.append((samples[2 * i] + samples[2 * i + 1]) * 0.5)
+        return out
+    # ★ 2.52.8（真机：「本机音质很棒，用户电脑上变音」）：输出端点是 8 声道的
+    #   蓝牙耳机（Windows Sonic / Atmos / LE Audio 会把设备暴露成 7.1）时，
+    #   旧逻辑把**右声道复制到中置/低音/环绕**。空间音频再把右声道铺满整个
+    #   声场，听感就是"变音/发空/有回声"。立体声送多声道只该占前左/前右，
+    #   其余声道必须是 0（静音），让系统自己做正确的上混/空间化。
+    if dst_ch > 2 and src_ch <= 2:
+        # 按 mask 找到前左/前右的真实下标（没有 mask 就按标准 0/1）。
+        left_pos, right_pos = 0, 1
+        if dst_mask > 0:
+            bits = [b for b in range(32) if dst_mask & (1 << b)]
+            if len(bits) >= dst_ch:
+                left_pos = bits.index(0) if 0 in bits[:dst_ch] else 0
+                right_pos = bits.index(1) if 1 in bits[:dst_ch] else 1
+                if right_pos == left_pos:
+                    right_pos = 1 if left_pos != 1 else 0
+        for i in range(n_frames):
+            frame = [0.0] * dst_ch
+            if src_ch == 1:
+                v = samples[i]
+                frame[left_pos] = v
+                frame[right_pos] = v
+            else:
+                frame[left_pos] = samples[2 * i]
+                frame[right_pos] = samples[2 * i + 1]
+            out.extend(frame)
         return out
     for f in range(n_frames):
         base = f * src_ch

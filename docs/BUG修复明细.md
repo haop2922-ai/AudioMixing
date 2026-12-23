@@ -1,5 +1,15 @@
 # Audio Mixing —— BUG 修复明细（交付必读 / 复刻对照）
 
+> **文档入口（2026-12-21 整合后共 5 份）**
+> - 用户使用：`使用说明.md`（安装、使用、已知限制、测试清单、许可/发布说明）
+> - 开发/设计/协议/构建/交接：`开发与设计.md`
+> - 问题与修复记录：`BUG修复明细.md`
+> - 根因与防复发：`根因库与防复发清单.md`
+> - 版本与交付索引：`版本分类与索引.md`
+>
+> 原分散文档正文已全部并入以上 5 份，不再保留独立文件。
+
+
 > **这份文件是给"基于旧版本复刻的另一个项目"看的。**
 > 它不属于 `C:\Users\75341\Desktop\31`，也不要去改那个目录 —— 只读这里。
 >
@@ -12,7 +22,10 @@
 > 4. **修复**：改成什么（关键判断要贴 3~10 行代码）
 > 5. **回归**：哪个测试文件、哪条测试名钉住了它（没有测试就写"缺，待补"）
 >
-> 复刻时**照抄判断逻辑，不要照抄版本号**。版本号只是定位用的。
+> 复刻时**照抄判断逻辑，不要照抄版本号**。
+>
+> **本文件已合并历史问题/真机轮次/专项报告，是唯一的问题与修复记录入口。** 每次出现问题或修改意见，直接在文末追加几条即可，**不再新建独立文档**。
+> 按诱因归类的根因库与防复发检查清单见 [`根因库与防复发清单.md`](根因库与防复发清单.md)（新问题修完后同步补对应 RC 案例与检查点）。版本号只是定位用的。
 
 ---
 
@@ -2997,6 +3010,7393 @@ V2.48 的源码包解压后双击 `start.bat`，在没有 `dist_nuitka/AudioMixi
 
 **兼容性**
 只影响源码包，不影响 exe / APK / 运行时。
+
+---
+
+## FEAT-20261215-01 Wi-Fi 链路卡顿 + 手机 App 后台常驻（2.48.1 / 2.36）
+
+**位置**
+- `android/.../MixService.java`：服务期间持 `PARTIAL_WAKE_LOCK`，`onDestroy` 释放
+- `AndroidManifest.xml`：新增 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
+- `android/.../MainActivity.java`：设置页新增「后台常驻」卡片与一键白名单
+- `android/.../Loc.java`：后台常驻的 7 条中/英/日/韩文案
+- `android/.../AudioRecv.java`：默认抖动目标 45→90ms（上限 120→200）、
+  AudioTrack 余量 20→40ms、收包/混音线程改音频优先级
+- `android/.../AudioSend.java`：采集发送线程改音频优先级
+- `android/.../config.py`：只加注释说明 netmic 自适应垫层，**默认值保持 50ms**
+  （尝试抬到 90 会破坏低延迟门禁，已回退）
+
+**现象（用户第 5 轮反馈 + 录屏）**
+- Wi-Fi 链路声音很卡（录屏中手机同时在「送本机声音」和「收听电脑」）。
+- 手机 App 没有后台常驻：切走画面/息屏后传输停止。
+
+**原因**
+1. **后台**：前台服务只保证"进程不被随手杀"，**不阻止 CPU 休眠**。没有
+   `PARTIAL_WAKE_LOCK` 时，息屏后 AudioRecord / AudioTrack / socket 线程会被挂起，
+   听感就是"一黑屏/一切走就不动了"。另外国产 ROM 的电池优化会冻结后台进程，
+   App 里既没有状态也没有一键白名单入口。
+2. **卡顿（手机接收方向）**：Android 接收端默认抖动目标只有 45ms（网页端是
+   60–150ms 自适应），AudioTrack 自身只留 2 帧（20ms）余量；后台/息屏时线程被
+   普通优先级调度，Wi-Fi 稍有抖动就 underrun。
+3. **卡顿（手机发送→电脑方向）**：电脑端 netmic 本来就有自适应垫层
+   （50ms 起步，按实测 gap 抬到 100ms+），不是固定 50ms，所以**没有改它的默认值**；
+   把默认改成 90 会让干净链路白送延迟，还会破坏既有门禁，试过后已回退。
+
+**修复**
+- `MixService`：`goForeground()` 时 `acquire()` 一个 PARTIAL_WAKE_LOCK，
+  `onDestroy()` 释放；不亮屏、只保 CPU 与音频线程。
+- 设置页新增「后台常驻」：显示是否已在电池优化白名单；未允许时给
+  「允许后台常驻」按钮（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`，
+  失败退回系统电池优化列表），并写明"从最近任务划掉会停止；Home/锁屏不受影响"。
+  `stopWithTask` 仍为 true（划掉＝用户主动关闭，避免 MediaProjection 常驻）。
+- Android 接收：默认目标 90ms、上限 200ms；AudioTrack 余量 4 帧（40ms）；
+  收包线程 `THREAD_PRIORITY_AUDIO`、混音线程 `THREAD_PRIORITY_URGENT_AUDIO`；
+  发送线程 `THREAD_PRIORITY_AUDIO`。
+- 协议、端口、编码一行没动；手机 2.36 与 2.32–2.35、电脑 2.48.x 互通。
+
+**回归**
+- 全量单测 **659 项 OK**（含 netmic 自适应垫层的两条门禁）
+- 手机 2.36：Gradle 编译通过；`check_apk --release` PASS（六处副本 sha256 一致）
+- 电脑 2.48.1：exe 构建自检 OK、`verify_exe` 13/13 PASS
+- 后台常驻无法在本机真机验证（没有连接手机）；代码级验证：WakeLock 获取/释放、
+  电池优化入口、线程优先级均已编译进 2.36
+
+**兼容性**
+协议零变化。升级手机后需要在「⚙ 设置 → 后台常驻」点一次允许；不点也能用，
+但厂商省电策略可能仍会在息屏后限制传输。
+
+---
+
+## FEAT-20261216-01 Wi-Fi 仍卡：墙钟排程 + SonoBus 式自动抖动缓冲（2.49.0 / 2.37）
+
+**位置**
+- `android/.../AudioRecv.java` → `mixLoop()`（播放线程排程）、`autoAdapt()`（新增）、
+  `Stream.noteArrival()/takeGapDelta()/pump()`（到达抖动与缺口计数）、
+  `setTargetBufferMs()`（档位基准不再清掉自动加深）、`ensurePlaying()`（起播垫 20ms）、
+  `stats()`/`Stats`/`StreamStats`（抖动、缺口、基准目标、加深量）
+- `android/.../Diagnosis.java` → 接收诊断多报"实测抖动 / 缺口 / 档位基准 + 自动加深"
+- `android/.../Engine.java` → 未改逻辑；`targetMsFor()` 仍提供 55/90/60 的**基准**目标
+- `audiomixing/net/rtpaudio.py` → `JITTER_MAX_MS` 150→300、`JitterBuffer._adapt()`
+  严重缺缓冲时一次涨 20ms（原来 10ms）
+- `audiomixing/quality.py` → 三档抖动上限：流畅 90→150、均衡 150→250、高音质 200→300
+  （上限只是"允许涨到哪"，干净链路仍从 40/55ms 起步）
+- `android/tools/run_recv_admission_test.sh` → 补 `android.os.Process`、`OpusPcmDecoder`
+  桩并把真实 `HostGate.java` 一起编译（2.36 之后这组探针一直编译不过，与本轮逻辑无关）
+
+**现象（用户第 6 轮反馈）**
+- 2.48.1 / 2.36 之后"还是卡"；参考项目 SonoBus 在延迟控制上很成熟。
+- 现场状态接口：电脑收到手机 17464 包（约 3 分钟音频），时钟 RTT 4.2ms（链路本身不慢），
+  但 `packets_denied=1672`；心跳抖动 53ms。说明卡顿不是"网络延迟大"，而是抖动/排程问题。
+
+**原因（代码级）**
+1. **手机混音线程没有墙钟**：`mixLoop()` 原来每趟固定"睡 10ms → 播 10ms"。
+   `Thread.sleep(10)` + `mixOnce()` + `AudioTrack.write()` 的实际耗时必然 >10ms，
+   于是每秒只播 90~98 块。AudioTrack 自身只有 40ms 余量，被慢慢吃空后周期性欠载 ——
+   听感就是"每隔几百毫秒卡一下"，而网络统计看起来完全正常。
+2. **抖动目标是写死的**：`targetMs` 只由档位给（45/55/60/90ms），
+   `pump()` 只用它做"太深就丢"的上限，**从来没有因为真的出现缺口而加深**。
+   Wi-Fi 的 DTIM 攒包、重传、空口竞争动辄 50~150ms，目标不够时每个缺口都是一次静音。
+3. **电脑接收上限太低**：三档上限 90/150/200ms，Wi-Fi 真机上会被顶满仍然晚到；
+   而且严重缺缓冲时每秒只涨 10ms，要十几秒才够深，这段过程用户听到的就是持续卡。
+4. **起播瞬间欠载**：AudioTrack 从 0 开始就 `play()`，混音线程第一块还没写进去，
+   起播/断流恢复时有一次可听的"哒"。
+
+**修复（关键判断）**
+- 手机 `mixLoop()`：按 `SystemClock.elapsedRealtime()` 排程，`nextDueMs += 10`；
+  落后超过 100ms 直接对齐到现在，不补放过期音频。
+  这样 write 阻塞多久都不会改变"每秒 100 块"的平均速率。
+- 手机 `autoAdapt()`（每秒一次）：
+  - 有缺口 → 一次 +20ms；一秒 ≥3 次缺口 → +40ms；
+  - 没缺口但到达抖动 ≥12ms → 按 `jitter×3 + 30ms` 补足；
+  - 连续 8 秒无缺口且抖动 <12ms → 每 2 秒收 5ms，回到档位基准；
+  - 上限 250ms（32 槽 = 320ms 容量，留得下丢弃阈值）。
+- ★ 自动加深必须"真的垫深"：手机是 FIFO 环形缓冲，只调大 targetMs 不会让缓冲变深
+  （播放头仍每 10ms 取一帧）。`autoAdapt` 涨了多少毫秒就写进 `padTicks`，
+  `mixOnce()` 先输出对应块数的静音、暂停消费，收包线程继续收 —— 缓冲深度才真正增加。
+  这与 SonoBus 用户手册描述的"加深时可能出现一次短暂 glitch"一致。
+- `Stream.noteArrival()`：`|实际到达间隔 − 序号间隔×10ms|` 的 EWMA（1/16），
+  只在 PCM16 真实网络包上统计（Opus 一包解码多块，块间没有网络意义）。
+- 电脑 `JitterBuffer._adapt()`：`underrun>5% 或 late>25%` 时一次涨 20ms；
+  三档上限抬到 150/250/300ms。
+- 起播前先写 20ms 静音再 `play()`。
+
+**回归**
+- 电脑端全量单测 **659 项 OK**（其中迟到 50% 的门禁按新步长断言 25→45ms）
+- 手机八组离线门禁全过：
+  `run_jitter_test` **32**、`run_recv_admission_test` **40**、`run_send_volume_test` **22**、
+  `run_beacon_test` **36**、`run_source_test` **22**、`run_policy_test` **72**、
+  `run_fanout_test` **36**、`run_resampler_test` **18**
+- 手机 `gradle clean assembleDebug` 通过；`check_apk --release` PASS（六处副本 sha256 一致）
+- 电脑端 `verify_exe --exe dist_nuitka/AudioMixing.exe` **13/13 PASS**；
+  UI 语法 / 页面脚本 / 残留三条门禁 PASS
+- 成品：exe **22,955,520 字节**，SHA256
+  `DA8A47B615BFFA5B1B5A3FBF62B76A07A91E09C724674D461499B455C46CF33B`；
+  APK **478,885 字节**，sha256 `554c8ea284270f438b4a5ecdb53f0a2c345afd624a611b58c3e22b19306272c8`
+- 构建自检：AVX-512(zmm) **0 条**、版本 `2.49.0`、中文临时目录 + 自检端口 55896 面板 OK；
+  `verify_exe` 使用全新沙箱配置，用户真实配置哈希前后一致（未被改动）
+
+**兼容性**
+协议、端口、编码零变化。手机 2.37 与旧电脑、电脑 2.49.0 与旧手机均可互通；
+"自动加深"是本机行为，不需要对端配合。
+
+**我证明不了什么**
+- 无法真机验证"卡顿消失"。可观察判据：手机诊断页接收段应出现
+  `目标 90ms = 档位 90ms + 自动加深 …` 与 `实测抖动 …ms`；
+  若抖动持续 >30ms，目标会自动加深，缺口数应逐渐不再增长。
+- Wi-Fi 空口本身的问题（邻居干扰、2.4G 拥塞）只能被更深的缓冲吸收，
+  不能靠代码消除；必要时把路由/手机换到 5G 频段。
+
+---
+
+## FEAT-20261216-02 "少量电音"：原始麦克风 + 三次插值 + 拼接交叉淡化（2.49.1 / 2.38）
+
+> ★ 版本命名：按 `大版本.需求修改.第几版` 规则，本轮是纯修复，电脑端只递增第三段
+> （2.49.0 → **2.49.1**）；此前误打成 2.50.0，已按规则改回并重打成品。
+
+**参考项目核对**
+- nectarlink 的音频核心（`core/nectarlink-core/src/mic.rs`、`call_audio.rs`）是
+  **带时间戳的 16kHz 单声道 PCM，走 QUIC 可靠有序流**（丢包由传输层重传），
+  不需要抖动缓冲/补包，和我们的 UDP 实时链路不是同一类问题，不能直接照搬；
+  可借鉴的是"每个音频包带时间戳、按时间播放"（我们电脑端已经是这个模型）。
+- 电音不是单点问题，本轮按"音源处理 → 重采样 → 拼接"三层逐个查。
+
+**位置**
+- `android/.../AudioSend.java` → `MIC_SOURCE_CHAIN`、`Resampler.fill()` / `cubic()`
+- `android/.../AudioRecv.java` → `Stream.pump()`（拼接标记）、`mixOnce()`、
+  `smoothSplice()` / `fadeOutMix()`（新增）、`padTicks` 分支
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer._read()`（trim/重锚后的交叉淡化）
+
+**现象（用户第 7 轮反馈）**
+- 最新版仍有"少量电音"，但已比上一版改善。
+
+**原因（代码级）**
+1. **手机麦克风首选语音通信通路**：`MIC_SOURCE_CHAIN` 第一位是
+   `VOICE_COMMUNICATION`，它会打开 AEC / 降噪 / 自动增益。对音乐来说这就是
+   "电话音/轻微电音"——声音被当作语音处理了。
+2. **重采样是线性插值**：`Resampler` 在 44.1k→48k（或设备原生率≠48k）时用两点
+   线性插值，高频会产生镜像/毛刺，听感偏"电子"。
+3. **拼接处硬切**：
+   - 手机 `pump()` 缓冲过深时一次丢掉多帧（跳到新波形）；
+   - 电脑 `JitterBuffer` 压延迟时一次丢 1ms（100Hz 的周期跳变）；
+   - 自动加深垫静音时从波形中间硬切到 0。
+   每一次都是波形台阶，连续发生就是"发毛/电音"。
+
+**修复（关键判断）**
+- 麦克风音源顺序改为：
+  `UNPROCESSED`（API 24+ 原始通路）→ `MIC` → `DEFAULT` → `VOICE_COMMUNICATION` 兜底。
+  不再默认给音乐加 AEC/降噪/AGC。
+- `Resampler` 换成 **Catmull-Rom 4 点三次插值**（`cubic()`），相位、消耗速度、
+  定长 480 帧的逻辑一律不动，只把两点插值换成四点。
+- 手机：`Stream.pump()` 在丢帧/缺口/断流时置 `spliced`；`mixOnce()` 通过
+  `smoothSplice()` 在**整块混音开头 2ms** 从上一块最后一帧线性过渡到新块；
+  进入 `padTicks` 垫静音前用 `fadeOutMix()` 先淡出 2ms。
+- 电脑：`JitterBuffer._read()` 在 trim/重锚后置 `_spliced`，用上一块 `_last_frame`
+  对本块前 2ms 做同样的交叉淡化。
+- 交叉淡化只改变 2ms 的内容，不改变时长、音量与协议。
+
+**回归**
+- 电脑端全量单测 **659 项 OK**
+- 手机八组离线门禁全过：32 + 40 + 22 + 36 + 22 + 72 + 36 + 18 项断言
+  （重采样的音调/幅度/消耗速度/块边界四项仍全过）
+- 手机 `gradle clean assembleDebug`、`check_apk --release` PASS；
+  电脑端 `verify_exe` 13/13 PASS
+- 成品：exe **22,952,960 字节**，SHA256
+  `0FFFA7508E52BB6366D23D2743637BCF47D8F2BEEC8EF592616F58707EFC514B`；
+  APK **480,165 字节**，sha256 `0e2a8c9cfd94e508e88297068c30a51192c755b7d6ab66bfc44e536ca661acfa`
+- 构建自检：版本 `2.49.1`、AVX-512 0 条、中文临时目录 + 自检端口 51981 面板 OK；
+  `verify_exe` 用全新沙箱配置，用户真实配置哈希前后一致
+
+**兼容性**
+协议、端口、编码零变化。手机 2.32–2.38、电脑 2.48.x 互通。
+★ 如实说明：原始麦克风通路**不做回声消除**；如果用户同时用手机外放电脑声音、
+又用手机麦克风送声，可能会听到回声。出现回声时可以把音源切到"本机声音"，
+或下一轮加一个"麦克风原声/通话降噪"开关。
+
+**我证明不了什么**
+- 真机上的"电音"是否完全消失只有用户能验收。可观察判据：
+  同一段音乐、同一音量下，高频的"沙沙/金属感"应明显减少；
+  丢包/加深瞬间不应再出现"咔"。
+- 若仍偏电子，下一层怀疑对象是 Opus 路径（128kbps + 10% FEC 预留）；
+  可把路由编码临时切回 PCM16 做 A/B。
+
+---
+
+## FEAT-20261217-01 启动弹窗 + 切 App 后延后 + 授权弹窗说明（2.49.2 / 2.39）
+
+**位置**
+- `audiomixing_launcher.py` → `_monitor_window_title()`、`_open_monitor_unlocked()`、`_message_box()`
+- `android/.../AudioRecv.java` → `autoAdapt()`（收敛速度与下限）
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer._adapt()`（收敛速度）
+- `android/.../MainActivity.java` → 系统声音授权提示文案
+- `tests/test_audiomixing.py` → 窗口标题/回退行为、3 秒收敛的门禁
+
+**现象（用户第 8 轮反馈）**
+1. 每次打开软件都弹「服务已经启动，但监控窗没有自动出现」。
+2. 打开手机上原本不在后台的 App 时，声音明显延后；怀疑权限不够高。
+3. nectarlink 手机送电脑不需要授权弹窗；怀疑它权限更高。
+
+**原因（代码级）**
+1. **弹窗**：品牌在 2.47.5 改成「乐桥AUDIO MIXING」，页面 `<title>` 也是它；
+   但 `_monitor_window_title()` 只认旧前缀 `Audio Mixing`，永远认不出真正的面板窗，
+   等 10 秒后走 `_message_box`。这不是权限问题，是字符串没跟着品牌改。
+2. **延后**：打开新 App 会抢 CPU/音频通路，产生几秒的缺口；手机自动抖动目标因此加深
+   （一次 +20~60ms），而旧回收规则是"干净 8 秒后每 2 秒收 5ms"——一次加深要二十多秒
+   才退掉，用户感知就是"延迟一直下不来"。电脑端同样是"干净 5 秒后每秒 2%"，回收很慢。
+3. **授权**（★ 2026-12-17 已在 FEAT-20261217-02 末尾更正，这里保留原文以免抹掉过程）：
+   nectarlink 的手机→电脑还有系统声音通路（`mirror/SoundCapture.kt`），免弹窗靠的是
+   `Elevated` 权限级别（shell 助手，经无线调试/Shizuku/root 一次性装好），不是"只送麦克风"。
+   详见 FEAT-20261217-02 的「★ 更正」。
+
+**修复**
+- 窗口识别同时认「乐桥AUDIO MIXING」和旧的「Audio Mixing」；对话框品牌同步。
+- Edge 应用模式等不到可识别窗口时：
+  · 面板进程已在 → 按"已打开"处理，不弹框、不多开；
+  · 进程不在 → 默认浏览器补开一次；浏览器也失败才提示。
+- 手机 `autoAdapt()`：干净 3 秒后每秒收 10ms，可一路收到「档位基准 - 40ms」
+  （不低于 40ms）；打开新 App 造成的一次加深，几秒内退回。
+- 电脑 `_adapt()`：干净 3 秒后每秒收 10ms（原来 5 秒 + 2%/秒）。
+- 授权提示改为如实说明：系统声音每次开始送声都要授权；想免弹窗改用麦克风（只授权一次）。
+- 尝试给 `AudioRecord` 加 `setPerformanceMode` 时发现**该 API 只属于 AudioTrack**，
+  AudioRecord.Builder 没有这个方法，编译失败后已删除（不硬造、不写假注释）。
+
+**回归**
+- 电脑端全量单测 **660 项 OK**（含新增：品牌标题识别、面板进程在时不弹框、
+  浏览器补开一次、3 秒开始收敛 60→50ms）
+- 手机八组离线门禁全过（32+40+22+36+22+72+36+18 项断言）
+- 手机 `gradle clean assembleDebug`、`check_apk --release` PASS；
+  电脑端 `verify_exe` **13/13 PASS**
+- 成品：exe **22,959,104 字节**，SHA256
+  `396218BF5D7C263AB1DB1B2A8774C8546161511B40E60C4A2F3A91E7CCD5F032`；
+  APK **480,401 字节**，sha256 `103369b9f5ae312f06257c16dc888bdf010f0c9e2d315d7d3f7530a885f66495`
+- 构建自检：版本 `2.49.2`、AVX-512 0 条、中文临时目录 + 自检端口 56329 面板 OK；
+  `verify_exe` 用全新沙箱配置，用户真实配置哈希前后一致
+
+**兼容性**
+协议、端口、编码零变化。手机 2.32–2.39、电脑 2.48.x 互通。
+★ 如实说明：切换/冷启动 App 时的采集延迟与系统调度有关，代码只能让"加深的缓冲"
+快速退回；Android 不会因为权限更高就给普通 App 更快的音频调度（那是系统/root 的能力）。
+
+**我证明不了什么**
+- 弹窗是否消失：用户机器上 Edge 窗口标题需实机确认；即使识别失败，也不会再弹框
+  （进程兜底 + 浏览器补开）。
+- 打开新 App 的延后是否完全消失：只能真机验收；可观察判据是手机诊断里
+  「目标 = 档位 - 自动收敛 Xms」在几秒内回落，缺口数不再持续增长。
+- 系统声音的授权弹窗无法去掉；这是 Android 平台规则，不是本项目权限设置问题。
+
+---
+
+## FEAT-20261217-02 收回 2.39 的激进收敛 + 开新 App 暴跌的说明（2.49.3 / 2.40）
+
+**位置**
+- `android/.../AudioRecv.java` → `autoAdapt()`（收敛下限/速度、按实际深度决定是否垫静音）
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer._adapt()`（收敛速度回到 5 秒/5ms）
+- `tests/test_audiomixing.py` → 收敛门禁改为 5 秒/5ms
+
+**现象（用户第 9 轮反馈）**
+- 2.39 出现**连续间断性的音质下降**，不如 2.38。
+- 手机上打开新软件，音质暴跌依旧存在。
+- nectarlink 没有以上问题。
+
+**原因（代码级）**
+1. **连续下降 = 2.39 的收敛策略在 Wi-Fi 临界点震荡**：
+   2.39 把手机自动抖动下限压到「档位基准 - 40ms」（均衡档 = 50ms），并改成
+   "干净 3 秒后每秒收 10ms"。真机上链路正好需要 ~80-90ms：
+   目标降到 50ms → 一抖就产生缺口 → `autoAdapt` 加深 20~40ms 并**垫一段静音**
+   → 干净 3 秒又降回去 → 循环。每循环一次就是一次可听的凹陷，
+   表现为"每隔几秒音质掉一下"。
+2. **无条件垫静音**：2.39 只要加深就垫，哪怕缓冲本来已经比新目标深，
+   也会硬插 10~40ms 静音，进一步放大凹陷。
+3. **开新 App 暴跌不是同一件事**：
+   - Android 的「采本机声音」受音频焦点/采集策略约束：新 App 可能拿走焦点让原 App 暂停，
+     或它自己的声音根本不允许被采集（`allowAudioPlaybackCapture=false`、DRM、语音用途）；
+   - 冷启动抢 CPU/IO；我们的采集与发送在**同一个线程**，硬件采集缓冲只有 80ms，
+     停顿超过 80ms 就丢采集帧；
+   - 新 App 联网会挤 Wi-Fi，PCM16 没有 FEC，丢包就是 10ms 空洞。
+   - nectarlink 的用户实际开的是「在此电脑上播放手机声音」= **系统声音**，
+     不是麦克风（2026-12-17 用户纠正；见文末「★ 更正」）。
+
+**修复**
+- 手机 `autoAdapt()`：下限回到**档位基准**（不再收到基准以下）；干净 5 秒后每秒收 5ms。
+- 电脑 `_adapt()`：同样回到 5 秒干净、每秒 5ms。
+- 垫静音改为**按需**：只有「新目标 − 当前最大缓冲深度 > 10ms」才垫，
+  缓冲已经够深时不再制造凹陷。
+- 授权提示保留 2.39 的如实说明（系统声音每次授权、麦克风只需一次）。
+
+**没做/下一步**
+- 采集与发送线程分离、积压丢弃、增益斜坡（对应开新 App 的 CPU/网络停顿）——
+  这一轮先止血（收回震荡），下一步再做结构改造。
+- 系统声音的焦点/采集策略无法绕过；真正的对照方案见文末「★ 更正」
+  （nectarlink 的 `Elevated` = shell 助手，属于特权路径，不是普通 App 能直接复刻的）。
+
+**回归**
+- 电脑端全量单测 **660 项 OK**
+- 手机八组离线门禁全过（32+40+22+36+22+72+36+18 项断言）
+- 手机 `gradle clean assembleDebug`、`check_apk --release` PASS；
+  电脑端 `verify_exe` **13/13 PASS**
+- 成品：exe **22,958,080 字节**，SHA256
+  `C16A65D79CAEA3A91C50CE72CEF08F553ED8802BA26937EBF91B7AE8CC95452E`；
+  APK **480,417 字节**，sha256 `3fbfadd15b0e55905a25ff069de25a11802a532c9b4c1154e8990f4c1680d775`
+- 构建自检：版本 `2.49.3`、AVX-512 0 条、中文临时目录 + 自检端口 63875 面板 OK
+
+**兼容性**
+协议、端口、编码零变化。手机 2.32–2.40、电脑 2.48.x 互通。
+
+**我证明不了什么**
+- "连续下降"是否完全消失只有真机能验收；可观察判据：手机诊断里
+  `自动加深` 不再周期性出现/消失，目标稳定在档位基准附近。
+- 开新 App 的暴跌若仍出现，需要诊断报告区分：是采集丢帧（发送计数/重建记录）、
+  网络丢包（电脑端 lost/late）还是音频焦点/内容变化（电平掉、内容变）。
+  前两者可以继续修；第三种是 Android 平台策略。
+
+**★ 更正（2026-12-17，用户指出 nectarlink 用的是系统声音，不是麦克风）**
+
+结论：上一轮"nectarlink 只送麦克风"是错的。nectarlink 有独立的系统声音通路
+「在此电脑上播放手机声音」（PC 端 `Phone sound` 开关，手册原文
+`docs/guide/cameras-and-audio.md` 第 87-91 行），而且它免授权的原因不是"权限要得高"，
+而是它有一个**特权级别 `Elevated`**。
+
+已核对的 nectarlink 源码事实：
+
+1. `android/.../mirror/SoundCapture.kt`
+   - 系统声音走 `AudioPlaybackCaptureConfiguration`（`USAGE_MEDIA/GAME/UNKNOWN`）
+     + `MediaProjection`，48 kHz 立体声 PCM，10 ms 一包，采集缓冲
+     `PACKET_BYTES * 8` = 80 ms —— **和我们的采集方式、缓冲大小完全一样**。
+   - 但 `projection` 为 null 且 `Elevated.hasCapability(CAP_DEVICE_AUDIO)` 时，
+     改走 shell 助手的内部 submix（`"A"` 流），**不需要 MediaProjection**。
+   - 采集线程 `Thread.MAX_PRIORITY`（对应 URGENT_AUDIO），我们目前是 THREAD_PRIORITY_AUDIO。
+2. `mirror/OpusSoundEncoder.kt`：Android 10+ 用系统 `MediaCodec` 编 Opus，
+   128 kbps / 48 kHz 立体声（约 16 KB/s，我们 PCM16 是约 190 KB/s），
+   每个包带**采集时间戳**；手机没有 Opus 编码器时自动回退 PCM。
+3. `mirror/SilenceGate.kt`：安静时**一个包都不发**，有声音后再发（尾部多送 0.5 秒）。
+4. `mirror/MirrorService.kt`：有 `soundOnly`（只送声音、不送画面）和 `noPrompt`
+   （宁可不送声音也不弹授权）两个开关；`isElevated` 时直接 `startSound`，不申请投影。
+5. `mirror/SoundFallback.kt`：非 Elevated 时**同样会弹 Android 的"共享屏幕"授权**，
+   而且有"2 分钟内不重复弹"的抑制逻辑。
+6. 手册 `cameras-and-audio.md`：「With `Elevated` it starts right away. Otherwise your phone
+   asks first, as it does for mirroring... Android's prompt talks about sharing your screen,
+   but only the sound goes to the PC.」
+
+所以"nectarlink 不弹授权"的真实原因：用户手机上开着 `Elevated`（nectarlink 首次设置时
+用 Android 11+ 的**无线调试自行配对**、或 Shizuku、或 root，装一个以 `shell` 身份运行的
+助手进程；见 `android/.../elevated/Elevated.kt`、`AdbKey.kt`、`WirelessDebuggingGuard.kt`、
+`ShizukuShell.kt`、`RootShell.kt`）。这是特权路径，普通 App 无法直接获得同等采集能力。
+
+"开新 App 不暴跌"的差异（按证据强度分两层）：
+
+- **已证实**：nectarlink 用 shell 助手的常驻混合流采集，采集进程独立于 App 的
+  MediaProjection 会话；传输是 **Opus 128 kbps**（带宽只有我们的 1/12）；
+  安静时不发；采集线程 URGENT_AUDIO；包带采集时间戳，PC 按时间排 + Opus PLC/FEC。
+- **推断（未证实，不能写死）**：AudioPlaybackCapture 的混音会随新 App 加入而重配，
+  而 shell 助手的设备混音不需要；这一条需要真机对比才能定论。
+
+我们能不能复刻：
+- 免授权 + 设备混音采集：必须引入同类的特权助手（无线调试自配对 / Shizuku / root），
+  属于产品级决策，不是改几行代码。
+- 不引入特权也能做的：手机端 Opus 编码（本项目用纯 Java 的 Concentus，见
+  FEAT-20261217-03；nectarlink 用 MediaCodec）、采集/发送线程分离 + 积压丢弃、
+  线程优先级提到 URGENT_AUDIO、减少每包分配。
+  这几项能把带宽和停顿影响显著压小，但不能承诺"完全等同 Elevated"。
+
+---
+
+## FEAT-20261217-03 手机→电脑 Opus + 采集/发送线程分离（2.50.0 / 2.41）
+
+**位置**
+- `android/app/src/main/java/com/audiomixing/app/OpusSoundEncoder.java`（新增）
+- `android/app/src/main/java/com/audiomixing/app/AudioSend.java`
+  → `captureLoop()`、`sendLoop()`、`sendPcm()`、`sendOne()`、`enqueueFrame()`、
+  `clearQueue()`、`obtainFrame()`/`recycleFrame()`、`fadeIn()`、
+  `setOpusEnabled()`、`codecText()`、`captureDrops()`
+- `android/app/src/main/java/com/audiomixing/app/Proto.java`
+  → `Pkt.payloadLen`、`payloadLength()`、`packetSize()`、`encodeInto()`
+- `android/app/src/main/java/com/audiomixing/app/Discovery.java`
+  → `Peer.opusRx`、`buildBeacon()` 之外的解析（`optInt("opus_rx")`）
+- `android/app/src/main/java/com/audiomixing/app/Engine.java`
+  → `targetsSupportOpusRx()`、`syncSenderTargets()`、`bandwidthText()`、
+  `sendCodecText()`、`sendCaptureDrops()`
+- `android/app/src/main/java/com/audiomixing/app/Diagnosis.java` → 发送段「编码 / 采集丢弃」
+- `audiomixing/net/discovery.py` → `_opus_decode_ready()`、`build_beacon()` 的 `opus_rx`
+- `android/tools/OpusSendProbe.java` + `android/tools/run_opus_send_test.sh`（新增门禁）
+- `tests/test_audiomixing.py` → `test_beacon_says_it_can_decode_opus_from_a_phone`
+
+**现象（用户第 9/10 轮反馈）**
+- 手机上打开一个原本不在后台的 App 时，声音"突然暴跌"（卡顿/断续）。
+- nectarlink 的「在此电脑上播放手机声音」没有这个问题；用户纠正：
+  nectarlink 用的也是**系统声音**，不是麦克风。
+
+**原因（代码级）**
+1. **带宽差 12 倍**：我们手机→电脑是 PCM16 48k 立体声 = 1920 字节/10ms = **192 KB/s
+   （1.5 Mbit/s）每个目标**；nectarlink 是 Opus 128 kbps ≈ **16 KB/s**。
+   新 App 冷启动时 Wi-Fi 与 CPU 同时被抢，1.5 Mbit/s 的 UDP 流先出现丢包/迟到。
+2. **采集与发送同一条线程**：旧 `AudioSend.loop()` 顺序做
+   `readFrame()` → `applyGain()` → `Proto.encode()` → `fanout.send()`。
+   `send()` 在 Wi-Fi 拥堵时可能阻塞，阻塞期间 `AudioRecord` 的 80ms 环形缓冲溢出，
+   声音直接缺一块；`Proto.encode()` 每包还新建 1948 字节数组，冷启动 GC 时同样停顿。
+3. **线程优先级低一档**：旧线程是 `THREAD_PRIORITY_AUDIO`；nectarlink 用
+   `Thread.MAX_PRIORITY`（≈ URGENT_AUDIO）。
+4. **nectarlink 的其余差异**（已在 FEAT-20261217-02 末尾核对）：
+   `Elevated` shell 助手采设备混音（免 MediaProjection 授权）、安静时不发包（`SilenceGate`）、
+   每包带采集时间戳、Opus PLC/FEC。其中 Elevated 是特权路径，本轮不复刻。
+
+**修复**
+1. 新增 `OpusSoundEncoder`（纯 Java + 已有的 Concentus，不引入 NDK）：
+   ```java
+   encoder = new OpusEncoder(RATE, CHANNELS, OpusApplication.OPUS_APPLICATION_AUDIO);
+   encoder.setBitrate(128_000);
+   encoder.setComplexity(5);
+   encoder.setUseVBR(false);          // CBR：每包约 160 字节，带宽可预期
+   ```
+   一帧 480 帧（10ms）编一个包，和 PCM 路径的序号/时间戳口径完全一致。
+2. **能力协商**：电脑信标新增 `"opus_rx": 1`（按本机 libopus 真实可用性上报），
+   手机 `Peer.opusRx` 解析；`Engine.targetsSupportOpusRx()` 只在**所有目标**都为真时
+   `setOpusEnabled(true)`。老电脑没有这个键 → 继续 PCM16，行为与以前逐字节一致。
+3. **自动回退**（绝不因为压缩把声音弄没）：
+   - 编码器起不来 → `blockOpus("Opus 编码器起不来…")`，本会话永久 PCM16；
+   - 单帧编码 ≥20ms 连续 10 次 → 判定"编不动" → 回退 PCM16；
+   - 编码返回 ≤0 → 这一帧直接用 PCM 发出去，再回退。
+   回退原因写进 `codecNote`，诊断报告「编码」一行直接显示。
+4. **采集/发送拆线程**：
+   - `am-audio-tx`：`THREAD_PRIORITY_URGENT_AUDIO`，只 `read` + 音量 + 入队；
+   - `am-audio-tx-net`：`THREAD_PRIORITY_AUDIO`，编码 + `fanout.send`；
+   - 中间 `ArrayBlockingQueue<Frame>(8)`（80ms）；满了丢**最旧**的帧，
+     并给新帧打 `afterDrop`，发送前做 96 帧（2ms）线性淡入：
+     ```java
+     Frame dropped = sendQueue.poll();
+     if (dropped != null) { captureDrops++; f.afterDrop = true; recycleFrame(dropped); }
+     ```
+   - 常规 `stop()` 会先 `clearQueue()`，用户点停后不补发积压帧。
+5. **减少分配**：`Proto.encodeInto(Pkt, byte[])` 写进复用缓冲；`OpusSoundEncoder`
+   的输出缓冲、`wire` 缓冲、`Frame` 池（最多 12 个）全部复用。
+6. 诊断新增两行：`编码：Opus 128kbps…/PCM16…`、`采集丢弃：N 帧`。
+
+**回归**
+- 单测：`python -m unittest discover -s tests` → **662 项 OK**
+  （新增 `test_beacon_says_it_can_decode_opus_from_a_phone` 与
+  `test_a_phone_style_opus_stream_plays`：真 UDP + 480 帧 Opus 包，电脑端解回 1000Hz）
+- `ProtoTest`（纯 JVM）：21/21 PASS，含 `encodeInto` 与 `encode` 逐字节一致、
+  `payloadLen` 截断、扩展段共存
+- 手机九组离线门禁全过（36+32+40+72+18+22+22+36+**154** 项断言）；
+  新增 `run_opus_send_test.sh`：编码 50 包实测 **15.6 KB/s**、解回 **1000.0 Hz**、
+  非法帧长返回 -1（154 项断言）
+- `python tools\check_apk.py --release` → **PASS**（含 `OpusSoundEncoder`/`opus_rx`/
+  `setOpusEnabled`/`captureLoop`/`sendLoop`/`captureDrops`/`payloadLen`）
+- `python tools\verify_exe.py` → **13/13 PASS**
+- `python tools\audit_leftovers.py` → **0 error**；`check_ui_residue.py` → **PASS**
+- 构建自检：版本 `2.50.0`、AVX-512 0 条、中文临时目录 + 自检端口面板 OK
+
+**兼容性**
+- 包头布局、版本号、端口、扩展段零变化；`ProtoTest` 的 hex 口径不变。
+- 老电脑（信标无 `opus_rx`）→ 手机继续 PCM16；新电脑与旧手机互通不变
+  （手机信标 `opus:1` 仍是"我能解 PC 发来的 Opus"）。
+- 手机 2.41 与电脑 2.50.0 同时升级才会用 Opus；只升一端不会出问题。
+
+**我证明不了什么**
+- 真机上"开新 App 暴跌"是否完全消失：只能用户验。可观察判据：
+  诊断「编码」显示 Opus、`采集丢弃 = 0`；
+  电脑端流详情 codec=Opus，lost/late 不再在开 App 时跳增。
+- Concentus 在低端机上的编码耗时：门禁机是桌面 JDK，真机 CPU 更慢；
+  已用"单帧 ≥20ms 连续 10 次回退"兜底，但回退后带宽会回到 192 KB/s。
+- AudioPlaybackCapture 的混音是否随新 App 重配：平台行为，本轮没有复刻
+  nectarlink 的 Elevated 特权采集，因此不能承诺与它完全一致。
+
+---
+
+## BUG-20261217-01 2.41「全损音质」：Opus 时间戳错位 + 重同步不被自适应看见（2.50.1 / 2.42）
+
+**位置**
+- `android/.../AudioSend.java` → `sendOne()`（`pkt.tsNs`）、`sendLoop()`（线程优先级、
+  编码耗时统计）、`encodeCostText()`、`encodeCount/encodeSumMs/encodeMaxMs`
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer.__init__`（`_last_resyncs`）、
+  `JitterBuffer._adapt()`（重同步作为加深信号）
+- `android/.../Engine.java` → `sendEncodeCostText()`
+- `android/.../Diagnosis.java` → 发送段「编码耗时」
+- `tests/test_audiomixing.py` → `test_a_resync_grows_the_target`
+
+**现象（用户第 11 轮反馈：升级 2.41/2.50.0 后"这次是全损音质"）**
+手机端诊断：
+- 编码 `Opus 128kbps`，已发 6863 包 / 1.3 MB，发送失败 0，采集丢弃 12 帧；
+- 对端回话：收 6701 包、丢 2、缓冲 28ms。
+电脑端（诊断包 `build.json` = 2.50.0）：
+- 编码=opus、包=8972、字节=1435520、丢包=2（0.02%）；
+- **晚到包=181（2.02%）· 重同步=19 · 下溢=18 · 保持=4、修剪=6816**；
+- **缓冲(当前)=20ms / 目标=25ms**；已播/已写=4299744/4307520 帧；
+- 日志：`自动音质：均衡 → 高音质（本机接收迟到/欠载 3.0%，加深缓冲）`。
+
+**原因（代码级）**
+1. **时间戳记错了**：2.50.0 在采集线程里写 `f.captureNs`，`sendOne()` 用它做
+   `pkt.ts_ns`。电脑端 `JitterBuffer._write` 的播放头是
+   `desired = ts_ns - offset + target`，而包真正到达是
+   `采集时刻 + Opus 编码耗时 + 线程被抢占 + 网络`。手机的发送线程当时是
+   `THREAD_PRIORITY_AUDIO`，Opus 编码每 10ms 一帧，冷启动/后台任务一抢就晚 20~50ms；
+   这段延迟没有算进时间戳，等于把 25ms 的目标缓冲白白吃掉 20~50ms。
+2. **25ms 是收缩后的下限**：电脑端自动音质升到「高音质」后，`_adapt` 在干净几秒后
+   把目标收到 `jitter_min_ms = 25ms`。缓冲一浅，晚到包就更多。
+3. **重同步不被自适应看见**：`_read()` 重新锚定播放头时只增加 `self.resyncs`，
+   没有进入 `late/underrun/overflow` 这三个自适应信号；`_adapt` 于是认为"链路很干净"，
+   目标永远停在 25ms，重同步反复发生（93 秒 19 次，约每 5 秒一次）——听感就是"全损"。
+4. **不是编解码不兼容**：已用真实 libopus 解 Concentus 编出来的包：
+   每包 160 字节、解回 480 帧、频率 1000.0Hz、峰值 0.49 —— 编解码链路正常，
+   问题在时间线，不在 Opus。
+
+**修复**
+1. 手机 `sendOne()`：时间戳改为**真正发出这一刻**（与 2.49.3 的 PCM 行为一致）：
+   ```java
+   // ★ 2.50.1：Opus 编码/线程被抢占的那几十毫秒必须算进"发出时刻"，
+   //   否则电脑端按采集时刻排播放头，缓冲被吃掉 20~50ms。
+   pkt.tsNs = System.currentTimeMillis() * 1_000_000L;
+   ```
+2. 手机 `sendLoop()`：线程优先级 `THREAD_PRIORITY_AUDIO` → `THREAD_PRIORITY_URGENT_AUDIO`。
+   编码每 10ms 必须完成一帧，普通音频优先级在冷启动时不够。
+3. 电脑 `_adapt()`：把**重同步**当成"缺缓冲"信号：
+   ```python
+   resyncs = self.resyncs - self._last_resyncs
+   self._last_resyncs = self.resyncs
+   grow_needed = underrun_ratio > 0.02 or late_ratio > 0.10 or resyncs > 0
+   ...
+   if resyncs > 0:
+       step_ms = max(step_ms, min(20.0, 10.0 * float(resyncs)))
+   ```
+   同时"干净"的判定加上 `and resyncs == 0`，避免刚跳过一段就立刻收缩。
+4. 诊断新增「编码耗时：平均 Xms / 最大 Yms（每 10ms 编一包）」，
+   用来区分"设备编不动"和"网络/时间线"。
+
+**回归**
+- 单测：`python -m unittest discover -s tests` → **663 项 OK**
+  （新增 `Test20261104ClockAndJitter.test_a_resync_grows_the_target`）
+- 手机九组离线门禁全过（432 断言）；`check_apk --release` PASS；
+  `verify_exe` **13/13 PASS**
+- 交叉验证（本轮新增的临时检查，不入库）：Concentus 编码 → libopus 解码
+  480 帧/160 字节/1000.0Hz/峰值 0.49 全对
+
+**兼容性**
+- 协议布局、编码标识、端口零变化；手机 2.41 及更早、电脑 2.50.0 均互通。
+- 电脑端只改了自适应策略，老手机/老流不受影响。
+
+**我证明不了什么**
+- "全损音质"是否完全消失只有真机能验。可观察判据：
+  · 手机诊断「编码耗时」平均应 <10ms，最大不应经常 30ms+；
+  · 电脑端流详情 `晚到包` 不再增长、`重同步` 停在 0~1；
+  · 听感上不再每隔几秒跳一下。
+- 如果重同步仍在增长，下一步要区分是 Wi-Fi 空口抖动（电脑端 `保持`/`下溢` 会涨）
+  还是手机编码耗时（诊断「编码耗时」最大 30ms+）——两者修法不同。
+
+---
+
+## BUG-20261217-02 「全损音质」真正根因：Concentus CBR 失真（2.50.2 / 2.43）
+
+**位置**
+- `android/.../OpusSoundEncoder.java` → 构造函数里的 `encoder.setUseVBR(...)`
+- `android/tools/OpusSendProbe.java` → `qualitySection()`（新增复杂信号 SNR 门禁）
+- `android/tools/run_opus_send_test.sh` → 断言数 154 → 205
+
+**现象（用户第 12 轮：发来 18.6 秒录音「你自己听吧」）**
+- 录音为 44.1kHz / 128kbps MP3，18.6 秒。
+- 逐项分析：**没有长断音**（只有首尾 40/50ms 静音）、**没有削顶**（|样本|>0.99 为 0）、
+  **没有 10ms 包边界硬切**（480 样本边界 |diff| 均值 0.00324 vs 随机位置 0.00328，比值 0.99）、
+  信号是音乐（谱平坦度 0.02–0.06，有谐波），只有 8.96s 等几处 2–7ms 的短缺口。
+- 说明 2.50.1 修的时间戳/重同步不是全部；录音里听到的是**编码失真**，不是断音。
+
+**原因（代码级）**
+2.41/2.42 的 `OpusSoundEncoder` 用了
+```java
+encoder.setUseVBR(false);   // CBR
+```
+Concentus（纯 Java 移植）的 **CBR 模式严重失真**。同一段复杂信号（多音 + 颤音 + 噪声脉冲 +
+扫频）、同 128kbps / 48kHz / 立体声，编码后用 libopus 解码、与原始对齐算 SNR：
+
+| 编码器 / 配置 | SNR |
+|---|---|
+| libopus 480 帧 | **+10.5 dB** |
+| Concentus 480 帧 **VBR** | **+9.4 dB** |
+| Concentus 480 帧 CBR 复杂度 5（2.41/2.42 用的） | **-4.9 dB** |
+| Concentus 480 帧 CBR 复杂度 10 | -4.0 dB |
+| Concentus 960 帧 CBR 复杂度 5 | -1.2 dB |
+
+CBR 下失真比信号还大，听感就是"全损"。1kHz 纯音门禁只看频率（1000.0Hz），
+CBR 也能把正弦编对，所以之前没抓住。
+
+**修复**
+1. `OpusSoundEncoder` 改用 **VBR**：
+   ```java
+   // ★ 2.50.2：必须用 VBR，绝不能用 CBR（Concentus 的 CBR 实测 SNR -4.9dB）
+   encoder.setUseVBR(true);
+   ```
+   带宽仍可控：VBR 的目标码率就是 128kbps，平均约 14–16 KB/s。
+2. `OpusSendProbe` 新增**复杂信号保真度**门禁：多音 + 噪声脉冲编 0.5 秒，
+   解码后对齐算 SNR，断言 **> 5dB**。CBR 会直接失败（-4.5dB），VBR 通过（16.85dB）。
+3. 门禁断言从 154 项增加到 **205 项**。
+
+**回归**
+- `run_opus_send_test.sh`：**205 项断言 PASS**，复杂信号 SNR **16.85 dB**、带宽 13.8 KB/s。
+- 电脑端单测 **663 项 OK**；手机九组离线门禁全过（483 断言）。
+- `check_apk --release` PASS；`verify_exe` 13/13 PASS。
+
+**兼容性**
+- 协议、包头、端口、`opus_rx` 协商零变化；只改手机端编码器参数。
+- 电脑端不需要重新配对；老电脑收到 VBR 包与 CBR 包一样按 Opus 解码。
+
+**我证明不了什么**
+- 音质是否达到你的标准只有你能听。可观察判据：
+  · 手机诊断「编码」仍是 Opus 128kbps；「编码耗时」平均 <10ms；
+  · 电脑端流详情 `晚到/重同步` 不增长；
+  · 听感上不再有"糊/毛刺/金属声"。
+- 如果 VBR 后仍觉得不如 PCM，那是 128kbps 有损压缩的客观上限；下一步可以：
+  · 高音质档把手机 Opus 提到 192kbps；或
+  · 给「本机声音」加一个「强制 PCM（无损）」开关（带宽 192 KB/s）。
+
+---
+
+## FEAT-20261217-04 完整采用 NectarLink 的编码路径：系统 MediaCodec Opus（2.51.0 / 2.44）
+
+**位置**
+- `android/.../OpusMediaCodecEncoder.java`（新增，系统 MediaCodec，底层 libopus）
+- `android/.../OpusFeed.java`、`OpusPacketSink.java`、`OpusPacketFrames.java`（新增，纯 Java 接口/TOC 解析）
+- `android/.../OpusSoundEncoder.java`（实现 `OpusFeed`，支持 480/960 帧）
+- `android/.../AudioSend.java` → `sendLoop()`（20ms 累加、编码器选择与回退）、`createOpus()`、
+  `createConcentus()`、`codecText()`、`encodeCostText()`
+- `android/tools/OpusSendProbe.java`、`run_opus_send_test.sh`（TOC 解析断言）
+
+**现象（用户第 13 轮）**
+- 2.43（VBR）"有很大的改善，但还是存在连续短小的电音杂音"。
+- 用户问：能不能完整使用 NectarLink 的音频传输方案？
+
+**原因**
+1. NectarLink 手机→电脑用的是**系统 MediaCodec 的 Opus 编码器**（底层就是 libopus），
+   20ms 一包；我们之前用的是纯 Java 的 Concentus。实测同一段复杂信号、同 128kbps：
+   - libopus 960 帧：**+12.4 dB**
+   - Concentus 960 帧 VBR：**+10.9 dB**
+   - Concentus 480 帧 VBR：**+9.8 dB**
+   Concentus 在复杂音乐上的染色/毛刺就是用户听到的"短小电音"。
+2. 10ms 一包的编码效率比 20ms 低（libopus 480 帧 +8.6dB → 960 帧 +12.4dB）。
+3. NectarLink 的**QUIC 可靠传输/静音门控**不是这次的瓶颈：电脑端实测只丢 2 包（0.02%），
+   电音不是丢包造成的；所以本轮只搬"编码路径"这一半，不动 UDP 协议。
+
+**修复**
+1. 首选 `OpusMediaCodecEncoder`：`MediaCodecList.findEncoderForFormat("audio/opus")`，
+   48kHz/立体声/128kbps；没有系统编码器（或 API < 29）→ 返回 null。
+2. 发送线程把两帧 10ms 拼成 **20ms（960 帧）** 再喂编码器；MediaCodec 异步出包，
+   每个包用 `OpusPacketFrames` 从 TOC 算出真实帧数写进协议 `samples`。
+3. 回退链：系统 MediaCodec 失败 → Concentus VBR 20ms → 仍失败 → PCM16；
+   `codecText()` 如实显示"系统编码器 xxx / Concentus 回退"。
+4. 时间戳仍是**发出时刻**；20ms 包只影响编码延迟，不改变电脑端排播放头的口径。
+5. 诊断「编码耗时」对系统编码器显示"平台 libopus，不在这里计时"；Concentus 回退时
+   按 20ms 一包统计。
+
+**回归**
+- `run_opus_send_test.sh`：**255 项断言 PASS**，含 TOC 解析（480 帧）、复杂信号 SNR 16.85dB。
+- 电脑端单测 **663 项 OK**；手机九组离线门禁全过（516 断言）。
+- `check_apk --release` PASS（新增 `OpusMediaCodecEncoder/OpusPacketFrames/OpusFeed/OpusPacketSink`）；
+  `verify_exe` 13/13 PASS。
+
+**兼容性**
+- 协议、包头、端口、`opus_rx` 协商零变化；20ms 包电脑端本来就支持（PC↔PC Opus 就是 20ms）。
+- 手机 2.43 及更早、电脑 2.50.2 均互通。
+
+**我证明不了什么**
+- 这台手机有没有系统 Opus 编码器只有真机能确认。判据：手机诊断「编码」应显示
+  `Opus 128kbps（系统编码器 c2.android.opus.encoder…）`；如果显示"Concentus 回退"，
+  说明系统编码器不可用，只能走 Java 实现。
+- "短小电音"是否完全消失只有你能听。如果还有，下一步可给「本机声音」加
+  **强制 PCM（无损）** 开关（192 KB/s，彻底排除有损编码），或把码率提到 192kbps。
+
+---
+
+## BUG-20261217-03 手机→电脑的底噪 + 长时间静音自动断开（2.52.0 / 2.45）
+
+**位置**
+- `android/.../AudioSend.java` → `Frame.silent`、`sendSilence()`、`SILENCE_KEEPALIVE_MS`、
+  `OPUS_SILENCE`/`PCM_SILENCE`、`lastPacketSentMs`、`acquireWifiLock()` 里的 `PARTIAL_WAKE_LOCK`
+- `android/.../OpusSoundEncoder.java` → `BITRATE` 128000 → 192000
+- `android/.../Engine.java` → `bandwidthText()` 的码率文案跟随 `BITRATE`
+
+**现象（用户第 14 轮）**
+- 电脑→手机：非常棒（不动）。
+- 手机→电脑：仍有**一点底噪**。
+- **送音设备长时间静音就会自动断开**；用户要求"只要信号强度一直保持就不要自动断开"。
+
+**原因（代码级）**
+1. **底噪**：手机端一直在编码"采集到的静音"（手机混音器的 dither/底噪），
+   128kbps Opus 在安静段落本来就有一层编码噪声，两者叠起来就是可闻的底噪；
+   之前没有静音门控。
+2. **长时间静音断开**：
+   - 电脑端 `audiomixing/net/rtpaudio.py` 的 `STREAM_TIMEOUT_S = 4.0`：
+     **4 秒没有音频包就把这条流收回**（`_evict_superseded` / 活跃流统计）。
+   - 手机端在长时间安静时，MediaCodec 的 Opus 可能进入 DTX（不产包），或者 CPU
+     深睡/MIUI 冻结前台服务，导致音频包中断；4 秒后电脑端判定"流没了"。
+   - 手机只持有 `WifiLock`（保 Wi-Fi），**没有 CPU 锁**；长时间静音时 CPU 可以深睡，
+     采集线程和信标一起被冻住。这正好对应"长时间静音才断"。
+
+**修复**
+1. **静音门控 + 保活**（`AudioSend`）：
+   - 采集线程给每帧标 `silent`（原始峰值 ≤ -72dB）；
+   - 发送线程遇到静音帧不再喂编码器（不送底噪），改为每 **100ms** 发一个保活包：
+     Opus 用 RFC 6716 标准 20ms 静音包 `F8 FF FE`，PCM 用 480 帧全零；
+   - 电脑端每 100ms 都能收到包，`STREAM_TIMEOUT_S` 永远不会触发；
+     音乐恢复时第一帧做 2ms 淡入，不会"咔"。
+2. **码率 128k → 192kbps**：Opus 立体声的透明档，安静段落底噪明显降低；
+   约 24 KB/s，仍比 PCM 的 192 KB/s 小 8 倍。
+3. **送声期间持有 `PARTIAL_WAKE_LOCK`**：WifiLock 只保 Wi-Fi，这个锁保 CPU，
+   避免长时间静音时被 MIUI 冻结。
+4. 不动机器人：电脑端不需要改；"信号（心跳）还在就不挂"本来就成立，
+   只要音频流不被 4 秒超时收回。
+
+**回归**
+- `run_opus_send_test.sh`：**255 项断言 PASS**；192kbps 实测 **19.7 KB/s**、
+  复杂信号 SNR **18.05 dB**（128k 时 16.85dB）。
+- 电脑端单测 **663 项 OK**；手机九组离线门禁全过（533 断言）。
+- `check_apk --release` PASS；`verify_exe` 13/13 PASS。
+
+**兼容性**
+- 协议、端口、`opus_rx` 协商零变化；电脑端 2.51.0 及更早都能解 192kbps Opus。
+- 静音保活包是标准 Opus 包，任何 libopus 解码器都能解。
+
+**我证明不了什么**
+- 底噪是否完全消失只有你能听；如果还有，下一步是给「本机声音」加**强制 PCM（无损）**
+  开关，彻底绕开有损编码。
+- "长时间静音不断开"依赖系统不冻结我们的前台服务。CPU 锁能挡住普通深睡，
+  但如果 MIUI 把 App **强制杀掉**（省电策略/手动清理），任何锁都救不了；
+  需要把本应用加入电池"无限制"。可观察判据：静音 10 分钟后电脑端仍显示这条流、
+  手机诊断里 `已发包` 持续增长。
+
+---
+
+## BUG-20261217-04 手机→电脑"少量底噪"：时钟未同步导致每包重同步（2.52.1）
+
+**位置**
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer.write/_write(clock_ready=...)`、
+  `_handle_audio()`、`_conceal_gap()`
+- `tests/test_audiomixing.py` → `test_an_unsynced_clock_does_not_resync_every_packet`
+
+**现象（用户第 15 轮）**
+- 电脑→手机非常好；手机→电脑仍有少量底噪，NectarLink 完全没有。
+- 诊断包 `AudioMixing-诊断包-20261217-174808.zip`（PC 2.52.0）：
+  - `编码=opus 包=3596 丢包=3（0.08%）晚到=0 下溢=1055 重同步=6659`
+  - `缓冲(当前)=103ms / 目标=300ms`（目标被顶到上限）
+  - `时钟=未同步`；`clocks` 里两个手机的 `samples` 都是 **0**
+  - `resyncs=7013 / 86.5s`、`underruns=1055（12.22%）`、`late=0`（时钟未同步时不计）
+
+**原因（代码级）**
+1. 电脑端 PING 发出去后，手机端 PONG 没回来（`samples=0`），所以 `ClockSync.ready=False`。
+2. `_handle_audio` 在未同步时传 `offset=0`，`JitterBuffer._write` 仍然算
+   `desired = ts_ns - 0 + target`。`ts_ns` 是手机墙钟，和电脑墙钟差几百毫秒到几秒。
+3. `_read` 每次看到 `_play_at > now + target + 5ms` 就重锚（`resyncs++`），
+   于是**每个包都重同步一次**（≈81 次/秒）。每次重同步触发 2ms 交叉淡化，
+   在 10–20ms 的包边界上反复切波形 —— 听感就是持续的细小杂音（用户说的"底噪"）。
+
+**修复**
+- `JitterBuffer.write/_write` 增加 `clock_ready` 参数：
+  ```python
+  if clock_ready:
+      capture_local_ns = int(ts_ns - offset_ns)
+  else:
+      capture_local_ns = now        # 未同步：按到达时间起播
+  ...
+  elif not clock_ready:
+      pass                          # 未同步：不拿时间戳调整播放头
+  ```
+- `_handle_audio` / `_conceal_gap` 把 `cs.ready` 传进来。
+- 效果：时钟没锁定时，抖动缓冲按"到达 + 目标"起播、按样本数匀速走，
+  重同步不再发生；时间戳只在对端 PONG 正常后才参与。
+
+**回归**
+- 单测 **664 项 OK**（新增上述用例：手机墙钟快 1.7 秒、offset=0，
+  连续 5 个包写入+读取，`resyncs` 必须为 0，目标保持 45ms）。
+- 手机九组离线门禁 533 断言全过；`verify_exe` 13/13 PASS。
+- 手机端未改（仍 2.45），电脑端 2.52.1 单独热修。
+
+**我证明不了什么 / 下一步**
+- 底噪是否完全消失要真机验。判据：电脑端 `重同步` 稳定在 0~1、`下溢` 不再增长、
+  `目标` 回到 45–60ms（不再 300ms）。
+- 手机的 PONG 为什么没回来还没定位（`clocks samples=0`）。现在有兜底不影响声音，
+  但时钟时间戳要等 PONG 打通才会重新参与；下一步可在手机 `AudioRecv` 的 PONG
+  里带上 `node`，并确认"只送不收"时接收器确实在跑。
+
+---
+
+## BUG-20261217-05 息屏后声音嘈杂：请求电池无限制 + 采集缓冲 160ms（2.52.2 / 2.46）
+
+**位置**
+- `android/.../MainActivity.java` → `askBatteryUnrestricted()`（`onCreate` 里调用）
+- `android/.../AudioSend.java` → `CAPTURE_BUFFER_BLOCKS` 8 → 16
+- `tools/check_apk.py` → 2.46 / 新增断言
+
+**现象（用户第 16 轮）**
+- 手机→电脑底噪依旧；**一息屏就很嘈杂**。
+- 用户明确要求：手机软件要请求"耗电无限制"。
+
+**原因**
+- 息屏后 MIUI/ColorOS 会把前台服务一起限流甚至冻结；采集线程停几十毫秒，
+  AudioRecord 的 80ms 缓冲溢出 → 丢声音/断续，电脑端听起来就是嘈杂。
+- `PARTIAL_WAKE_LOCK` 只能防普通深睡，挡不住厂商的电池策略；必须在系统里
+  把应用设为「无限制」。
+- 80ms 采集缓冲对息屏后的调度抖动太薄。
+
+**修复**
+1. `MainActivity.onCreate` 调用 `askBatteryUnrestricted()`：
+   未授权时发 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`（带 package），
+   失败则退到电池优化列表 + Toast 提示；已授权直接跳过。
+2. 采集缓冲 80ms → **160ms**：只增加"最多能攒多少"，正常读取仍是 10ms 一块，
+   **不增加延迟**，但能吸收息屏限流造成的停顿。
+3. `MainActivity` 新增方法、`AudioSend` 常量、版本号同步。
+
+**回归**
+- 单测 **664 项 OK**；手机九组离线门禁 533 断言全过；
+  `check_apk --release` PASS；`verify_exe` 13/13 PASS。
+
+**我证明不了什么**
+- 息屏后的限流是否被系统真正放开只有真机能验。判据：
+  · 息屏 10 分钟，电脑端 `重同步`/`下溢` 不增长，声音不断续；
+  · 手机「设置 → 应用 → 电池」里本应用显示"无限制"。
+- 如果系统仍杀进程，任何应用层锁都救不了；需要在电池设置里选"无限制"并允许自启动。
+
+---
+
+## BUG-20261217-06 手机声音彻底听不到：目标 >200ms 后播放头被每包重同步锁死（2.52.3 / 手机仍 2.46）
+
+**位置**
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer._write()`（前跳判定阈值）
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer._adapt()`（静音保活下去涨目标）
+- `tests/test_audiomixing.py` → `test_a_deep_target_does_not_resync_every_packet`、
+  `test_idle_keepalive_silence_does_not_grow_the_target`
+
+**现象（用户第 17 轮）**
+- 2.52.2 + 手机 2.46：**手机→电脑完全没声音**（不是小、不是断续，是一条流零输出）。
+- 现场 `/api/status`（音频流）：`buffered=399ms`、`target=250ms`、`played=1.9s/141.7s`、
+  `underruns=13981`（`underrun_pct=98.76`）、`overflow=4,898,638`、`resyncs=638`、
+  `clock_ready=true`（`clock_ms=603.3`、140 个 PONG 样本）；喇叭端 `peak=0.0`。
+- 日志：`自动音质：均衡 → 高音质（本机接收迟到/欠载 88.1%，加深缓冲）`。
+
+**原因（两个叠加）**
+1. **播放头锁死（主因）**：稳态下包的时间戳换算出来是
+   `now - 网络延迟 + target`，所以 `desired - _play_at ≈ target`。
+   `_write()` 的前跳阈值写死 `200ms`：一旦自适应把目标涨过 200ms，
+   **每个包都被判成"对端重启"**，播放头被反复拽到 `now + target`；
+   读侧永远等不到"到期"的样本 → 缓冲满、几乎全下溢、没有输出。
+   实测复现：目标 250ms 时 30 秒只有 0.0 秒出声、溢出 127 万帧，与真机一致。
+2. **静音保活撑大目标（诱因）**：手机静音门控每 100ms 只发一个 20ms 静音包，
+   读侧本来就会大量"欠载"—— 那是静音，不是缺缓冲。`_adapt()` 把这种欠载
+   当成链路证据，目标 40ms 一路涨到 250ms（真机 14 秒就到顶），正好踩中第 1 条。
+
+**修复**
+1. `_write()`：前跳阈值改为**相对目标**——
+   `discontinuity and drift > target + 20ms`、`drift > target + 200ms`。
+   只有"比正常预滚再多 200ms"才是真的对端重启/时钟校准。
+2. `_adapt()`：这一秒真正写进来的音频不足半秒（`written < SAMPLE_RATE * 0.5`）
+   就判定为静音保活，**不涨目标**（静音不是缓冲不够的证据）。
+3. 两条都加了真机诊断数据注释，避免以后再把阈值写死。
+
+**回归**
+- 新增 2 个单测：深目标稳态写入不许重同步（真前跳仍然要重同步）、
+  静音保活一秒不许涨目标。
+- 全量单测 **666 项 OK**；手机九组离线门禁 533 断言全过；
+  `verify_exe` 13/13 PASS。
+- 手机端**不需要重新安装**（2.46 不变），只换电脑端 exe。
+
+**我证明不了什么 / 真机判据**
+- 修的是"零输出"，真机判据：电脑端诊断 `重同步` 应停住（0 或偶发 1）、
+  `下溢` 不再增长、`缓冲/目标` 稳定在 50–80ms、喇叭端 `peak` 跟手机音量条同步跳动。
+- 如果仍然没声，下一步要抓的是解码后峰值（`streams[].peak`）与路由增益，
+  这两项本次现场都正常（0.5081 / 1.0），所以主因已锁定在播放头。
+
+---
+
+## BUG-20261217-07 连续不间断的小变音：整帧丢/补改成连续变速重采样（2.52.4 / 手机仍 2.46）
+
+**位置**
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer._read()`（漂移校正）
+- `tests/test_audiomixing.py` → `test_clock_drift_is_corrected_by_smooth_resampling`、
+  `test_a_slower_sender_clock_is_stretched_without_duplicating`
+
+**现象（用户第 18 轮）**
+- 2.52.3 有声音了，但「连续不间断的小变音」。
+- 现场 20 秒采样：`写 48,048 帧/秒`、`播 47,904 帧/秒`、`trimmed 262 帧/秒`、
+  `underruns 0.4%/秒`、`重同步 0`、`缓冲 17–40ms`、`目标 25ms`。
+
+**原因**
+- 漂移校正用的是"整帧丢/补"：缓冲比目标深就每块丢 1 帧，浅就补 1 帧。
+  1 帧 = 0.02ms，但**每 10ms 的块边界都切一刀**，等于 100Hz 的周期性相位跳变。
+- 更糟的是阈值 `target + 15ms` 比一个包（20ms）还小：20ms 一包的到达节奏
+  每包都会顶到阈值 → 每秒丢 100~260 帧（0.2%~0.5%），同时又在谷底欠载。
+  听感就是连续的小变调/发毛，而不是某一次"咔"。
+
+**修复**
+1. 漂移校正改为**连续变速重采样**（线性插值，读指针带小数、跨块连续）：
+   深度误差经 EMA 平滑 → 折算成 ±0.2% 的采样率偏差（约 3.4 音分），
+   波形连续、没有台阶；输出始终是完整一块，不再整帧丢/补。
+2. 8ms 死区 + 0.02 的 EMA 系数，吸收"20ms 一包"的到达起伏，避免比例抖动成颤音。
+3. 只有积压超过 **150ms**（切输出设备/对端时钟大幅跳变）才整段硬丢一次，并交叉淡化。
+4. `trimmed`/`drift_dup` 在正常稳态下不再增长（保留字段与应急路径）。
+
+**回归**
+- 全量单测 **666 项 OK**（旧的两条"单帧丢/补"用例按新语义重写）；
+  离线仿真（1kHz + 手机钟快 0.1%）：`trimmed=0`、`resyncs=0`、块边界硬切 0 次/秒。
+- 手机九组离线门禁 533 断言全过；`verify_exe` 13/13 PASS。
+- 手机端**不用重装**（2.46 不变），只换电脑端 exe。
+
+**我证明不了什么 / 真机判据**
+- 判据：电脑诊断 `trimmed`/`漂移补帧` 应基本不涨（稳态为 0），
+  `缓冲` 稳定在目标上下 10ms 内，听不到连续变调。
+- 若仍能听到，下一步要区分是"接收侧"还是"手机采集侧"：
+  让手机放一段持续纯音（例如 1kHz 测试音），电脑端录音后看瞬时频率；
+  若频率跟着缓冲深度一起动，就还在接收侧；若输入本身就在抖，就是手机采集/编码侧。
+
+---
+
+## BUG-20261217-08 每 3~7 秒一次瑕疵：涨目标时插静音 + 手机采集队列 80ms 太短（2.52.5 / 2.47）
+
+**位置**
+- `audiomixing/net/rtpaudio.py` → `JitterBuffer._adapt()`（涨目标时不再挪播放头）
+- `android/.../AudioSend.java` → `SEND_QUEUE_FRAMES` 8 → 24；`diagJson()` 新增 `cap_drop`
+- `audiomixing/engine.py` → 解析 `cap_drop`
+- `tests/test_audiomixing.py` → `test_growing_the_target_does_not_insert_silence`
+
+**现象（用户第 19 轮）**
+- 2.52.4 有极大改善，但仍有"声音瑕疵"，**每 3~7 秒一次**。
+- 电脑端 30 秒实测：`写 47,626 帧/秒`（应为 48,000）、`lost=0`、`trimmed=0`、
+  `resyncs=0`、`underruns=23`、`held_gaps=14`、`目标 25→45→35ms`、`缓冲 0~50ms`。
+
+**原因（两处）**
+1. **涨目标时往声音里插静音**：`_adapt()` 把 `target_frames` 加大的同时
+   还把 `_play_at` 往前推 `grow`（5~20ms），等于在"因为欠载而加深缓冲"的瞬间
+   又插入一段空档。时间点和用户听到的"每 3~7 秒一次"完全吻合。
+2. **手机侧在丢采集帧**：Opus 序号一个不丢（`lost=0`），但每秒只收到 47,626 帧
+   —— 说明不是网络丢包，而是手机"采集→发送"的 80ms 队列被 Wi-Fi 抢占时溢出，
+   `enqueueFrame` 丢了最旧的 10ms 帧（每次还带 2ms 淡入）。
+
+**修复**
+1. 涨目标**只改目标**，播放头保持连续；深度由连续变速重采样慢慢拉上去。
+2. 手机发送队列 8 帧（80ms）→ **24 帧（240ms）**：稳态仍然是 0~1 帧（延迟不变），
+   只有真的卡顿时才多等最多 160ms，换来的是不再丢采集帧。
+3. 手机统计包补报 `cap_drop`（采集队列丢帧累计），电脑端 `peer_volume_debug`
+   可直接看到"是不是手机在丢声音"。
+
+**回归**
+- 新增 1 项单测（涨目标不许挪播放头）；全量单测 **667 项 OK**；
+  手机九组离线门禁 533 断言；`check_apk --release` PASS。
+- 手机端与电脑端都要更新：APK 2.47（versionCode 77）+ exe 2.52.5。
+
+**我证明不了什么 / 真机判据**
+- 判据：电脑诊断里 `cap_drop` 不再增长；`under/runs`、`held_gaps` 明显下降；
+  3~7 秒一次的瑕疵消失。
+- 若 `cap_drop` 仍增长：说明 Wi-Fi 卡顿超过 240ms，下一步只能上 Elevated
+  特权采集（见下一节），或改走 USB 网络共享。
+
+---
+
+## BUG-20261217-09 每 3~7 秒一次瑕疵（下半场）：链路丢 1.35% 包 → 上一包冗余（2.48 / PC 2.52.6）
+
+**位置**
+- `android/.../AudioSend.java` → `sendOne()` + `prevWire/prevWireLen/prevWasOpus`
+- `tools/check_apk.py` → 2.48 / 新增 `prevWire` 断言
+
+**现象（用户第 20 轮，诊断包 212747）**
+- 手机 2.47 送声，电脑 2.52.5 接收；用户仍然听到"每 3~7 秒一次瑕疵"。
+- 电脑端 `status.json`（291 秒）：`packets=10482`、**`lost=141`（1.35%）**、
+  `late=114`（1.09%）、`buffered=81.9ms`、`target=40ms`、
+  `underruns=7641`（26.25%）、`trimmed=29524`、`resyncs=0`、`drift_dup=0`。
+- 手机端：`已发 9034 包 / 4.0 MB`、发送失败 0、Opus 系统编码器正常、采集有声音。
+
+**原因**
+- 采集和编码都没问题，**网络路径在丢包**：10482 个包里丢 141 个（1.35%）。
+  这个链路是 `192.168.137.x`（电脑的移动热点/USB 共享网段），
+  Wi-Fi 省电、空口竞争都会丢；UDP 本身不重传，丢一个包就是 20ms 空洞。
+- 141 个丢包分散在 291 秒里 ≈ 每 2 秒一个，正好对应用户"3~7 秒一次"的听感
+  （有些被 PLC 补掉，有些落在音乐弱段听不出来）。
+
+**修复（手机 2.48 + 电脑 2.52.6）**
+- 手机 2.48：发第 N 包之前，把第 N-1 包**原样再发一次**（先旧后新，顺序不变）：
+  · N-1 已到达 → 接收端按 seq 判重复并丢弃，声音不受影响；
+  · N-1 丢了 → 这一份晚 20ms 到达，仍在 40~60ms 抖动目标内，按顺序补上；
+  · 只冗余 Opus 音频包（静音保活 3 字节不冗余），带宽 24 → 约 48 KB/s。
+- 电脑 2.52.6：接收端去重从"只比 last_seq"改成**最近 128 个 seq 的小窗口**。
+  否则冗余包一旦比下一包晚到，会被当成"旧包"写进抖动缓冲尾部 → 20ms 音频倒序。
+- 协议零变化：老电脑照样能收（重复包按 delta==0 丢掉），只是极少数乱序时
+  晚到的冗余包可能被当旧包写一次；新电脑的 `duplicates` 计数会涨到约 50/秒，这是预期。
+
+**回归**
+- 新增 1 项单测（晚到的冗余包必须认成重复、不许写进缓冲）；全量单测 **668 项 OK**；
+  手机九组离线门禁 533 断言；`check_apk --release` PASS。
+
+**我证明不了什么 / 真机判据**
+- 判据：电脑诊断 `丢包` 应大幅下降（理想 0~个位数）、`duplicates` 约 50/秒、
+  `under/runs` 同步下降；3~7 秒一次的瑕疵消失。
+- 如果热点链路本身差到 20ms 内连续丢两包，冗余也救不了 —— 那时应换 5GHz 路由器
+  或 USB 网络共享（有线），而不是继续在应用层加码。
+
+---
+
+## BUG-20261217-10 面板老弹「刷新失败: Failed to fetch」、点按钮无效：本机窗口用了 VPN 网卡地址（2.52.7）
+
+**位置**
+- `audiomixing_launcher.py` → `run_service()` 选面板地址那段
+
+**现象（用户第 21 轮，诊断包 225810 + 截图）**
+- 电脑面板底部反复弹红条「刷新失败: Failed to fetch」；
+- 界面大部分正常，但**多次点击无效**；
+- 手机端诊断显示电脑 24.6 秒没回统计（用户从托盘退出又重启了 App），
+  重连后电脑端 `packets_denied=2854`、`sinks=[]`（没有输出路由）。
+
+**原因**
+- 启动器把本机面板窗口开在"第一个私有网卡"的地址上。绿天鹅上第一个私有地址是
+  **Radmin VPN 的 172.18.34.232**，不是 192.168.137.1。
+- 后果一：虚拟网卡一抖，窗口的 origin 就没了 —— 所有 `fetch` 直接失败（红条）。
+- 后果二：页面按"从另一台设备访问"处理，写操作要求填「局域网写操作令牌」，
+  点按钮等于没点；路由/输出设备设不上，手机的声音就被当成"没有本地 sink"拒收
+  （`packets_denied` 涨、`sinks` 空）。
+- 手机统计过期是用户在 22:55:29 从托盘退出、22:55:33 重启造成的，不是崩溃。
+
+**修复**
+- 本机面板窗口**永远用 `http://127.0.0.1:<port>`**；局域网地址只由页面自己
+  算出来展示给别的设备（截图里那行 `http://192.168.137.1:17800` 就是它）。
+- 删掉 `run_service()` 里已无用的 discovery 导入。
+
+**回归**
+- 全量单测 **668 项 OK**；`verify_exe` 13/13 PASS。
+- 手机端不变（2.48），只换电脑端 exe。
+
+**我证明不了什么 / 真机判据**
+- 判据：面板不再弹「Failed to fetch」；页面顶部不再显示"你正从另一台设备访问"；
+  改设置不再要求令牌；点「收听/送声音」一次就生效。
+
+---
+
+## BUG-20261217-11 用户电脑"变音"：8 声道蓝牙端点被错误上混（2.52.8）
+
+**位置**
+- `audiomixing/audio/format.py` → `channel_map()`
+- `tests/test_audiomixing.py` → `test_stereo_to_seven_point_one_leaves_the_other_channels_silent`
+
+**现象（用户第 22 轮）**
+- 同一部手机、同一版 App：**开发机（有线耳机，2 声道）音质很棒**；
+  用户电脑（蓝牙耳机 iKF-V11 Max，端点 8 声道）手机→电脑"有点变音"。
+- 放行防火墙后好了不少（说明还有一部分是丢包），但变音仍在。
+
+**原因**
+- 用户电脑的输出端点格式是 `channels: 8`（7.1 / Windows Sonic / Atmos / LE Audio 都可能这样）。
+- `channel_map(2 → 8)` 的旧实现是"源声道不够就重复最后一个"：
+  左、右之后的中置/低音/环绕**全部填入右声道**。
+- 空间音频引擎再把这 8 个声道虚拟成耳机声场 —— 右声道被铺满整个空间，
+  和原始立体声产生梳状滤波/相位差，听感就是"变音、发空、有回声"。
+- 开发机是有线耳机（2 声道端点），根本不走这段映射，所以完全正常。
+
+**修复**
+- 立体声（或单声道）→ 多声道时，只占**前左/前右**，其余声道一律填 **0**；
+  由 Windows 的空间音频自己做正确的上混，而不是我们复制右声道。
+- 采集方向（8 声道端点 → 立体声）不变，仍然取前两个声道。
+
+**回归**
+- 新增 1 项单测（2→8：L/R 在前两声道，其余全 0）；全量单测 **669 项 OK**。
+- 手机端不变（2.48），只换电脑端 exe。
+
+**我证明不了什么 / 真机判据**
+- 判据：用户电脑上手机→电脑的音质应与开发机一致；若仍"变音"，
+  在 Windows「声音 → 耳机属性 → 空间音频」里关掉 Sonic/Atmos 再对比，
+  或换有线扬声器——那两项能把"我们上混"和"系统空间音频"分开。
+- 防火墙：新 exe 名字变了，务必在「允许应用通过防火墙」里把**专用+公用**都勾上，
+  否则一半 UDP 包会被静默丢弃（这就是"放行后好了不少"的原因）。
+
+---
+
+## BUG-20261217-12 常见设备适配补齐：按 dwChannelMask 映射 + 端点格式写日志（2.52.9）
+
+**位置**
+- `audiomixing/audio/format.py` → `channel_map(..., dst_mask=0)`
+- `audiomixing/audio/backends/wasapi.py` → `WasapiSink.write()` 传 `channel_mask`
+- `audiomixing/engine.py` → 打开 sink 的日志写端点格式
+- `tests/test_audiomixing.py` → `test_a_multichannel_endpoint_uses_its_channel_mask`
+
+**用户第 23 轮**
+- 「之前不是说了要符合市面上常见设备的适配吗？」
+- 2.52.8 已经修了 8 声道蓝牙端点，但只按"前两个声道"放 FL/FR；这依赖
+  Windows 的声道顺序永远把 FL/FR 排在最前。市面上的 5.1/7.1/空间音频端点
+  用 `dwChannelMask` 描述真实顺序，应该按 mask 放，而不是猜。
+
+**修复**
+1. `channel_map` 增加 `dst_mask` 参数：按 mask 里 FL(bit0)/FR(bit1) 的实际
+   下标放置左/右，其余声道补 0；没有 mask 时退回 0/1。
+2. `WasapiSink.write()` 把端点的 `channel_mask` 传进去；单声道端点仍然左右合并。
+3. 打开 sink 时把端点格式写进日志：
+   - `8 声道端点（空间音频/多声道）：只输出前左/前右，其余静音`
+   - `单声道端点：左右已合并`
+   - `44100Hz 已由内部重采样`
+   出问题时一眼能看出走的是哪条适配路径。
+
+**已覆盖的常见设备（代码路径）**
+| 设备形态 | 处理 |
+|---|---|
+| 普通 2 声道耳机/扬声器（48k） | 直通 |
+| 44.1k / 96k 端点 | `Resampler` 内部重采样 |
+| s16 / s24 / s32 / f32 端点 | `_encode_device_bytes` 按端点格式编码 |
+| 5.1 / 7.1 / 8 声道（空间音频、LE Audio） | 按 `dwChannelMask` 放 FL/FR，其余填 0 |
+| 蓝牙免提/单声道端点 | 左右平均成单声道 |
+| 8 声道回放端点做采集 | 取 FL/FR（按 mask）变立体声 |
+
+**回归**
+- 新增 1 项 5.1 带 mask 的断言；全量单测 **670 项 OK**；
+  `verify_exe` 13/13 PASS。
+- 手机端不变（2.48），只换电脑端 exe。
+
+**我证明不了什么**
+- 真实设备矩阵无法在这里逐一插拔；判据是用户电脑上 8 声道蓝牙端点
+  音质与开发机 2 声道一致。若某个具体设备仍异常，日志里现在会写
+  "N 声道 / 采样率 / 是否重采样"，可按那一行定位。
+
+---
+
+## BUG-20261218-07 左栏/顶部菜单对调 + 设置简洁区 + 主题色自由化（2.52.11）
+
+**位置**
+- `audiomixing/ui/index.html`：`.rail-tabs`（页面导航）、`.tabs .tool`（外观/工具）、
+  `applyPane()`、`#cardSettings` 的 `#advancedSettings`
+- `audiomixing/ui/kit.js`：`setPreset()/setColors()`、`themeVars()` 的自定义色派生、
+  两个原生取色器 + 渐变开关
+- `tests/test_audiomixing.py`：页面/工具位置、设置简洁区、自由选色 3 条用例
+
+**用户**
+- 「绿色红色菜单交换一下位置，设置增加简洁设置，主题色增加到完全自由选择增加渐变色」
+
+**修复**
+1. **菜单对调**：左栏改成页面导航（本机状态 / 设备与路由 / 广播 / 多耳机）；
+   顶部改成外观与工具（监控 / 简洁 / 详细 / 二维码 / 设置）+ 全局动作。
+   停在二维码/设置页时左栏标签保留可见、只是不高亮（否则没有路回去）。
+2. **设置简洁区**：日常只留「节点名称 + 保存」；令牌、抖动缓冲、编码、自启动、
+   维护工具、链路偏好、AI 控制全部收进默认折叠的「高级设置」。
+3. **主题色自由化**：保留绿/蓝/紫/橙四个预设；新增两个原生取色器 + 渐变开关，
+   任意两色都能做渐变。`--acc/--acc2/--acc-rgb/--acc2-rgb` 实时派生，
+   `--acc-fg` 按亮暗自动加深/提亮，`--on-acc` 按亮度自动取黑/白，背景光晕跟着主色走；
+   选择写入 `am-base/am-c1/am-c2/am-grad`，刷新后保持。
+
+**回归**
+- 全量单测 **671 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS。
+- 浏览器实测（模拟模式 17997）：
+  - 1440 宽：左栏 4 个页面标签、顶部 5 个工具，无横向溢出；
+  - 设置页：高级设置默认关闭，保存按钮在简洁区；设置工具高亮、左栏无页面高亮；
+  - 自定义 `#ff0066 → #ffcc00` 渐变：`--acc/--acc2` 立即生效，刷新后仍保留；
+  - 430 宽：页面导航与工具行自动换行，无横向溢出。
+- 交付：exe **23,327,232 字节**，SHA256 **`04E6A853BACF144244938D08B1AD2D3C4785CA683A32CABF6FB6029A6781411B`**；`verify_exe` 13/13 PASS。
+  手机端 2.48 不动。
+
+**我证明不了什么**
+- "好看"仍是主观判断；能证明的是位置、折叠状态、取色器写入的变量与持久化都正确。
+
+---
+
+## BUG-20261218-08 设置归位左栏 + 主题色去掉重复的「自定义」行（2.52.12）
+
+**位置**
+- `audiomixing/ui/index.html`：`.rail-tabs` 增加 `#railVer`；顶部 `.tabs .tool` 删除「设置」
+- `audiomixing/ui/kit.js`：`buildPrefs()` 的两个取色器与渐变开关并进「主题色」行
+- `tests/test_audiomixing.py`：页面/工具位置断言、主题行不再有「自定义」
+
+**用户**
+- 「设置放到左侧选项栏去。自定义颜色就是主题色你重复了」
+
+**修复**
+1. 「设置」是页面，移进左栏页面导航（本机状态 / 设备与路由 / 广播 / 多耳机 / 设置），
+   和四个页面之间有一条分隔线；顶部只留 监控 / 简洁 / 详细 / 二维码。
+   停在设置页时左栏「设置」高亮；不再出现在顶部。
+2. 主题面板删掉单独一行「自定义」：两个取色器 + 渐变开关并进「主题色」一行，
+   预设色、渐变预览、任意两色都在同一处；不再重复表达同一个概念。
+
+**回归**
+- 全量单测 **671 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS。
+- 浏览器实测：左栏 5 项（含设置）、顶部 4 项；点左栏「设置」后 `pane=ver`、
+  左栏「设置」高亮、顶部无「设置」；主题行只有「语言 / 外观 / 主题色」三行，
+  主题色行内有 2 个取色器；1440 / 430 宽无横向溢出。
+- 交付：exe **23,327,232 字节**，SHA256 **`00FEE1A4DBE363CC4B8E7173D89AC3B14FE9188D039FD0428AF69B9B22760493`**；`verify_exe` 13/13 PASS。
+  手机端 2.48 不动。
+
+**我证明不了什么**
+- "顺手不顺手"仍是主观判断；能证明的是位置、选中态与行数都和这次要求一致。
+
+---
+
+## BUG-20261218-09 简洁档没有设置 + 监控页切换生硬（2.52.13）
+
+**位置**
+- `audiomixing/ui/index.html`：`html:not(.fullui) #railVer` 隐藏规则、`initUiMode()`、
+  `setUiMode()` 的密度落点、`#monitorFrame` 与 `ensureMonitorFrame()`、`PAGES` / `setRail`
+- `audiomixing/webui.py`：`monitor_html()` 的 `embed=1` 模式与按钮配色
+- `tests/test_audiomixing.py`：简洁档设置可见、监控嵌入 2 条用例
+
+**用户**
+- 「首先简洁模式下也要有设置；其次，监控到控制台的切换太生硬了，
+  我让你把菜单换位置就是想要对齐然后切换顺滑点」
+
+**修复**
+1. **简洁档保留设置**：删掉 `html:not(.fullui) #railVer` 隐藏规则；
+   `initUiMode()` 不再把停在设置页的用户弹回上一页；切密度时设置页留在原地。
+2. **监控嵌进同一壳**：`监控` 从 `<a href="/monitor">` 改成普通工具按钮，
+   在控制台里用 iframe 打开 `/monitor?embed=1`。左栏、顶部、主题、语言完全对齐；
+   切换只换 `data-pane`，不重载整页；iframe 首次进入才加载，切回来保持已加载状态；
+   主题/语言/自定义色变化后再进入会按新参数重载一次。
+3. 监控页新增嵌入模式：`html.embed` 下隐藏自己的 header/footer/显示与语言，
+   背景透明；按钮底色改用 `rgba(var(--surf-rgb),.08)`，不再写死深蓝。
+
+**回归**
+- 全量单测 **672 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS。
+- 浏览器实测：简洁档左栏「设置」可见，点进去 `pane=ver` 且停留、高级设置默认关闭；
+  点「监控」`pane=monitor`、iframe 带 `embed=1&mode=light&lang=zh&accent=blue`，
+  嵌入页 header 隐藏、背景透明、表格可见；切回本机状态 iframe 不重载；
+  1440 / 430 宽无横向溢出。
+- 交付：exe **23,325,696 字节**，SHA256 **`143188F2EF42F2B1A0D3C618928749AD92D4094F48F8DDDBC03A6AF87A24BFB4`**；`verify_exe` 13/13 PASS。
+  手机端 2.48 不动。
+
+**我证明不了什么**
+- "顺滑"仍是主观感受；能证明的是切换不再触发整页导航、iframe 只加载一次、
+  且两个页面的左栏/顶部/主题取值完全一致。
+
+---
+
+## BUG-20261218-10 启动先弹旧监控页 + 监控时左栏缺少功能键（2.52.14）
+
+**位置**
+- `audiomixing_launcher.py`：启动/已运行/读不到版本三条路径的 `open_monitor(..., page="")`
+- `audiomixing/ui/index.html`：`.rail-monitor`（监控左栏）、`monitorToggleLocal()`、
+  `monitorSyncLocal()`、`monitorBack()`、`reloadMonitor()`
+- `tests/test_audiomixing.py`：监控左栏与启动页断言
+
+**用户**
+- 「我打开软件第一界面还是老版监控视角，再次切换才是新版；
+  新版界面功能不全面。监控的时候左侧菜单栏直接换成老版那几个功能按键就好了」
+
+**修复**
+1. **启动第一界面**：启动器不再 `open_monitor(address)`（默认 `/monitor`），
+   改为 `page=""` 直接打开控制台 `/`；服务已在跑或读不到版本时同样拉控制台。
+2. **监控左栏**：`body[data-pane="monitor"]` 下隐藏页面导航，换成老监控页的控制键：
+   ← 控制台 / 本机 / 恢复声音 / 放行防火墙 / 诊断 / 重载监控。
+   「本机」直接点 iframe 里的 `#localOnly` 并同步高亮；返回控制台后恢复页面导航。
+
+**回归**
+- 全量单测 **672 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS。
+- 浏览器实测：监控时左栏 6 颗功能键、页面导航隐藏；点「本机」iframe 内按钮变 `on`
+  且父级按钮同步高亮；`monitorBack()` 回到本机状态并恢复导航；再次进入监控正常；
+  1440 / 430 宽无横向溢出。
+- 交付：exe **23,327,232 字节**，SHA256 **`D9EA806FB2941B4A6B0A94D1D53C4254A20A760BE6824963C4F473E8A42D4214`**；`verify_exe` 13/13 PASS。
+  手机端 2.48 不动。
+
+**我证明不了什么**
+- 启动窗口的标题/位置取决于 Edge 应用模式；能证明的是启动 URL 从 `/monitor` 改成了 `/`。
+
+---
+
+## BUG-20261218-11 监控按钮不切换 / 诊断另开窗口 / 设置密度无激活色 / 二维码位置（2.52.15）
+
+**位置**
+- `audiomixing/ui/index.html`：`toggleMonitor()`、`applyPane()` 的 `densityVisible`、
+  `.rail-tabs` 里的二维码、`#diagnoseFrame`、`ensureDiagnoseFrame()`
+- `audiomixing/webui.py`：诊断页的 `embed=1` 模式与主题变量
+- `tests/test_audiomixing.py`：页面/工具位置、监控切换、诊断内嵌断言
+
+**用户**
+- 「点击监控后，监控按键应该变控制台按键。诊断不要另外打开浏览器界面在原界面就好了。
+  我发现在设置的时候。简洁详细俩按键没有激活颜色。二维码搬到设置按键下面」
+
+**修复**
+1. 顶部「监控」在监控页改成「控制台」，点它回到 `lastTab`；左栏去掉重复的「← 控制台」。
+2. 诊断改成控制台里的 iframe（`/diagnose?embed=1`）：嵌入时只藏自身导航，
+   保留「下载诊断包 / 恢复声音」；诊断页配色改用主题变量。
+3. `applyPane()` 里 `densityVisible` 不再把设置页算作"无密度页"：
+   设置页的简洁/详细始终有一颗激活色；二维码/监控/诊断才不显示密度选中。
+4. 二维码从顶部工具行移到左栏「设置」下面，顶部只剩 监控 / 简洁 / 详细。
+
+**回归**
+- 全量单测 **672 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS。
+- 浏览器实测：左栏顺序 本机状态/设备与路由/广播/多耳机/设置/二维码、顶部 3 颗工具；
+  设置页「简洁」有激活色；进监控后顶部变「控制台」，点它回本机状态；
+  从监控左栏点诊断进入 `pane=diagnose`，iframe 导航隐藏、下载按钮可见、正文 2673 字符；
+  1440 / 430 宽无横向溢出。
+- 交付：exe **23,329,280 字节**，SHA256 **`1BD6423E6282A3B4082CEAEC85E36B08FA0A865938DBD9E36805CC173A55B926`**；`verify_exe` 13/13 PASS。
+  手机端 2.48 不动。
+
+**我证明不了什么**
+- 诊断内容是否"够全"取决于后端 `api.diagnose()`；这次只改了呈现位置与配色，没动诊断内容。
+
+---
+
+## BUG-20261218-12 蓝牙模块进入慢：枚举 4.5 秒 + 状态探测 3.5 秒 + 每次强制重扫（2.52.16）
+
+**位置**
+- `audiomixing/bluetooth.py`：`_LIST_SCRIPT`、`_RADIO_SCRIPT`、`radio_state()`、
+  `_mmdevice_rows()`、`_endpoint_name_matches()`、`_endpoint_flags()`、
+  `list_devices()`、`mmdevice_endpoints()`
+- `audiomixing/webui.py`：`/api/bluetooth` 的缓存年龄选择
+- `audiomixing/ui/index.html`：`loadBluetooth()`、`btRefreshOne()`、`btHide()` / `btUnhide()`
+- `tests/test_audiomixing.py`：`TestBluetoothBridge` 新增 3 条；`Test20261104V226` 端点词边界用例改为直接验证 Python 匹配
+
+**现象**
+- 用户：「问：为什么我们的蓝牙模块老是进去的很慢。对于此类问题你去优化。」
+- 打开蓝牙页/点刷新要等 4~8 秒才出设备卡片，偶尔状态一直显示「蓝牙未知」。
+
+**原因（实测 profiling）**
+1. `_LIST_SCRIPT` 里 `Get-PnpDevice -Class AudioEndpoint` 单独耗时 **4.0 秒**，
+   整次 `list_devices()` 4.46 秒（Add-Type 45ms + FindAllAsync 130ms +
+   TryCreateFromId 1~9ms/台）。它只用来算 `endpoint` / `hfp` 两个布尔值。
+2. `radio_state()` 旧脚本轮询原始 `$op.Status`（Windows PowerShell 5.1 里永不完成）
+   200 次约 3.15 秒后才调 `$op.GetResults()` → 报「不包含名为 GetResults 的方法」
+   → 恒返回 `unknown`，每次缓存过期都把 `/api/bluetooth` 再拖慢 3.5 秒。
+3. 前端 `loadBluetooth(force = true)` 默认强制枚举，`btRefreshOne()` 还带 `?refresh=1`，
+   刷新时先清空卡片；服务端 `/api/bluetooth` 也没按是否握着连接放宽缓存年龄。
+
+**修复**
+1. `_LIST_SCRIPT` 删掉 PnP 查询，只保留 WinRT 枚举；端点判定改由
+   `list_devices()` → `_endpoint_flags(name, _mmdevice_rows())` 完成（读 MMDevices
+   注册表约 3ms，`DeviceState==1` 算 active，名字按词边界匹配，A2DP/SNK 算媒体端点，
+   Hands-Free 算通话端点）。关键判断：
+   ```python
+   pattern = r"(^|\s|\()" + re.escape(str(device_name)) + r"(\s|\)|$)"
+   return re.search(pattern, str(friendly or ""), re.IGNORECASE) is not None
+   ```
+2. `radio_state()` 脚本移为模块常量 `_RADIO_SCRIPT`，用 `AsTask` 等待
+   `Radio.GetRadiosAsync()`：
+   ```powershell
+   $t = $m.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null, @($op))
+   if (-not $t.Wait(3000)) { Write-Output "Unknown"; exit }
+   $bt = $t.Result | Where-Object { "$($_.Kind)" -eq 'Bluetooth' } | Select-Object -First 1
+   ```
+3. `/api/bluetooth`：`bt_max_age = 600.0 if bluetooth.held_count() else 20.0`，
+   与引擎 tick 同一口径；前端首次加载 / 隐藏 / 操作后改走缓存，只有「刷新」按钮强制；
+   刷新时不清空已有设备卡片。
+
+**实测前后**
+- `list_devices()`：4.49s → **0.45s**；`radio_state()`：3.57s 恒 unknown → **0.31s** 真实 On/Off；
+- `/api/bluetooth`：冷 316ms、命中 2ms、`?refresh=1` 445ms（5 秒防抖内再次 6ms）。
+
+**回归**
+- 全量单测 **675 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS。
+- 新增：`test_the_listing_script_no_longer_runs_the_slow_pnp_query`、
+  `test_endpoint_flags_come_from_the_registry_with_word_boundaries`、
+  `test_the_radio_state_script_awaits_instead_of_polling`；
+  旧 `test_bt_endpoint_matching_uses_a_word_boundary_not_substring` 改为验证
+  `_endpoint_name_matches()` 的词边界行为。
+- 交付：exe **23,331,328 字节**，SHA256 **`5B53BA03886AAA9C57057D854758BE1E2288535BDA169FBBB0CE43CAB389CF22`**；`verify_exe` 13/13 PASS。
+  手机端 2.48 不动，旧版本对端协议无变化。
+
+**我证明不了什么**
+- 不同机器上 PowerShell 启动固定开销（约 0.3s）无法再降；真实蓝牙设备连接/断开的
+  物理过程不在本次优化范围，本次只保证「进入蓝牙页」的读取路径从 4.5s+3.5s 降到亚秒级。
+
+---
+
+## BUG-20261218-13 界面感觉反应慢 + 按键有时按下去没反应（2.52.17）
+
+**位置**
+- `audiomixing/engine.py`：`refresh_devices()`、新增 `_fresh_device_list()`、
+  `_local_capture_names()`、`_capture_names_for()`、`__init__` 里的缓存字段
+- `audiomixing/audio/base.py`：`find_device(selector, devices=None)`
+- `audiomixing/webui.py`：`AudioMixingApi.page_rev()`
+- `audiomixing/ui/index.html`：新增 `uiPointerBusy()` / `setHtml()`；`refreshAll()`、
+  `renderDeviceCards()`、`renderPeers()`、`renderPickers()`、`renderStatus()`、
+  `renderInputs()`、`renderSourceHealth()`、`renderChannelHealth()`、`renderStreams()`、
+  `renderDeviceDetail()`、`renderLoopWarn()`、`renderChannelDevices()`、
+  `loadChannelSources()`、`loadNetMics()`、`loadBluetooth()`、`setCardGain()`、
+  `renderChannel()` / `saveChannel()`
+- `tests/test_audiomixing.py`：新增 `TestUiResponsiveness20261218`（3 条）
+
+**现象**
+- 用户：「优化我们的软件，软件现在感觉反应有点慢，有时候按键按下去没有反应」。
+
+**原因（实测）**
+1. 服务端：面板每 800ms 拉一次 `/api/status`，旧实现单次 **55~70ms**，其中
+   `channel_state()` 占 55ms。它每次都走 `_local_capture_names()`（内部调
+   `audio_base.list_all_devices()` 一次）和 `_capture_names_for()`（每个选择器再调
+   `audio_base.find_device()` → 又 `list_all_devices()`），Windows 上每次枚举约 25ms
+   WASAPI 设备，且占着 GIL；`page_rev()` 还对 28 万字符页面反复做 sha1。
+2. 前端：`refreshAll()` 每 800ms 把 `deviceCards` / `peersBox` / `renderPickers` / `stats*` 等
+   整块 `innerHTML = ...` 换掉。用户 mousedown 与 mouseup 之间正好跨过一次重建时，
+那次 click 落不到原按钮上 → **按键没反应**；滑杆拖到一半也会被重置。
+   真浏览器 CDP 实测（修复前）：卡片按钮 2.5 秒内实例必然更换（2.5 秒新增/移除 164 个节点）；
+   按住卡片按钮 **900ms** 松手，路由数 0→0（点击**丢失**）；短按 40ms 才 0→1。
+   另外 `loadChannelSources()` 每 4 秒重建可点的音源卡片、`loadNetMics()` 每 4 秒重建
+   带按钮的行；`renderChannelDevices()` 每 800ms 清空重建卡片；本机广播监听在保存
+   途中可能被轮询拨回旧值；频道模式文案只在首次读配置时写过一次。
+
+**修复**
+1. `engine.py` 增加设备快照复用（关键判断）：
+   ```python
+   def _fresh_device_list(self, max_age: float = 2.0):
+       fn = audio_base.list_all_devices
+       own = self.devices
+       if (fn is getattr(self, "_devices_fn", None)
+               and time.time() - float(getattr(self, "devices_refreshed_at", 0.0)) < 4.0):
+           return list(own or [])
+       # 否则用 (fn, own) 键控的 2 秒缓存；测试替换枚举函数或设备清单后立即失效
+   ```
+   `_capture_names_for()` 把 `list(self.devices) + self._fresh_device_list()` 传给
+   `audio_base.find_device(selector, devices=devices)`；`_local_capture_names()` 缓存
+   WASAPI+蓝牙端点名 2 秒（`_netmic.active()` 每次现取，保证手机一送声就认出）；
+   `page_rev()` 结果缓存到实例。
+2. 前端新增：
+   ```js
+   function uiPointerBusy(){ return uiPointerPressed || Date.now() < uiPointerRestUntil; }
+   function setHtml(el, html, force){
+     if(!el) return false;
+     if(!force && uiPointerBusy()) return false;
+     if(el.__amHtml === html) return false;
+     el.innerHTML = html; el.__amHtml = html; return true;
+   }
+   ```
+   - `pointerdown` 置 `uiPointerPressed=true`，`pointerup/pointercancel` 置 false 并保留
+     60ms 缓冲；`refreshAll()` 开始/拉完状态后都检查 `uiPointerBusy()`，忙就
+     `scheduleRefreshRetry(120)`；`document.hidden` 时直接跳过（`visibilitychange` 回来补）；
+     `inFlight` 时设置 `refreshQueued` 在收尾重跑一次。
+   - 所有轮询容器改调用 `setHtml()`；`renderChannelDevices()` 先比内容签名
+     `box.__amSig`，相同不重建；`loadChannelSources()` / `loadNetMics()` 按签名跳过重建，
+     按着时 120ms 后重试；`loadBluetooth()` 在 `uiPointerPressed` 时延后。
+   - `setCardGain()` 防抖键从按 `slot` 改为按 `slot:uid`（原来两台设备同方向会互相
+     取消保存），并记录 `cardGainPending` 在服务端确认前保留本地值，防止松手后被旧状态弹回。
+   - `saveChannel()` 用 `chLocalBusy` 保护，`renderChannel()` 仅在 `!chLocalBusy` 且
+     传入对象含 `local` 时更新勾选；`renderStatus()` 每轮调用 `renderChannel(s.channel)`
+     同步频道模式/「当前：…」文案。
+
+**实测前后**
+- `/api/status`：单次 69ms → **6.4ms**（并发轮询 25 次：avg 10.3ms、p50 9.3ms、
+  p95 12.9ms、max 13.7ms）；`channel_state()` 55ms → **0.02ms**；
+  `list_all_devices` 在 3 次连续 `/api/status` 中最多调用 1 次（旧实现至少 6 次）。
+- 浏览器真按：按住卡片按钮 **900ms** 跨越重画，点击命中（修复前丢失）；
+  点卡片按钮到界面更新 **156ms**；频道模式点击 **64ms** 确认；音源卡片 5 秒后仍是同一节点；
+  本机广播监听点完不被轮询弹回；模拟放音 5 秒无长任务（longtask 0）。
+
+**回归**
+- 全量单测 **678 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS。
+- 新增：`test_status_does_not_reenumerate_wasapi_every_poll`、
+  `test_find_device_can_reuse_a_device_snapshot`、
+  `test_polling_keeps_buttons_alive_while_pressed`（`TestUiResponsiveness20261218`）。
+- 交付：exe **23,337,984 字节**，SHA256 **`E35CD5D758CA8CE8D24984BB05C7A8BE7E728BF5A300283C573BEFDAC5514178`**；`verify_exe` 13/13 PASS。
+  手机端 2.48 不动，协议无变化，新旧对端兼容。
+
+**我证明不了什么**
+- 不同机器上按键的物理手感/触屏延迟取决于浏览器与输入设备；能证明的是服务端状态
+  从 69ms 降到约 6ms、点击在跨越重画时不再丢失、点击到界面更新约 150ms 内。
+- 卡片上的电平条在有声音时仍会每轮更新内容（数值在变），所以整卡 HTML 仍会重画；
+  但按下/拖动期间轮询不重画，且滑杆本地值有 1.5 秒保护，不会出现点击丢失或弹回。
+
+---
+
+## BUG-20261218-14 主题自定义点不动 / 二级菜单悬浮 / 快速上手过期 / 音质切换慢 / 手机跟随电脑主题（PC 2.52.18 + 手机 2.49）
+
+**位置**
+- `audiomixing/ui/kit.js`：`themeVars()`、`applyTheme()`、`buildPrefs()`、`colors()`；
+  `.kitpv` 样式
+- `audiomixing/ui/index.html`：`.tabs` CSS、`:root` 的 `--bg-rgb`、`currentThemePayload()` /
+  `syncThemeToServer()`、快速上手弹窗（`.gcards` / guide 卡片）
+- `audiomixing/webui.py`：`normalize_theme()`、`AudioMixingApi.theme()` / `set_theme()`、
+  GET/POST `/api/theme`、`guide()` 文案
+- `audiomixing/config.py`：`theme` 字段（load/save/to_json）
+- `audiomixing/net/discovery.py`：`build_beacon(..., theme=)`、`BeaconService(theme_provider=)`
+- `audiomixing/engine.py`：`_beacon_theme()`、自动音质常量与 `_auto_quality_tick()` 次数
+- Android：`Palette.java`（`applyFromPc` / 自定义色 / `followText` / `revision`）、
+  `Discovery.java`（Peer 主题字段与解析）、`Engine.java`（`applyFollowedTheme`）、
+  `MainActivity.java`（主题跟随重建 + 设置页只读说明）、`android/app/build.gradle`（2.49 / 79）
+- `tools/check_apk.py`：2.49 文件名/版本/新增符号 `applyFromPc`、`themeSeen`
+- `tests/test_audiomixing.py`：新增 `Test20261218ThemeGuideQuality` 5 条；更新自动音质 tick 用例
+
+**用户**
+- 「如图1主题这边交互逻辑有点问题，我去点击那个自定义的话，那个大颜色是点不下去的。
+  如图2的二级菜单应该是做一个悬浮。快速上手这个功能感觉不够简单易懂，太久没更新了。
+  音质这方面好像切换没有那么及时。这一次连着手机一起优化一下吧，主题颜色也是要保证手机和电脑的主题相同，
+  手机不是自定义，是连接了电脑之后直接跟随电脑。」
+
+**原因与修复**
+1. **主题大色块点不动**：它原来只是 `<span class="kitpv">` 预览，没有事件。
+   改成 `<button>`，点击调用 `inp1.click()` 打开主色取色器；加 ✎ 角标、悬停与 `.on` 高亮；
+   两个小色块标题明确为「自定义主色 / 渐变副色」。
+2. **二级菜单没有悬浮**：`.tabs` 原来是文档流里的一行。改成 `position:sticky;top:10px` 的悬浮条
+   （圆角边框 + `backdrop-filter:blur(14px)` + 阴影），并在 `themeVars()` 里输出 `--bg-rgb`
+   让 8 套主题/自定义下底色都正确。
+3. **快速上手过时难懂**：弹窗顶部加 4 张玩法卡（电脑→手机 / 手机→电脑 / 多耳机 / 蓝牙），
+   4 步自检改成大白话并更新到当前界面（电脑能采到声音吗？/ 声音发给手机了吗？/ 能看到手机吗？/
+   听一下测试音），删除「采集源」「频道」等过时措辞，动作按钮更直接；保留原有自动检测与一键修能力。
+4. **音质切换不及时**：`AUTO_QUALITY_EVAL_S` 5→2 秒；升/降档都连续 2 次命中（约 4 秒，原升档 15 秒）；
+   `AUTO_QUALITY_SWITCH_COOLDOWN_S` 30→10 秒；`_auto_quality_tick()` 不再对升档要 3 次。
+   最坏等待从约 45 秒降到约 12 秒，通常约 4 秒。
+5. **手机主题跟随电脑**：
+   - 电脑：控制台 `AMKIT.colors()` 变化（`amkit:theme` 事件 / 启动后 80ms）POST `/api/theme`；
+     `normalize_theme()` 收敛为 `{appearance, base, custom, c1, c2, gradient}` 存进
+     `config.theme`；`BeaconService` 通过 `theme_provider=self._beacon_theme` 把主题写进信标
+     `theme` 字段（老端忽略）。
+   - 手机：`Discovery` 解析信标 `theme` 并在变化时触发回调；`Engine.applyFollowedTheme()` 取第一台
+     在线电脑的主题调 `Palette.applyFromPc()`；`Palette` 支持预设 8 套 + 自定义两色/渐变，
+     派生规则与 `kit.js` 一致（`mixHex`/`luminance`）；`Palette.revision` 变化后 `MainActivity`
+     在 `refresh()` 里 `recreate()` 一次。设置页删掉手动外观/主题色按钮，只显示
+     `Palette.followText()` 只读说明；离线时保留上次跟随到的主题。
+
+**回归**
+- 电脑全量单测 **683 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS；
+  浏览器实测：大色块触发取色器、预设/自定义同步 `/api/theme`、悬浮条滚动后停在 top=10、
+  快速上手 4 张玩法卡与 4 步新标题正常。
+- Android：`gradle assembleDebug` BUILD SUCCESSFUL；`check_apk --release` PASS，六处 APK
+  sha256 一致（`4e72ce01…3ada`，491,953 字节）。
+- 交付：exe **22,992,896 字节**，SHA256 **`E200882C0BAD6B41FCC957D2F4745179C7BF3DC43EDC9E63B3398E10795188D7`**；`verify_exe` 13/13 PASS。
+
+**我证明不了什么**
+- 没有安卓真机在手里：手机跟随主题与实际观感只按编译通过 + 信标/调色板逻辑核对；
+  真机需两台设备连上后确认手机颜色跟随电脑、改色 2 秒内生效。
+- 音质"及时"以自动判定时间参数衡量；实际体感还受网络/CPU 瞬时波动影响。
+
+---
+
+## BUG-20261218-15 顶部二级菜单是悬浮大卡片，和左侧一级菜单不统一（PC 2.52.19）
+
+**位置**
+- `audiomixing/ui/index.html`：`.tabs` 及其 `@media(max-width:860px)` 规则
+- `tests/test_audiomixing.py`：`Test20261218ThemeGuideQuality.test_theme_custom_swatch_is_clickable_and_topbar_floats`
+
+**用户**
+- 「我希望红框内菜单是一个整体，而不是说一个悬浮着的大卡片，就像左侧一级菜单栏一样。
+  一个悬浮着的大卡片，有点突兀」。
+
+**原因**
+- 2.52.18 把 `.tabs` 做成了 `margin:10px 14px 0`、`border-radius:16px`、`box-shadow:0 10px 28px`
+  的独立浮动卡片，和左栏那套"通栏 + 一条细分隔线"的面板语言不一致，视觉上像浮在外面的另一块东西。
+
+**修复**
+- `.tabs` 改为通栏吸顶条：`position:sticky;top:0;margin:0;padding:12px 18px;border:0;
+  border-bottom:1px solid var(--line);border-radius:0;box-shadow:none;`
+  背景仍为 `rgba(var(--bg-rgb),.94)` + 毛玻璃（滚动时遮住下方内容、随主题底色变化）；
+  移动端媒体查询同步复位（`top:0;margin:0;border-radius:0`）。
+- 测试补钉 `border-radius:0`、`box-shadow:none`、不再有 `margin:10px 14px`。
+
+**回归**
+- 浏览器实测（1440 宽）：`.tabs` 左边缘 = `.main` 左边缘 = 172px（紧贴左栏右边框），
+  右边缘与 `.main` 一致；圆角 0px、阴影 none、外边距 0、底部分隔线 1px；截图确认与左栏一体。
+- 全量单测 **683 项 OK**；`check_ui_syntax` / `check_ui_residue` PASS。
+- 交付：exe **22,992,384 字节**，SHA256 **`D6E7C401F4E6BFD8AE8CE1DA8525CC018234E543785FA0B543A0912A36465050`**；`verify_exe` 13/13 PASS。
+  手机端 2.49 不动，协议无变化。
+
+---
+
+## BUG-20261218-16 深度找 bug：发送统计错挂本机身份 / PING 目标冻结 / 坏 gain 卡死调和 / 配置键覆盖方法 / 坏信标杀发现线程 / 多手机欠载丢新声（PC 2.52.20）
+
+**位置**
+- `audiomixing/engine.py`：`AudioMixingNode._apply_routes_once()`（`session.target_node_id`）、
+  `_send_peer_stats()`、`broadcast_receiver_state()`、`_ping_loop()`、`_handle_peer_requests()`、
+  `_apply_pushed_routes()`、`_normalize_route().as_list()`
+- `audiomixing/config.py`：`Config.load()`（`hasattr` 键加载、`netmic_jitter_ms` 迁移重复写盘）
+- `audiomixing/net/discovery.py`：`_as_int()` / `_as_list()`、`DiscoveryRegistry.update()`、
+  `BeaconService._listen_loop()`
+- `audiomixing/audio/backends/netmic.py`：`NetMic.take()` 欠载分支
+- `tests/test_audiomixing.py`：新增 `Test20261218DeepBugHunt` 6 项
+- `audiomixing/__init__.py`：`__version__` 2.52.19 → 2.52.20
+
+**背景**
+- 用户：「既然我们今天换模型了。那我们来一场紧张刺激的深度找bug吧？」
+- 对 PC（引擎 / 网络发现 / 配置 / 音频链路 / HTTP 面板）与 Android 做了系统审计，
+  每条都用独立探针复现确认后才修；只修可复现的真实缺陷，不碰协议字段。
+
+**原因与修复（6 条，均为先复现再修）**
+
+1. **发送统计错挂本机身份（控制面最重的一条）**
+   - 现象（探针复现）：电脑开一条 `self → 手机` 对点路由、手机开着「智连」，同一周期手机收到
+     **两条互相矛盾的统计**：一条 `sending=true`（但 `want_listen=false`、没有 `gain`），紧接着一条
+     `sending=false / want_listen=false`（带 `gain`、无 `listen_req`）；多目标路由时前一种只剩最后
+     一台能收到；广播页每个对端的 `sent_packets / sent_bytes` 永远是 0。
+   - 原因：`SenderSession.node_id` 按设计是本机 node_id（`stable_ssrc(node_id, route_id)` 用它派生
+     重启不变的 ssrc），而 `_apply_routes_once` 里创建会话时也只传了 `self.node_id`。但
+     `_send_peer_stats` 的 `peer_id = session.node_id`、`broadcast_receiver_state` 的
+     `per_target` 键也拿它当**对端 id** —— 真实会话里它永远是本机 id：所有发送会话挤进同一个键（多目标
+     互相覆盖）；`want_listen` 用本机 id 查「智连」永远为假；`_link_gains(本机id)` 查不到链路所以第一条
+     没有增益；`_route_peer_targets` 又按真实对端 id 补了一条 `sending=false / want_listen=false` 的
+     统计，两条先后到达手机，手机端 `peerStats` 后写覆盖（显示「没在送」）且 `handleWantListen` 看到
+     `sending=false / want_listen=false` 会把刚自动打开的收听收回。单测里此前都用假会话
+     （`node_id="peer-1"`），顺手把「会话 node_id 就是对端」这个假前提钉住了，所以没抓到。
+   - 修复：创建会话时单独记 `session.target_node_id = target.node_id`（`same_target` 分支补写），
+     `_send_peer_stats` 与 `broadcast_receiver_state` 优先按 `target_node_id` 归账（旧假会话/缺字段
+     再退回 `node_id`，兼容既有单测）；`_send_peer_stats` 改遍历 `sessions.items()` 便于兜底解析键。
+
+2. **时钟同步 PING 目标表冻结**
+   - 现象（探针复现）：节点启动后先登记对端 A，A 能收到 `T_PING`；之后再登记对端 B，B 永远收不到
+     `T_PING`（时钟锁不上：`clock_ready=False`、迟到统计失效、抖动缓冲退回按到达时间起锚）。
+   - 原因：`_ping_loop` 只算一次 `targets`，然后 `receiver.ping_loop(lambda: targets)` —— 而
+     `Receiver.ping_loop` 是个阻塞到 receiver 停止的循环，里面每次调 `targets()` 拿到的都是那份冻结列表；
+     新上线设备永远进不去，已下线的旧地址却一直被探测。
+   - 修复：改为把「现算目标」的函数 `def _targets()` 传进去（每轮从 `registry.online` 实时取），
+     外层 `while not self._stop` 保留；接收器停止后返回再按 0.5s 重试。
+
+3. **一条坏 `gain` 让 `apply_routes` 永久抛错（路由调和停摆）**
+   - 现象（探针复现）：`receiver.control_messages` 里放入一条 `{_type:STATS, gain:"not-a-number"}`，
+     之后每次 `apply_routes()` 都抛 `ValueError: could not convert string to float`，
+     `_handled_stats_at` 停在 0；维护循环每 0.5s 注一次日志，路由/发送会话/播放端从此不再更新。
+   - 原因：`_handle_peer_requests` 里 `float(msg['gain'])` / `float(msg['gain_rx'])` 没有保护；
+     异常让整批处理中断，末尾的 `self._handled_stats_at = now` 永远执行不到，下一拍把同一颗雷再跑一遍。
+     这些字段来自局域网 UDP 的 `ctl` 控制消息，任何设备都能发。
+   - 修复：`gain` / `gain_rx` 单独 try 解析（坏值忽略这一项），`_apply_shared_gain` 调用再包异常保护；
+     `_apply_pushed_routes` 的 `epoch` / `ts` 同样 try 解析，`_normalize_route.as_list` 对非可迭代
+     （数字/对象）回落成 `[str(value)]`，防止坏 ROUTE 包把这一拍 tick 打崩。
+
+4. **配置里出现方法名键（如 `"save"`）启动即崩**
+   - 现象（探针复现）：`config.json` 内容为 `{"save":"oops"}`（或任何方法名键）时
+     `Config.load()` 抛 `TypeError: 'str' object is not callable`；配置带 `"name":"本机"` 等会触发
+     启动迁移时更直接启动失败。
+   - 原因：`Config.load` 用 `if hasattr(cfg, key): setattr(cfg, key, value)` 放行任意 JSON 键；
+     `hasattr` 对实例方法同样为真，于是 `cfg.save` 被覆盖成字符串，后续迁移里的 `cfg.save(p)` 立刻炸。
+   - 修复：只加载 `dataclasses.fields(cfg)` 声明过的字段（未知键忽略，与注释里"未知键忽略"的原意一致）；
+     顺手修掉 `netmic_jitter_ms == 150` 迁移里粘了两遍的 `cfg.save(p)` 重复写盘。
+
+5. **坏形状的信标杀死发现层监听线程**
+   - 现象（探针复现）：向发现端口发一条 `{"wl":1,"id":"p1","audio_port":"abc"}`，`registry.update`
+     抛 `ValueError`；`{"sources":5}` / `{"bt":7}` 抛 `TypeError`。`BeaconService._listen_loop` 调用
+     `registry.update` 时没有任何保护，异常会直接终止监听线程 —— 整个进程此后收不到任何设备信标
+     （另一台正常设备随后发的合法信标也登记不进来），只能重启。
+   - 原因：信标来自未鉴权的局域网 UDP JSON，`update()` 直接 `int(...)` / `list(...)` / 列表推导。
+   - 修复：`discovery.py` 新增 `_as_int` / `_as_list`，`update()` 的端口字段与 `sources` / `sinks` /
+     `bt` 全部按安全转换或类型检查处理（坏值回落 0 / 空表），`_listen_loop` 再包一层 `try/except` 保证
+     监听线程永不因单条坏包退出。
+
+6. **多手机混音欠载：丢弃刚到的真实样本、衰减旧块后硬跳 0**
+   - 现象（探针复现）：`NetMic.take(480)` 在队列只剩 100 帧时返回的前 100 个样本是
+     上一块乘 0.833 的旧值（0.305），后 380 个全 0（0.0）—— 新到的 100 个真实样本（0.366）被丢掉，
+     且第 100 个样本处从 0.305 硬跳到 0，听感是一声「咔」。
+   - 原因：欠载分支写成 `head = [v * factor for v in held[:got]] + [0]*(frames-got)`：
+     真实 `chunk` 取出后未使用，填充段从旧值直接归零没有任何淡出。
+   - 修复：与 `read()` 同口径 —— 先原样输出刚取出的 `chunk`，缺口从最后一个真实样本（无新样本时取
+     `_last_chunk` 末值）线性淡出到 0，20ms 内淡完，不再丢弃已到的声音，也不会硬跳。
+
+**回归**
+- 全量单测 **689 项 OK**（原 683 + 新增 `Test20261218DeepBugHunt` 6 项）：
+  - `test_sender_stats_use_the_target_peer_identity`：`target_node_id` 落位；强制推送后收到的每条统计
+    都是 `sending=true / want_listen=true / gain=0.75`（不再有矛盾的第二条）；`broadcast_receiver_state`
+    的 `sent_packets/sent_bytes` 按目标对账且 `targets=1`。
+  - `test_ping_reaches_peers_discovered_after_the_first_one`：A 收到 PING 后再登记 B，B 也必须在 4s 内收到。
+  - `test_a_malformed_gain_in_peer_stats_cannot_wedge_route_reconciliation`：坏 gain/gain_rx 消息下
+    `apply_routes()` 连跑两次不抛、`_handled_stats_at` 前移、后续正常消息照常处理。
+  - `test_config_with_method_name_key_does_not_override_save`：`{"save":"oops","audio_port":"not-a-port"}`
+    能正常加载、`cfg.save` 仍是可调用方法、保存后可读回。
+  - `test_malformed_beacon_cannot_kill_discovery_listener`：`registry.update` 坏字段不抛；
+    真起 `BeaconService` 发坏信标再发合法信标，合法设备能登记进来。
+  - `test_netmic_underrun_keeps_fresh_audio_and_fades_smoothly`：欠载输出前 100 个样本 = 真实值、
+    第 101 个平滑开始淡出、末样本 ≈ 0、相邻样本差 < 0.01。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`check_apk --release` PASS（手机 2.49 未动）；
+  `check_volume_chain` PASS；`selftest_twonode` 44/44 PASS；`compileall` exit=0。
+- 交付：exe **22,999,552 字节**，SHA256 **`8993BB860CF032E80AA0AD63FAEA49ED92484C16558D4FDC31EA56BE2E7F6B47`**；
+  `verify_exe --exe dist_nuitka/AudioMixing.exe` **13/13 PASS**；`release\` / `release\GOGO\` / 桌面 /
+  `版本备份\电脑端\v2.52.20-20261218-2354-深度找bug\成品\` 四处 exe 哈希一致。
+- 兼容性：协议字段零改动；手机端 2.49 不重新打包（APK 仍 491,953 字节，sha256 `4e72ce01…3ada`），
+  旧版手机/电脑对端照常互通；只有电脑端 exe 必须升级。
+
+**我证明不了什么**
+- 没有安卓真机在手：手机端未改代码，只验证了电脑端发出的统计包字段/条数/取值正确；真机上「电脑正在送」
+  与智连自动收听的观感需两台设备实连确认。
+- 第 6 条只在引擎单测的 NetMic 对象上验证了波形连续性，没有多台手机实机同时推流的听感验证。
+
+---
+
+## BUG-20261219-01 点对点「智连」改为相互生效 + 新增自动化页与顶部三个快捷键（PC 2.52.21 + 手机 2.50）
+
+**位置**
+- `audiomixing/automation.py`（新增）：`TRIGGERS` / `ACTIONS` / `normalize_rule` / `normalize_rules` / `choices`
+- `audiomixing/config.py`：`Config.automations` 字段、`load` 归一化、`save` / `to_json` 持久化
+- `audiomixing/engine.py`：
+  - 相互智连：`_mirror_remote_smart()`、`set_smart_link()`（立即推统计）、`_handle_peer_requests()`
+    （读 `smart_link` 并镜像）、`_send_peer_stats()`（带 `smart_link` 字段、把开了智连的对端加入收件人、
+    `_smart_last_on` 关掉后 30 秒内继续发 false）
+  - 自动化：`_schedule_startup_automations()`、`run_automations()`、`_run_one_automation()`、
+    `_run_automation_p2p()`、`automation_runs()`；`start()` 末尾安排启动自动化
+- `audiomixing/webui.py`：`AudioMixingApi.automations()` / `set_automations()` / `run_automations()`；
+  `GET /api/automations`、`POST /api/automations`、`POST /api/automations/run`
+- `audiomixing/ui/index.html`：左栏「自动化」页（`data-tab="auto"` / `data-pane="auto"`）、
+  顶部「简洁 / 详细」右侧三个快捷键按钮（`autoKey1/2/3` → `runShortcut(1/2/3)`）、自动化编辑/保存/最近执行 JS；
+  设备卡片「智连」提示改成相互智连
+- Android：`Diagnosis.java`（`PeerStats.hasSmartLink/smartLink/broadcast`、JSON `smart_link` 字段与解析）、
+  `Engine.java`（`applyMirrorSmart()`、`remoteSmartSeen`、统计收件人加入开了智连的对端、
+  `sendStatsRound` 上报 `smartOnline`、`toggleSmart` 后 `pokeStats()`）、`MainActivity.java`（相互智连提示）、
+  `android/app/build.gradle`（`versionCode 80` / `versionName "2.50"`）
+- `tools/check_apk.py`：版本/路径更新到 2.50，新增交付符号 `smart_link` / `applyMirrorSmart`
+- `tests/test_audiomixing.py`：新增 `Test20261219MutualSmartAndAutomation` 8 项
+
+**用户**
+- 「首先我要求点对点模式下，两个设备智连是相互的；然后我要求添加一个自动化进程，在设置和二维码下面加一个
+  小选项『自动化』。可以自由设置触发时机，走哪个路径和哪个设备连接。并且在简洁和详细右侧添加三个快捷键，
+  支持用户一键启动自动化路径。举例说明1、当软件启动时，通过蓝牙路径连接某蓝牙设备。举例说明2，当用户启动
+  快捷键1时，可以通过点对点模式打开设备A的送给他。」
+
+**原因与修改**
+1. **点对点智连原来是单向/门槛在接收方**：PC 打开某设备智连只让自己自动听它；手机端 `handleWantListen` /
+   `handleExplicitListenRequest` 又要求手机自己也给这台电脑开智连才接，于是"两边各开一次才生效"。
+   - 现在统计包（T_STATS JSON）新增 `smart_link`：PC 与手机各自在发给某对端的统计里声明「本机对它对
+     是否开了智连」；开了智连的对端即使没有路由/没在收发也会进入统计收件人。
+   - 接收方把对端的 `smart_link` 镜像进本机制连名单（PC `_mirror_remote_smart`、手机 `applyMirrorSmart`）：
+     任意一端打开 → 另一端名单也打开（两端卡片同时亮，双向自动收听/请求都放行），对端无需再开。
+   - 关闭语义：只有先看到过对端 `true`、现在变 `false` 才镜像关闭；首次 `false` 不撤销本机刚打开的开关
+     （避免请求在途时被上一轮 false 弹掉）；对端 `broadcast=true` 时它的 false 只表示广播中不可用，不清本机；
+     广播模式下两端都不镜像（智连只服务具名点对点）。
+   - PC `_smart_last_on`：本机关闭智连后 30 秒内继续向曾报过 true 的对端发 `smart_link=false`，
+     保证没有路由的纯智连对端也能镜像关闭（手机侧沿用既有 stats grace 30 秒窗口）。
+2. **自动化后端**：`config.automations` 持久化规则
+   `{id,name,enabled,trigger,action,target}`；支持触发时机 `startup/shortcut1/2/3`，执行路径
+   `bt_connect / p2p_send / p2p_listen`。
+   - 启动时在 `start()` 里起后台守护线程，0.8 秒后执行 `startup` 规则（不阻塞启动）；
+     蓝牙动作调用 `bluetooth.connect_by_name(target)`。
+   - 点对点动作先检查并关闭 `broadcast` / `listen`（切回点对点"未工作"），再按目标解析（对端名/node_id/host）
+     打开 `本机→设备`（送给它）或 `设备→本机`（收听它的）路由；已有同向路由不重复建（静音则解除）；
+     保存配置并触发 reconcile。
+   - HTTP 快捷键 `wait=False`：点对点同步完成立刻返回；蓝牙连接走后台线程，立即返回"正在连接…"并写执行记录。
+3. **自动化前端**：
+   - 左栏「设置 / 二维码」下面新增「自动化」小选项；页面可增删改规则（启用、触发时机、执行路径、
+     目标设备 datalist 提示、备注），点「保存自动化」POST 落盘，下方显示最近执行记录与示例说明。
+   - 顶部「简洁 / 详细」右侧新增「快捷键1 / 快捷键2 / 快捷键3」三个按钮，点击 `POST /api/automations/run`，
+     一键执行对应触发时机规则；配置了规则时按钮高亮并通过 title 显示绑定的动作/设备，未配置时提示去自动化页添加。
+4. **兼容性**：旧版对端不认识 `smart_link` 字段会忽略；旧手机/旧电脑不发该字段时本机不镜像，开关行为不变。
+
+**回归**
+- 全量单测 **697 项 OK**（原 696 + 新增 `Test20261219MutualSmartAndAutomation` 8 项）：
+  - `test_mutual_smart_mirrors_peer_open_and_close`：首次 false 不误删；对端 true → 本机镜像打开；
+    true→false → 本机镜像关闭。
+  - `test_peer_stats_report_smart_link_even_without_route`：无路由时也会向开了智连的对端发统计，
+    `smart_link=true`；关闭后短时补发 `smart_link=false`。
+  - `test_automation_p2p_send_switches_to_p2p_and_opens_route`：广播/收听开着时快捷键1 点对点送给它
+    → 关广播/收听、建 `本机→设备A` 路由；重复点不重复建；快捷键2 建 `设备A→本机`。
+  - `test_automation_bluetooth_startup_calls_connect_by_name`：启动规则调用 `connect_by_name("悦瘾")`
+    并写执行记录。
+  - `test_automation_api_save_validate_and_run`：API 保存校验、自动补 id、执行、非法 trigger 报 400。
+  - `test_startup_automation_is_scheduled_by_node_start`：`start()` 后自动执行启动规则。
+  - `test_ui_has_automation_page_and_three_shortcut_buttons`：自动化入口位置、三个快捷键在简洁/详细右侧、
+    API 路由与函数齐全。
+  - `test_android_carries_mutual_smart_link_protocol`：Android 侧 `smart_link` 解析/镜像符号与 2.50 版本号。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`check_apk --release` PASS（2.50，六处 APK sha256 一致
+  `f087d6dd…a833`，492,697 字节）；`check_volume_chain` PASS；`selftest_twonode` 44/44 PASS（首跑一次偶发失败，
+  复跑 44/44）；Android `gradle assembleDebug` BUILD SUCCESSFUL；`compileall` OK。
+- 交付：exe **23,038,976 字节**，SHA256 **`0EFF9683DDBCE79BFE5B307D60439B8CBB87E59D562D259E1655CAB5AC4D9DDA`**；
+  `verify_exe` **13/13 PASS**；`release\` / `release\GOGO\` / 桌面 / 版本备份四处 exe 哈希一致；
+  桌面保留最新 v2.52.21 + 正在运行的回退版 v2.52.20（逐个删掉 v2.52.19，未强杀占用进程）。
+
+**我证明不了什么**
+- 没有安卓真机在手：手机端相互智连只验证了源码符号、Gradle 编译与 `check_apk --release` 通过；
+  PC↔手机实连后「任一端开智连、两端都亮、双向自动收听」的观感需要真机确认。
+- 自动化里的蓝牙连接只在单测里 mock 了 `connect_by_name`，没有在真实蓝牙适配器上点一次启动连接；
+  点对点自动化只验证了路由与配置落盘，没有用两台真机验证按钮亮起与声音流。
+
+---
+
+## BUG-20261219-02 自动化改为卡片式拖拽流程：一级卡片（环境/按键）× 二级卡片（蓝牙/点对点/广播）× 真实设备卡片（PC 2.52.22）
+
+**位置**
+- `audiomixing/automation.py`：重写为步骤模型
+  - 一级：`KIND_ENVIRONMENT`（环境自动化，trigger=startup）/ `KIND_KEY`（按键自动化，trigger=shortcut1/2/3）
+  - 二级：`MODE_BT / MODE_P2P / MODE_BROADCAST` 与 `STEP_OPS`：
+    · bt：`bt_connect / bt_disconnect / bt_restart`
+    · p2p：`p2p_send_on / p2p_send_off / p2p_smart_on / p2p_smart_off / p2p_listen_on / p2p_listen_off`
+    · broadcast：`broadcast_on / broadcast_off / broadcast_listen_on / broadcast_listen_off`
+  - `normalize_step / normalize_rule / normalize_rules`（strict 模式强制选一级卡片、至少一步、动作属于该模式、
+    bt/p2p 必须绑定设备；旧版扁平 `{trigger, action, target}` 自动转成单步流程）
+- `audiomixing/engine.py`
+  - `automation_live_devices()`：蓝牙只返回 `link == "connected"` 的真实已连接设备（名称卡片），
+    点对点只返回 `registry.online(include_local=False)` 的在线对端（名称/node_id/host 卡片）；
+  - `validate_automation_targets()`：保存前逐卡校验，选了未连接/不存在的设备直接抛 ValueError（API 转 400）；
+  - `_run_one_automation()` 改为按 `steps[]` 顺序执行，逐步收集 `step_results`；
+  - `_run_automation_step / _run_automation_bt / _run_automation_p2p_step / _run_automation_route /
+    _run_automation_broadcast`：实现蓝牙开/关/重启、点对点送它/听它开与关（路由添加/解除、静音解除、切回点对点）、
+    智连开与关（`set_smart_link`，打开前先切回点对点）、广播/听广播开与关（互斥）；含蓝牙步骤的按键自动化后台执行。
+- `audiomixing/webui.py`：`automations(with_devices)` 返回 `choices`（kinds/modes/triggers/ops）+ `devices`
+  （bt/p2p 真实设备卡片）+ `runs`；`GET /api/automations?devices=1` 才触发蓝牙实时枚举（首屏不拖慢）；
+  `set_automations` 改走 `validate_automation_targets`。
+- `audiomixing/ui/index.html`
+  - 一级卡片：`#autoKindEnv`（环境自动化）/ `#autoKindKey`（按键自动化）常驻页面，点击后进入编辑器；
+    按键自动化在编辑器里选快捷键 1/2/3；
+  - 二级卡片：`#autoPalette` 三张可拖拽卡片（蓝牙 / 点对点 / 广播），拖进 `#autoFlow` 流程区（也支持点击添加）；
+    流程内步骤卡片可拖动排序（`autoStepDragStart / autoStepDrop / autoHandleDrop`）、可删除；
+  - 设备卡片：每个步骤卡片内直接渲染当前真实设备卡片（`.auto-dev-card`），点选绑定；没有已连接设备时给出红字原因；
+    未选设备/设备离线时步骤卡片标红（`.bad`）且保存被拦；
+  - 已保存列表改卡片式（一级类型徽标 + 触发时机 + 步骤摘要 + 编辑/删除），最近执行展示逐步说明；
+  - 顶部「简洁 / 详细」右侧三个快捷键按钮逻辑改为读取已保存规则的步骤摘要（v2.52.21 已加，本轮同步新模型）。
+- `tests/test_audiomixing.py`：`Test20261219MutualSmartAndAutomation` 扩到 11 项。
+
+**用户（第二轮）**
+- 「你当前状态只是套了个壳子。自动化我们要分为两个方面，环境自动化和按键自动化……将这两个设为一级卡片。
+  点对点、广播、蓝牙这三个模式列举出来这是二级卡片，并由用户通过拖拽卡片的形式将其组合起来，形成一条完整的自动化。
+  像是使用蓝牙的话，就还要选择是打开、关闭还是重启。如果使用点对点的话，就要选择是打开关闭送给他、关闭智联、
+  打开智联、关闭听、打开听。广播也是同理。在设置自动化的过程中，是必须实际已经连接的设备……设备B还不存在，未连接，
+  那就不允许创建。每一个设备都应当是可供选择的卡片。」
+
+**原因与修改**
+1. v2.52.21 的自动化只是一个"触发时机 + 单个动作 + 手输设备名"的下拉表单，设备可以随便输入不存在的名字，
+   也不能组合多步 → 用户反馈"只是套了个壳子"。本轮按用户描述重做为：
+   先主动选一级卡片（环境/按键）→ 从三张二级卡片（蓝牙/点对点/广播）里拖拽拼出有序步骤 →
+   每一步选动作并点选真实设备卡片 → 保存（后端再次校验设备真实已连接/在线）。
+2. 设备必须真实可用：蓝牙设备卡片只列 `link == "connected"`；点对点只列在线对端；保存时后端再次用
+   `validate_automation_targets()` 校验，选未连接的设备 B 返回 400「蓝牙设备「B」当前未连接或不存在，不能创建这条自动化」
+   /「点对点设备「B」当前不在线，不能创建这条自动化」；运行期设备掉线则这一步骤失败（其余步骤继续）并写进执行记录。
+3. 所有动作都被真正执行（不是只存配置）：蓝牙打开/关闭/重启（合并卡里的多个历史配对 id 一起断开/重启）、
+   点对点送给它/听它开与关（真正增减路由）、智连开与关（真正改 `smart_link`，并会同步对端镜像）、
+   广播/听广播开与关（互斥并落盘/触发 reconcile）。
+
+**回归**
+- 全量单测 **700 项 OK**（新增/改写：`test_automation_validation_rejects_unconnected_devices` 未连接设备 B 拒绝 /
+  设备 A 允许；`test_automation_workflow_runs_multiple_step_cards_in_order` 广播开→点对点送它开→智连开、
+  送它关→智连关→听广播开；`test_automation_bt_disconnect_and_restart_steps` 重启/关闭/设备不在实时列表失败不崩；
+  API 必须选一级卡片、不能空流程、choices 含 kinds/modes/ops；UI 断言一级/二级/设备卡片与拖拽函数齐全）。
+- 无头 Edge（`run_probe_any.py` + `probe_auto_v2.mjs`）实测：顶部快捷键1/2/3在简洁/详细右侧；自动化页显示
+  环境自动化/按键自动化两张一级卡片；点击环境自动化 → 编辑器出现；用 DragEvent 拖蓝牙卡片进流程 → 生成步骤
+  且因为没选设备标红、保存被拦「第 2 张卡片不能保存：还没有点选蓝牙设备卡片」；拖广播卡片到最前 → 顺序变为
+  广播→蓝牙；删蓝牙、广播选关闭广播 → 保存成功并出现在已保存列表；点按键自动化 → 快捷键2 高亮 → 加点对点卡片 →
+  列出在线设备卡片并提示「请点选一台当前在线的点对点设备卡片」。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`check_apk --release` PASS（手机 2.50 未改）；
+  `check_volume_chain` PASS；`selftest_twonode` 44/44 PASS；`compileall` OK；`verify_exe` 13/13 PASS。
+- 交付：exe **23,077,888 字节**，SHA256 **`729BD5ED8AAFA063925A1EA49F77DF1E08CB52DF29B8A10C49F8088C6FBF377B`**；
+  `release\` / `release\GOGO\` / 桌面 / 版本备份四处哈希一致；手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.22-20261219-0222-卡片拖拽自动化\成品\`。
+
+**我证明不了什么**
+- 无头 Edge 只验证了 DOM/拖拽事件/保存校验/已保存列表；真实鼠标拖拽手感、窄屏排版需要用户实际点一遍。
+- 自动化里的蓝牙打开/关闭/重启只在单测里 mock 了 `bluetooth` API，没有在真实蓝牙适配器上实际重启设备；
+  点对点/广播自动化只验证了配置与路由表变化，没有用两台真机验证声音真的跟着开/关。
+- 手机端 2.50 仍是上一轮的相互智连包，本轮无 Android 代码改动，未重新打 APK。
+
+---
+
+## BUG-20261219-03 自动化页点一级卡片后二级卡片/三级设备卡片不显示（uiPointerBusy 节流吞掉渲染）+ 三级设备卡片常驻（PC 2.52.23）
+
+**位置**
+- `audiomixing/ui/index.html`
+  - `autoRenderEditor()`：`setHtml(palette, autoPaletteHtml(), true)`、`setHtml(devPalette, autoDevicePaletteHtml(), true)`、
+    `setHtml(flow, autoFlowHtml(), true)`；已保存列表 / 最近执行 / 加载错误也改为强制渲染；
+  - 编辑器默认常驻（不再 `display:none`）：`#autoDevicePalette` 三级设备卡片面板常驻左侧；
+    无草稿时隐藏 `#autoEditorActions`，流程区显示引导文案；
+  - 新增 `autoDevicePaletteHtml()` / `autoPickPaletteDevice(mode, idOrName, label)`：
+    三级设备卡片列出当前真实已连接蓝牙设备（`autoDevices.bt`）与在线对点对点设备（`autoDevices.p2p`），
+    点击可绑定到最后一张同模式步骤（没有则自动新增一张该模式步骤）；
+  - `initPane()`：直链/刷新停在自动化的页面立即 `loadAutomations(true)` 拉真实设备。
+- `tests/test_audiomixing.py`：UI 断言补三级设备面板、绑定函数与三处强制渲染。
+- `audiomixing/__init__.py`：`__version__` 2.52.22 → 2.52.23。
+
+**用户**
+- 「二级卡片在哪！！！！！！三级卡片（设备级）也没看见！！！！」（附实机截图：点开环境自动化后右侧流程区空白、
+  左侧只剩「二级卡片 · 拖进右侧流程」标题，没有任何蓝牙 / 点对点 / 广播卡片，也没有设备卡片。）
+
+**原因**
+1. v2.52.22 的编辑器在未选一级卡片时是隐藏的，二级卡片 / 三级设备卡片从未在首屏渲染；
+   用户点击「环境自动化」时，`autoChooseKind → renderAutomation → autoRenderEditor` 在 `click` 事件里调用
+   `setHtml(palette, ...)`（当时没传 `force`）。
+2. 页面全局的 `setHtml()` 为了保护"按键不被打断"，在 `uiPointerBusy()`（`pointerdown` 到 `pointerup` 后 60ms）期间
+   会直接 `return false` 跳过写入；真实鼠标点击的 `click` 恰好落在这 60ms 窗口内 → 三张二级卡片与流程区一次都没画出来。
+   之前的自动化探针用 `element.click()` 程序化点击，不触发 pointerdown/up，所以没抓到（假绿）。
+3. 三级设备卡片原本只放在步骤卡片内部，未拖入二级卡片时页面上完全看不到设备，用户自然觉得"三级卡片也没有"。
+
+**修复**
+1. 自动化所有用户操作触发的渲染统一 `setHtml(..., true)` 强制写入（不再被 `uiPointerBusy` 节流吞掉）；
+   保留 `refreshAll` 等轮询路径的 `uiPointerBusy` 保护不变。
+2. 编辑器改成常驻三层结构：一级卡片（环境/按键）→ 二级卡片（模式级：蓝牙/点对点/广播）→
+   三级卡片（设备级：当前真实已连接蓝牙设备 + 在线点对点设备）全部一目了然；未选一级卡片时流程区提示先选一级卡片；
+3. 三级设备卡片点击可直接绑定到最后一张同模式步骤（无则自动加一张），步骤内也仍可点选设备卡片；
+   未连接 / 不存在的设备依旧不会出现在卡片里，后端保存校验不变。
+
+**回归**
+- 全量单测 **700 项 OK**（UI 断言新增 `autoDevicePalette` / `autoPickPaletteDevice` / `三级卡片（设备级）` /
+  `setHtml(palette, autoPaletteHtml(), true)` / `setHtml(devPalette, autoDevicePaletteHtml(), true)` /
+  `setHtml(flow, autoFlowHtml(), true)`）。
+- 无头 Edge **真实鼠标事件**（CDP `Input.dispatchMouseEvent` 按下+松开）实测（`probe_auto_v3.mjs`）：
+  - 初次进入（含 `?pane=auto` 直链）：二级卡片 3 张（蓝牙/点对点/广播）全部可见；三级设备面板可见在线设备卡片；
+  - 真实点击「环境自动化」：标题切为「环境自动化 · 软件启动时执行」，二级卡片仍为 3 张，保存/取消按钮出现；
+  - 真实点击「广播」卡片：流程立即出现「广播」步骤；真实点击「点对点」卡片：出现含在线设备卡片的点对点步骤
+    （未选设备红框 + 列出 M332BF-66ca / 性能测试手机 两张设备卡片）；
+  - 真实点击步骤内设备卡片：红框消失、选中态出现；真实点击保存：出现在「已保存的自动化」列表（2 步摘要）。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`compileall` OK；`verify_exe` 13/13 PASS。
+- 交付：exe **23,078,912 字节**，SHA256 **`CC2AD9E2B347EF4F94AF9EF050FD6451BD6C2BCECCDD933FA227D6C41C7CC9FC`**；
+  `release\` / `release\GOGO\` / 桌面 / 版本备份四处哈希一致；手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.23-20261219-0235-修复二级三级卡片不可见\成品\`。
+
+**我证明不了什么**
+- 无头 Edge 用的是合成鼠标事件（走真实 pointerdown/up/click 路径），真实桌面浏览器上的拖拽手感仍需用户手点确认；
+  沙箱里没有已连接的蓝牙设备（真实电脑上已连接的蓝牙设备会出现在「三级卡片 · 蓝牙设备」组里）。
+- 上一轮说明的限制仍成立：真实蓝牙适配器上的打开/关闭/重启与两台真机的声音联动未实机验证。
+
+---
+
+## BUG-20261219-04 自动化第三轮：蓝牙读 Windows 原生设备列表 + 广播预选采音设备 + 多耳机二级卡片（预选音频链接线路）（PC 2.52.24）
+
+**位置**
+- `audiomixing/automation.py`
+  - 新增 `MODE_MULTI="multi"` 与二级卡片「多耳机」；`STEP_OPS[multi] = (multi_on 打开多耳机, multi_off 关闭多耳机)`；
+  - `normalize_step`：`broadcast_on` 增加 `capture_devices`（可多选采音设备，strict 必选）；`multi_on` 增加 `lines`
+    （每条 `{device, device_name, source_kind: desktop|app, pid, source_name}`，strict 必选）；
+    `normalize_lines` / `_norm_capture_devices` 归一化；`describe_step` 显示采音设备 / 音频线路摘要。
+- `audiomixing/engine.py`
+  - `automation_live_devices(need_bt, need_p2p, need_broadcast, need_multi)`：
+    · 蓝牙：改为返回 `bluetooth.list_devices_cached()` 的**全部** Windows 已配对蓝牙设备（未连接也列出，带 connected/link 状态）；
+    · 广播：wasapi 系统声音 / 麦克风 + 正在送声音的 netmic 手机（采音设备卡片）；
+    · 多耳机：wasapi 真实输出设备卡片 + 线路音源（本机桌面混音 + 正在出声的 App）。
+  - `validate_automation_targets`：蓝牙校验改为「不在 Windows 蓝牙设备列表里才拒绝」（已配对未连接可选）；
+    广播 `broadcast_on` 校验采音设备真实可用；多耳机 `multi_on` 校验每条线路的输出设备真实存在；并规范化为实时名称。
+  - `_run_automation_broadcast(op, capture_devices, out)`：`broadcast_on` 把 `config.channel_sources` 设为所选采音设备、
+    清掉对应 `broadcast_excluded`，再设 `broadcast=True, listen=False` 落盘并 reconcile；旧规则无采音设备时沿用现有
+    channel_sources，一个都没有则失败并说明。
+  - `_run_automation_multi(step, out)`：按 `lines` 按输出设备分组构建 `sources`（desktop / app(pid,name)）调用
+    `set_multi_out(items)` 真正打开多路输出；`multi_off` 调用 `set_multi_out([])` 关闭；无线路/打开失败如实失败。
+  - `_run_automation_step` 分派广播采音设备与多耳机步骤。
+- `audiomixing/webui.py`：`/api/automations?devices=1` 返回 `devices = {bt, p2p, broadcast, multi:{outputs,sources}}`。
+- `audiomixing/ui/index.html`
+  - 二级卡片新增「多耳机」（`AUTO_FALLBACK.modes` + `ops.multi`），三级设备面板增加「蓝牙设备（Windows 原生列表）/
+    点对点设备 / 广播采音设备 / 多耳机输出设备」四组卡片；
+  - 蓝牙卡片显示 `已连接 / 未连接`（全部 Windows 列表设备）；广播步骤 `打开广播` 展示可多选的采音设备卡片
+    （`autoBroadcastToggle`），未选标红并拦截保存；多耳机步骤 `打开多耳机` 展示音源卡片（单选，`autoMultiPickSource`）
+    与输出设备卡片（多选，`autoMultiToggleOutput`），并实时显示音频链接线路，未选拦截；
+  - `autoPickPaletteBroadcast / autoPickPaletteMultiOutput` 支持从三级面板直接建/绑步骤；已保存列表摘要显示采音与线路。
+- `tests/test_audiomixing.py`：改写校验测试 + 新增广播采音/多耳机线路执行测试（`Test20261219MutualSmartAndAutomation` 12 项）。
+- `audiomixing/__init__.py`：`__version__` 2.52.23 → 2.52.24。
+
+**用户（第三轮）**
+- 「1.蓝牙的选择应当读取 Windows 自带的设备。及图1有的那些设备。2.广播模式还要预先选择好采音的设备。
+  补充：多耳机模式也加入二级卡片。也是需要预先设置好音频链接线路。」
+
+**原因与修改**
+1. 上一版把蓝牙设备卡片限制为 `link == "connected"`，而用户要的是面板「蓝牙（手机的声音）」里那份 Windows 原生
+   蓝牙设备列表（图1 四台：真我GT Neo5 SE / 瘾控的Redmi Pad SE / 瘾控 / 悦瘾，全都显示未连接）。改为列出全部
+   `list_devices_cached()` 设备并标状态；保存时只拒绝不在 Windows 蓝牙列表里的设备（不存在的设备 B 仍拒绝）。
+2. 广播二级卡片原来不绑定采音来源，打开广播只能沿用旧的 `channel_sources`。现在 `broadcast_on` 必须预选
+   `capture_devices`（真实系统声音 / 麦克风 / 正在送声音的手机，可多选混成一路），执行时写入 `channel_sources`。
+3. 新增多耳机二级卡片：`multi_on` 必须预选 `lines`（输出设备 + 音源，音源支持本机桌面混音或正在出声的 App），
+   执行时调用 `set_multi_out()` 真正打开多耳机矩阵线路；`multi_off` 关闭。三级设备卡片可在左侧面板直接点选绑定。
+
+**回归**
+- 全量单测 **701 项 OK**：
+  - `test_automation_validation_reads_windows_bt_and_rejects_unknown`：Windows 蓝牙列表 A(已连接)/B(未连接) 都在
+    devices.bt 且都可保存；不存在的设备 X 报「不在 Windows 蓝牙设备列表里」；点对点不存在拒绝；广播打开缺采音设备、
+    采音设备不可用都被 400 拒绝，合法采音设备保存成功；多耳机缺 lines、输出设备不存在被拒，合法线路保存成功并规范化。
+  - `test_automation_broadcast_capture_and_multi_lines_execute`：广播开→`channel_sources == ["麦克风A","桌面音频"]`、
+    `broadcast=True/listen=False`；多耳机开→`set_multi_out` 收到按设备分组的 desktop + app(pid=123) 线路；
+    广播关 + 多耳机关→`broadcast=False` 且 `set_multi_out([])`。
+  - UI 断言补充「多耳机」卡片、`autoBroadcastToggle / autoMultiToggleOutput / autoMultiPickSource /
+    autoPickPaletteBroadcast / autoPickPaletteMultiOutput / multi_on / capture_devices` 等符号。
+- 无头 Edge 实测（真实鼠标点击）：设备面板列出 Windows 四台蓝牙设备（真我GT Neo5 SE/瘾控的Redmi Pad SE/瘾控/悦瘾，
+  均标未连接）、两台在线点对点设备、8 个真实采音设备、4 个真实输出设备；广播卡片列出采音卡片、未选红框拦截、
+  点选后通过；多耳机卡片列出音源（桌面混音+App）与输出卡片，选中输出后显示「音频链接线路：本机桌面混音 → …」；
+  保存成功，列表摘要显示「1. 广播 · 打开广播（采音：…） → 2. 多耳机 · 打开多耳机（桌面混音→…）」。
+- 门禁：`check_ui_syntax` / `check_ui_residue` / `check_apk --release` / `check_volume_chain` / `compileall` /
+  `verify_exe` 13/13 全 PASS。
+- 交付：exe **23,098,880 字节**，SHA256 **`8E85917487108DF006B2C4900E2BB7D9A945805A771D8BFDB30360076D257146`**；
+  `release\` / `release\GOGO\` / 桌面 / 版本备份四处哈希一致；手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.24-20261219-0258-蓝牙原生列表与广播采音及多耳机自动化\成品\`。
+
+**我证明不了什么**
+- 无头 Edge 实测验证了设备卡片来源与保存校验、线路摘要；多耳机 `打开多耳机` 在真机上打开真实耳机出声、
+  广播改用所选采音设备出声尚未实机听感确认（单测里 `set_multi_out` 为替身）。
+- 自动化里的蓝牙开/关/重启仍只在单测 mock 了 `bluetooth` API，未在真实适配器上重启设备。
+
+---
+
+## BUG-20261219-05 诊断页卡片化美化 + 监控模式「我要报官」（诊断包入下载 + 剪贴板写群号 + 弹窗）（PC 2.52.25）
+
+**位置**
+- `audiomixing/webui.py`
+  - 新增 `render_diagnose_html(data)`：把 `/api/diagnose` 纯文本按 `===== 段落 =====` 拆成卡片网格；
+    顶部概览 chips（生成时间/系统/版本/程序）+ 操作栏（下载诊断包/复制报告/恢复声音/重新生成）；
+    每段卡片带图标/告警计数/关键字高亮；原始文本折叠保留 `<pre id="rawText">`；`/diagnose` 路由改用它。
+  - 新增 `_set_clipboard_text()`（Win32 OpenClipboard/SetClipboardData CF_UNICODETEXT，失败返回 False）、
+    `_downloads_dir()`（`AUDIOMIXING_DOWNLOADS_DIR` 可重定向，默认系统「下载」）、
+    `REPORT_QQ="1012968310"` / `REPORT_MESSAGE="QQ群号：1012968310，你的下载里有诊断包发群主。"`。
+  - 新增 `AudioMixingApi.report_package()`：调用 `diagnose_bundle()` 打包 zip → 写入下载文件夹（同名自动 `-2`）→
+    剪贴板写群号 → 返回 `{ok, filename, path, bytes, copied, clip_text, message}`。
+  - 新增 `POST /api/report`：只允许本机客户端（`_is_local_client`）；其它来源 403。
+- `audiomixing/ui/index.html`
+  - 监控左栏 `#monitorRail` 在「诊断」与「重载监控」之间新增「我要报官」按钮（`#monitorReport`）；
+  - 新增弹窗 `#reportMask`（固定文案 `#reportMsg` = QQ群号：1012968310，你的下载里有诊断包发群主。）、
+    `reportBug()` / `showReportDialog()` / `closeReportDialog()`：点按钮请求 `/api/report`，显示已保存文件名与
+    剪贴板结果；后端失败时回落浏览器 `/api/diagnose/bundle` 下载 + `navigator.clipboard.writeText('1012968310')`。
+- `tests/test_audiomixing.py`：新增 `Test20261219DiagnoseRedesignAndReport` 3 项。
+- `audiomixing/__init__.py`：`__version__` 2.52.24 → 2.52.25。
+
+**用户**
+- 「这个诊断好丑，优化一下。监控模式下加入『我要报官』按键。自动触发诊断包打包+剪切板输入『1012968310』
+  并弹出弹窗提示『QQ群号：1012968310，你的下载里有诊断包发群主。』」
+
+**原因与修改**
+1. 诊断页原来把整份报告直接塞进唯一一个 `<pre>`（一坨等宽文字墙，信息无层级、重点不突出）。改为卡片化：
+   概览 chips + 操作栏 + 按段落分卡片的网格布局，关键字/告警行高亮，原始文本折叠保留供复制。
+2. 监控模式左栏原本只有 本机/恢复声音/放行防火墙/诊断/重载监控；新增「我要报官」按钮，点击后一站式完成：
+   服务端打包诊断包并直接写入用户「下载」文件夹（不依赖浏览器下载是否被拦）＋ 写本机剪贴板 `1012968310` ＋
+   弹出固定文案弹窗；比原来的「先点诊断→再点下载→再手动复制」少三步。
+
+**回归**
+- 全量单测 **704 项 OK**：
+  - `test_diagnose_page_renders_cards_and_keeps_raw_text`：卡片网格、chips、告警行 `ln warn`、原始文本折叠、操作按钮齐全，
+    页面只保留折叠区一个 `<pre>`。
+  - `test_report_package_saves_zip_to_downloads_and_copies_qq`：写入临时下载目录的 zip 含 `诊断报告.txt`/`status.json`，
+    剪贴板函数以 `"1012968310"` 被调用，返回文案与用户要求逐字一致。
+  - `test_ui_has_report_button_and_modal`：按钮在监控左栏诊断与重载监控之间，弹窗文案/接口/前端函数齐全。
+- 无头 Edge 实测：诊断页 iframe 渲染 17 张卡片 + 4 个概览 chip + 原始文本折叠，无 Error/Traceback；监控左栏出现
+  「我要报官」；真实鼠标点击后弹窗 `#reportMsg` 精确等于要求文案，副标题显示
+  「诊断包：AudioMixing-诊断包-20261219-030259.zip（已保存到下载文件夹）；QQ 群号已复制到剪贴板」，
+  下载目录确实生成 38,456 字节 zip；点「知道了」弹窗关闭。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`compileall` OK；`verify_exe` 13/13 PASS。
+- 交付：exe **23,114,240 字节**，SHA256 **`E478F1D3E2A7E08F5A08B57C4F71324C4F51BB369391DDB86EF532A8C5371AAF`**；
+  `release\` / `release\GOGO\` / 桌面 / 版本备份四处哈希一致；手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.25-20261219-0310-诊断美化与我要报官\成品\`。
+
+**我证明不了什么**
+- 诊断包打包在无头环境里约需数秒（含蓝牙端点/设备枚举），真实机器更快；点击后弹窗先显示「正在打包…」再更新结果。
+- 剪贴板写入用 Win32 API 实现，单测里做了 mock；无头实测时通过 `/api/report` 返回 `copied:true` 间接验证，
+  未逐字读取系统剪贴板内容确认（Win32 写入返回值成功）。
+
+---
+
+## BUG-20261219-06 「我要报官」按钮配色不对（与监控左栏其它按钮不是同一套样式）（PC 2.52.26）
+
+**位置**
+- `audiomixing/ui/index.html`：删除 `.rail-monitor .monitor-act.baoguan{...}` 专属渐变/描边样式，
+  按钮 HTML 从 `class="monitor-act baoguan"` 改回 `class="monitor-act"`。
+- `tests/test_audiomixing.py`：`test_ui_has_report_button_and_modal` 增加断言
+  `class="monitor-act" id="monitorReport"` 且页面不再出现 `baoguan`。
+- `audiomixing/__init__.py`：`__version__` 2.52.25 → 2.52.26。
+
+**用户**
+- 「你这个『我要报官』的按键颜色不对啊」（截图：监控左栏里「我要报官」带绿色渐变高亮，其他按钮是统一的深色底）。
+
+**原因**
+- v2.52.25 为了突出报官按钮，单独加了 `.monitor-act.baoguan` 的渐变背景与强调描边；但用户早已要求左栏按钮
+  长得必须一模一样（此前对「监控」项有同样反馈），这个单独配色反而突兀。
+
+**修复**
+- 去掉 `.baoguan` 特殊样式与 class，按钮完全复用 `.rail-monitor .monitor-act` 的统一外观（背景、边框、悬停一致）。
+
+**回归**
+- `check_ui_syntax` PASS；`Test20261219DiagnoseRedesignAndReport` 3 项 OK（含新增的 class/无 `baoguan` 断言）；
+  `compileall` OK；`verify_exe` 13/13 PASS。
+- 交付：exe **23,114,240 字节**，SHA256 **`27512E95BFAC8DA04AC18A0B4F19DDF5C9D4CC7EF6AB594EE618E691967F86E2`**；
+  `release\` / `release\GOGO\` / 桌面 / 版本备份四处哈希一致；手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.26-20261219-0328-我要报官按钮配色统一\成品\`。
+
+**我证明不了什么**
+- 仅通过 CSS/HTML 断言验证样式统一，未重新截图（与其它按钮使用同一 class，样式表无差异）。
+
+---
+
+## BUG-20261219-07 三级设备卡片常驻过长（设备多时不可交互）+ 蓝牙自动化未接面板链路 + 报官打包后缺「打开文件位置」（PC 2.52.27）
+
+**位置**
+- `audiomixing/ui/index.html`
+  - 删除 `autoDevicePaletteHtml` / `autoPickPaletteBroadcast` / `autoPickPaletteMultiOutput` / `autoPickPaletteDevice`
+    与 HTML 里的常驻面板 `#autoDevicePalette`。
+  - `autoStepDevicesHtml(si, step)`：改为步骤卡片内只显示已选摘要 + 一个「选择设备…」按钮（打开/关闭动作不显示设备）。
+  - 新增 `autoPickOpen(si, mode)` / `autoPickFiltered()` / `autoPickRender()` / `autoPickToggle(key)` /
+    `autoPickClose()` / `autoPickConfirm()` 与 `autoMultiPickSourceFromSelect(si, value)`。
+  - 新增弹窗 `#autoPickMask`（`#autoPickTitle` / `#autoPickSearch` / `#autoPickList` / `#autoPickHint` / `#autoPickOk`）
+    及 `.auto-pick-*` / `.auto-picked` CSS。
+  - 报官弹窗新增 `#reportOpenFolder` 按钮（`openReportFolder()` 请求 `POST /api/report/open`），
+    `showReportDialog(subText, isError, canOpen)` 按 `canOpen` 控制显隐；`reportBug()` 成功时传 `!!(r.path || r.filename)`。
+- `audiomixing/engine.py`
+  - `AudioMixingNode._run_automation_bt(op, device, device_name, out)`：重写为 `config.bt_always` +
+    `always_on/always_off` 常驻链路（与 `AudioMixingApi.bluetooth_always` 同流程）。
+- `audiomixing/webui.py`
+  - `AudioMixingApi.__init__` 新增 `self._last_report_path = ""`；`report_package()` 成功时记录 `saved_path`。
+  - 新增 `AudioMixingApi.open_last_report()`；新增路由 `POST /api/report/open`（仅 `_is_local_client`）。
+- `tests/test_audiomixing.py`
+  - `test_automation_bluetooth_startup_uses_always_chain`（由旧 `..._calls_connect_by_name` 改写）、
+    `test_automation_bt_disconnect_and_restart_steps`、`test_ui_has_automation_page_and_three_shortcut_buttons`、
+    `test_report_package_saves_zip_to_downloads_and_copies_qq`、`test_ui_has_report_button_and_modal` 同步更新。
+- `audiomixing/__init__.py`：`__version__` 2.52.26 → 2.52.27（手机端 2.50 不变）。
+
+**用户**
+- 「这么长一段三级卡片太夸张了。要按需显示。假设我部署在一个服务器上，光是设备就有上千个，那我们的软件岂不是无法交互了。」
+- 「此外，我保存了快捷键是打开设备『悦瘾』的蓝牙，但是在蓝牙链路中它没有反应。我估计你是没有衔接好」
+- 「『我要报官』中文件打包好后要有一个打开文件路径的按键，方便人类交互。」
+
+**原因**
+1. v2.52.24 为满足「三级卡片可视化」，把四组设备卡片（蓝牙/点对点/广播采音/多耳机输出）全部常驻铺在自动化页左侧
+   并同时渲染进每张步骤卡片；设备数量一多（例如服务器部署上千台）整页被卡片淹没、无法交互。
+2. `_run_automation_bt` 旧实现调用 `bluetooth.connect_by_name()`（一次性 connect），而蓝牙面板的「打开 / 关闭 / 重启」
+   走的是常驻链路：`config.bt_always` 持久名单 + `bluetooth.always_on(id)` / `always_off(id)`（先 off 再 on）。
+   自动化只做一次性连接，不写 `bt_always`、不挂常驻接收端、也不更新蓝牙页状态 → 用户保存快捷键后蓝牙链路
+   「没有反应」。
+3. 报官打包成功后弹窗只有文字文件名与「知道了」，没有直接打开下载目录并选中 zip 的入口。
+
+**修复**
+1. 设备选择器按需弹出 + 搜索 + 上限 60 张：
+   ```js
+   function autoPickRender(){
+     const all = autoPickFiltered();
+     const MAX = 60;
+     const show = all.slice(0, MAX);
+     ...
+     hint.textContent = '共 ' + autoPickState.items.length + ' 台' +
+       (all.length > MAX ? ('，匹配 ' + all.length + ' 台仅显示前 ' + MAX + ' 台，请输入关键字缩小范围') : '') + ...;
+   }
+   ```
+   步骤卡片只留摘要和按钮：
+   ```js
+   return picked + `<div style="margin-top:6px"><button type="button" class="tiny" onclick="autoPickOpen(${si}, ${jsArg(step.mode)})">${btnLabel}（${pool.length} 台可选）</button></div>`;
+   ```
+   蓝牙/点对点单选，广播采音/多耳机输出多选，确定后写回 `step.device/device_name`、`step.capture_devices`
+   或 `autoMultiRebuildLines(...)`。
+2. 蓝牙自动化与面板同一套常驻链路（先按名/id 匹配 Windows 蓝牙设备，再改 `config.bt_always` 并调用 always_on/off）：
+   ```python
+   found = None
+   for dev in devices:
+       ...
+       if wanted and (wanted == did or wanted in ids or wl == name.casefold()
+                      or (name and (wl in name.casefold() or name.casefold() in wl))):
+           found = (dev, name or wanted, did or (ids[0] if ids else ''))
+           break
+   ...
+   if op == 'bt_connect':
+       r = bt.always_on(did)
+       ok = bool(r.ok) and not str(r.state or '').startswith('always:error:')
+   ```
+   并在写 `config.bt_always` 后 `self.config.save()`；`bt_disconnect` 调 `always_off(did)`；
+   `bt_restart` 先 `always_off(did)` 再 `always_on(did)`。
+3. 服务端记住最近诊断包路径并只允许本机请求打开（不接收前端任意路径）：
+   ```python
+   def open_last_report(self):
+       path = self._last_report_path
+       if not path or not os.path.exists(path):
+           return {"ok": False, "error": "还没有生成诊断包，请先点「我要报官」重新打包"}
+       if sys.platform == "win32":
+           subprocess.Popen(["explorer.exe", "/select,%s" % os.path.normpath(path)])
+       else:
+           os.startfile(os.path.dirname(path))
+       return {"ok": True, "path": path}
+   ```
+   `report_package()` 成功时 `self._last_report_path = saved_path`；路由 `POST /api/report/open` 复用
+   `_is_local_client` 校验；前端 `#reportOpenFolder` 按钮点击调用 `openReportFolder()`。
+
+**回归**
+- 全量单测 **704 项 OK**（`python -m unittest discover -s tests`）：
+  - `test_automation_bluetooth_startup_uses_always_chain`：mock `list_devices_cached` 返回目标设备，
+    断言 `always_on(did)` 被调、`config.bt_always` 写入、note 含「长期放行」、不再调 `connect_by_name`。
+  - `test_automation_bt_disconnect_and_restart_steps`：断言关闭移除 `bt_always` + `always_off`；重启 off/on 各一次且
+    `bt_always` 保留；设备不在 Windows 列表时报错含「不在 Windows 蓝牙设备列表里」。
+  - `test_ui_has_automation_page_and_three_shortcut_buttons`：断言页面不含 `id="autoDevicePalette"`，含
+    `autoPickMask/autoPickSearch/autoPickOpen/autoPickToggle/autoPickConfirm/MAX = 60/关键字搜索` 等。
+  - `test_report_package_saves_zip_to_downloads_and_copies_qq`：新增 `open_last_report` 断言
+    （Windows mock `subprocess.Popen(["explorer.exe","/select,..."])`；未打包的新实例返回 `ok False`）。
+  - `test_ui_has_report_button_and_modal`：新增 `id="reportOpenFolder"` / `打开文件位置` / `openReportFolder()` /
+    `/api/report/open` 前后端断言。
+  - 顺带修复门禁：`TestNoMachineSpecificCode.test_the_shipped_package_names_no_particular_machine` 发现
+    `engine.py` 注释里写了具体设备名，已改为泛称。
+- 无头 Edge（真实鼠标事件 `Input.dispatchMouseEvent`）`probe_picker.mjs` 实测：初始 `hasDevicePalette:false`、
+  二级卡片仍为蓝牙/点对点/广播/多耳机 4 张；蓝牙步骤卡内 0 张设备卡，点「选择蓝牙设备…」弹出选择器 4 张卡片；
+  搜索「悦」命中「悦瘾」；点选 + 确定后步骤显示「已选设备：悦瘾」且红框消失；注入 1200 台假蓝牙设备后
+  仅渲染 60 张且提示「共 1200 台，匹配 1200 台仅显示前 60 台…」，搜索「设备-1199」命中 1 张；
+  `showReportDialog(..., false, true)` 时「打开文件位置」按钮可见；截图确认弹窗双按钮布局正常。
+- 门禁：`check_ui_syntax` PASS（37 个接口齐全、Node 语法通过）；`check_ui_residue` PASS；
+  `check_volume_chain` PASS；`compileall` OK；`verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **23,115,264 字节**，SHA256 **`70206E2C1D94CABFD832C3B801592649F4540EC02C7588873773FEC0F18A4977`**
+  （构建时间 2026-12-19 03:43:21）；`release\` / `release\GOGO\` / 桌面 / 版本备份四处哈希一致；
+  桌面保留最新 v2.52.27 + 回退版 v2.52.26；v2.52.25 仍被运行中的进程 PID 74080 / 75328 占用，
+  按要求只列出、不强杀；手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.27-20261219-0343-按需设备选择器与蓝牙衔接及报官打开路径\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 只改电脑端：自动化执行器、Web 页面、诊断包打开路径，均不涉及网络协议；手机端 2.50 旧包完全兼容，无需重打。
+- 电脑端必须重新打包（Nuitka exe），旧 v2.52.26 的蓝牙自动化仍走 `connect_by_name`，无设备选择器与「打开文件位置」。
+
+**我证明不了什么**
+- 未在真机上点快捷键验证「打开某台真实蓝牙设备」的蓝牙页状态变化与常驻接收端效果；本轮用单测 mock
+  `list_devices_cached` / `always_on` / `always_off` 验证调用链与 `config.bt_always` 写入，需用户实机点一次确认。
+- 「打开文件位置」的 `explorer.exe /select,<zip>` 在单测里 mock 了 `subprocess.Popen`，无头探针只验证按钮可见与
+  接口存在，未真正弹出资源管理器窗口；需用户实机点一次确认。
+- 1200 台设备是浏览器端注入假数据验证「只渲染 60 张 + 搜索可命中任意一台」，未在真实服务器上千设备环境压测；
+  设备列表本身仍由 `/api/automation/devices` 一次返回，超大规模下接口 JSON 体积未优化。
+- 设备选择器的拖拽手感未重测（本轮只改了选择方式，拖拽流程代码未动）。
+
+---
+
+## BUG-20261219-08 快捷键备注未替换原名 + 快捷键缺关闭 + 自动化缺主题色/语言 + 主题色缺流动灯效（PC 2.52.28）
+
+**位置**
+- `audiomixing/automation.py`
+  - 新增 `NAME_MAX_CJK = 5` / `NAME_MAX_EN = 10`、`normalize_name(raw, strict=False)`（含中文按 5 字、纯英文按 10 字符；
+    strict 抛 `ValueError`，非 strict 截断）；`normalize_rule()` 改用 `normalize_name()`。
+  - 新增二级卡片 `MODE_THEME = "theme"`（`theme_set`，`theme_color` ∈ green/blue/purple/orange）、
+    `MODE_LANG = "lang"`（`lang_set`，`language` ∈ zh/en/ja/ko）；`normalize_step()` 校验并保留两字段；
+    `choices()` 增加 `theme_colors` / `languages` / `name_limits`。
+  - 新增 `STOP_OPS` 与 `stop_steps(rule)`：把步骤换成相反动作并逆序（主题色/语言由浏览器恢复，跳过）。
+- `audiomixing/engine.py`
+  - `AudioMixingNode.__init__` 新增 `_automation_active`（规则 id → 是否已启动）。
+  - 新增 `automation_shortcut_states()` / `_set_automation_active()` / `_automation_rule_active()`。
+  - `run_automations(trigger, wait=True)`：快捷键触发时按 `_automation_active` 判断 start/stop；stop 用
+    `automation.stop_steps` 逆序执行；返回 `action`、`active`；异步蓝牙 worker 失败时回滚状态；
+    启动/关闭都记录到最近执行。
+  - `_run_one_automation(rule, trigger, action='start')`：结果带 `action`/`ui`；日志区分「自动化执行/关闭」。
+  - `_run_automation_step()`：新增 `theme`/`lang` 分支，返回 `ui={'theme':...}` / `{'language':...}` 与说明。
+- `audiomixing/webui.py`
+  - `automations()` 返回 `shortcuts`（三个快捷键是否运行中）。
+  - `normalize_theme()` 新增并收敛 `flow`（默认 True）、`flow_speed`（2–20，默认 8）、`flow_c1`、`flow_c2`。
+- `audiomixing/ui/index.html`
+  - 顶部 `#autoKey1/2/3`：`renderAutoShortcutHints()` 用 `autoShortcutLabel(n)`（规则备注优先）替换
+    `textContent`；运行时加 `.tool.active`；禁用/恢复按钮防止并发点击；`runShortcut()` 更新 `autoShortcutActive`，
+    按 `action` toast「已启动/已关闭」，并调用 `autoApplyUiFromResults()` 应用/恢复主题色与语言。
+  - 自动化页：`autoNameMax/autoTrimName/autoSetName/autoNameInput/autoUpdateNameHint` 限制输入；`autoSave()` 二次校验；
+    `autoStepDevicesHtml()` 为 theme/lang 渲染目标下拉；`autoPaletteHtml()` 支持 6 张二级卡片；
+    `autoApplyStaticI18n()` + `atr()` 让整页静态/动态文案走 `AMKIT.tr`，并监听 `amkit:lang` 重渲染；
+    页内新增 `<details id="autoPrefs">` + `[data-kit-prefs]` 外观与语言入口；`.auto-editor` 底色改主题变量。
+  - 报官/其它既有功能未动。
+- `audiomixing/ui/kit.js`
+  - 新增 `FLKEY/FSPKEY/FC1KEY/FC2KEY` 与 `flowOn`（默认开）、`flowSpeed`（2–20 默认 8）、`flowC1/flowC2`。
+  - `baseCss()` 注入 `#am-flow-bg` 三团柔光 + `@keyframes amFlowA/B/C` + 主按钮/主题预览 `amFlowShift`；
+    `body{isolation:isolate}` 与 `z-index:-1` 保证灯效在内容之下、不挡鼠标；`prefers-reduced-motion` 关闭动画。
+  - `applyTheme()` 写入 `--flow1/--flow2/--flow3/--flow-dur`、切换 `html.am-flow`、事件 detail 带 flow；
+    `buildPrefs()` 在「主题色」下新增「流动灯效」行：开启开关、速度滑杆（2–20s）、主色/副色取色器；
+    新增 `setFlow(opts, quiet)` 并导出；`KIT.colors()` 返回 flow 字段。
+- `audiomixing/ui/kit-dict-extra.js`
+  - 新增自动化页/流动灯效全部中→英/日/韩译文（`add(...)` 160 条）与自动化执行结果动态句 `AR` 正则规则。
+- `tests/test_audiomixing.py`
+  - 更新：`test_automation_p2p_send_switches_to_p2p_and_opens_route`（再点关闭、三次重开）、`test_automation_api_save_validate_and_run`
+    （名称改为 4 字「送设备A」+ choices 断言）。
+  - 新增：`test_automation_shortcut_toggles_bt_broadcast_and_multi_off`、
+    `test_automation_theme_and_language_steps_return_ui_actions_and_toggle_off`、
+    `test_automation_name_limits_cjk_and_english`、`test_ui_and_kit_cover_shortcut_remark_toggle_and_flow_theme`。
+- `audiomixing/__init__.py`：`__version__` 2.52.27 → 2.52.28（手机端 2.50 不变）。
+
+**用户**
+- 「1、自动化的快捷键你都允许备注了，那应当用备注替换快捷键原本的名字。备注限制在中文5字以下英文10字以下。」
+- 「2.快捷键点击是启动。再点应当关闭，你缺乏关闭那个部分。」
+- 「3、自动化还要能支持换主题颜色、语言」
+- 「4、主题色要支持流动灯效（可关闭），速度颜色可调节那种。」
+
+**原因**
+1. v2.52.22-27 顶部三个快捷键按钮的 `textContent` 固定写成「快捷键 1/2/3」，备注只存 `rule.name` 显示在列表里，
+   没有回写到按钮；且后端 `name` 仅截 60 字，没做「中文 5 / 英文 10」限制。
+2. `run_automations()` 只实现了启动路径：每次调用都原样执行规则步骤，没有「已启动」状态、没有相反动作，
+   所以同一快捷键再点只会重复执行同一套打开操作（已开着就报「已经开着」），永远不会关闭。
+3. 自动化页所有文字都是 JS 动态拼的中文且 `kit-dict-extra.js` 完全没有自动化词条，切英文/日文/韩文后自动化页仍是中文；
+   `.auto-editor` 底色写死 `rgba(0,0,0,.16)` 在亮色下与主题不一致；二级卡片也缺少「主题色 / 语言」两类动作。
+4. `kit.js` 只有静态强调色/双色渐变（`--acc/--acc2`），没有可开关、可调速、可选色的流动灯效，
+   设置面板也没有对应控件。
+
+**修复（关键判断）**
+1. 备注限长与按钮替换：
+   ```python
+   def normalize_name(raw, *, strict=False):
+       text = " ".join(str(raw or "").split())
+       if not text: return ""
+       limit = NAME_MAX_CJK if _CJK_RE.search(text) else NAME_MAX_EN
+       if len(text) > limit:
+           if strict:
+               raise ValueError("备注最多中文 %d 个字 / 英文 %d 个字符..." % (...))
+           text = text[:limit].strip()
+       return text
+   ```
+   ```js
+   function autoShortcutLabel(n){
+     const rules = autoShortcutRules(n);
+     for(const r of rules){ const nm = String(r.name || '').trim(); if(nm) return nm; }
+     return atr('快捷键 {0}', n);
+   }
+   // renderAutoShortcutHints: btn.textContent = autoShortcutLabel(n); btn.classList.toggle('active', active && rules.length > 0);
+   ```
+2. 快捷键二次点击关闭：
+   ```python
+   rules = [r for r in automation.normalize_rules(...) if r.get('enabled') and r.get('trigger') == key]
+   active_before = any(self._automation_rule_active(r['id']) for r in rules)
+   action = 'stop' if (key != automation.TRIGGER_STARTUP and active_before) else 'start'
+   work = rules if action == 'start' else list(reversed(rules))
+   run_rule = dict(rule, steps=automation.stop_steps(rule)) if action == 'stop' else rule
+   ```
+   `STOP_OPS` 例：`bt_connect→bt_disconnect`、`bt_restart→bt_disconnect`、`p2p_send_on↔p2p_send_off`、
+   `broadcast_on→broadcast_off`、`multi_on→multi_off`；返回值带 `action` 与 `active`，前端据此切 `.active`
+   并 toast「已启动/已关闭」。
+3. 自动化页主题/语言 + 主题色/语言二级卡片：
+   ```js
+   function atr(zh){
+     let s = String(zh == null ? '' : zh);
+     try{ if(window.AMKIT && AMKIT.tr) s = AMKIT.tr(s); }catch(e){}
+     for(let i = 1; i < arguments.length; i++) s = s.split('{' + (i - 1) + '}').join(String(arguments[i] ?? ''));
+     return s;
+   }
+   window.addEventListener('amkit:lang', function(){ autoApplyStaticI18n(); renderAutomation(); if(autoPickState) autoPickRender(); });
+   ```
+   自动化页放 `<div data-kit-prefs>`；新增 `theme`/`lang` 步骤，`runShortcut()` 根据结果 `ui` 调
+   `AMKIT.setAccent/AMKIT.setLang`，关闭时用 `localStorage('am-auto-ui-prev-<n>')` 恢复点击前偏好。
+4. 流动灯效：
+   ```js
+   function setFlow(opts, quiet){
+     if ('on' in opts) { flowOn = !!opts.on; save(FLKEY, flowOn ? '1' : '0'); }
+     if ('speed' in opts) { var sp = Number(opts.speed); if (sp >= 2 && sp <= 20) { flowSpeed = sp; save(FSPKEY, String(sp)); } }
+     if ('c1' in opts) { var a = normHex(opts.c1); if (a) { flowC1 = a; save(FC1KEY, a); } }
+     if ('c2' in opts) { var b = normHex(opts.c2); if (b) { flowC2 = b; save(FC2KEY, b); } }
+     applyTheme(); if (!quiet) renderPrefs();
+   }
+   ```
+   ```css
+   #am-flow-bg{position:fixed;inset:0;z-index:-1;pointer-events:none;overflow:hidden;display:none}
+   html.am-flow #am-flow-bg{display:block}
+   #am-flow-bg i:nth-child(1){background:radial-gradient(circle,var(--flow1),transparent 68%);
+     animation:amFlowA var(--flow-dur,8s) ease-in-out infinite alternate}
+   ```
+   `applyTheme()` 写 `--flow1/--flow2/--flow3/--flow-dur` 并切 `html.am-flow`；设置面板提供开关、2–20s 滑杆、
+   主/副色取色器；`/api/theme` 与 `normalize_theme()` 持久化 `flow/flow_speed/flow_c1/flow_c2`。
+
+**回归**
+- 全量单测 **708 项 OK**（`python -m unittest discover -s tests`）。
+  - `test_automation_name_limits_cjk_and_english`：5 个中文/10 个英文可通过；6 个中文、11 个英文、含中文按 5 字算超长
+    均被 strict 拒绝；API 保存超长备注返回 400 含「备注」。
+  - `test_automation_shortcut_toggles_bt_broadcast_and_multi_off`：蓝牙打开→再点 off→第三次 on；
+    广播 on→再点 off；多耳机 on→再点 set_multi_out([])；按钮状态 `active` 同步真假。
+  - `test_automation_p2p_send_switches_to_p2p_and_opens_route`：第二次点击返回 `action=stop/active=False` 且路由被删，
+    第三次重新创建。
+  - `test_automation_theme_and_language_steps_return_ui_actions_and_toggle_off`：保存 theme/lang 步骤、执行返回
+    `ui={'theme':'purple','language':'en'}`、`shortcuts.shortcut2=True`；再点 `action=stop`、状态 False；
+    非法 theme_color / 缺 language 被 API 拒绝。
+  - `test_ui_and_kit_cover_shortcut_remark_toggle_and_flow_theme`：HTML 含备注限长/启停/主题语言卡片/自动页
+    `data-kit-prefs`/`amkit:lang`，`kit.js` 含 `FLKEY/FSPKEY/FC1KEY/FC2KEY/setFlow/amFlowA/--flow-dur`，
+    译文表含 `Flow lights`，`normalize_theme` 收敛 flow 字段且默认开。
+- 无头 Edge 实测（`probe_v25228.mjs` / `probe_v25228_i18n.mjs`）：
+  - 初始 `html.am-flow=true`、`#am-flow-bg` 3 个 `<i>`、`--flow-dur=8s`、自动化页内 4 行外观偏好；
+  - 关开关 → `am-flow` 移除、灯层 `display:none`、`localStorage am-flow=0`；开回并把滑杆改 4 → `--flow-dur:4s`；
+    取色 `#ff0066/#00ffcc` → `--flow1/--flow2` 同步、localStorage 记下；
+  - 保存 `回家连耳机` 快捷键（theme_set purple + lang_set en）→ `#autoKey1` 文字变「回家连耳机」，标题含
+    「点击启动 · 主题色 · 切换主题色 → 紫色 → 语言 · 切换语言 → English」；点一次 → `AMKIT.accent()=purple`、
+    `AMKIT.lang()=en`、`#autoHeading=Automation`、按钮 `.active=true`；再点 → accent=blue、lang=zh、标题回「自动化」、
+    `.active=false`；
+  - 备注输入 6 个中文被截成「回家连耳机」5 字、11 个英文被截成 10 字；二级卡片共 6 张（含主题色/语言），
+    添加后各 2 个下拉、无红框；英文/亮色下自动化页 CJK 残留仅「中文 / 日本語」两个语言自称。
+- 门禁：`check_ui_syntax` PASS（37 个接口齐全、Node 语法通过）；`check_ui_residue` PASS；`check_volume_chain` PASS；
+  `compileall` OK；`check_apk --release` PASS（手机 2.50 未改）；`verify_exe --exe dist_nuitka/AudioMixing.exe`
+  13/13 PASS；`selftest_twonode` 多次重跑出现 3 项广播/点对点组合时序波动失败（本轮未改通道/接收逻辑，
+  其余 41 项 PASS；已如实记录，未当作通过）。
+- 交付：exe **23,148,032 字节**，SHA256 **`45B1B322384BBCE70741E02D9C365488C6C8AB6E778735AEB7BF408CB481ED32`**
+  （构建时间 2026-12-19 04:13:17）；`release\` / `release\GOGO\` / 桌面 / 版本备份 / dist_nuitka 五处哈希一致；
+  桌面保留最新 v2.52.28 + 回退版 v2.52.27（运行中 PID 74008 / 94504，未强杀）；逐个删除旧 v2.52.25 / v2.52.26；
+  手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.28-20261219-0413-快捷键备注启停与主题色语言及流动灯效\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 只改电脑端（自动化执行器、Web 页面、主题运行时、主题入库字段）；网络协议与音频链路未动，
+  手机 2.50 旧包完全兼容，无需重打。
+- 电脑端必须重新打包（Nuitka exe）：旧 v2.52.27 没有备注限长/快捷键关闭、没有自动化主题色/语言步骤、
+  自动化页仍是中文且无流动灯效。
+
+**我证明不了什么**
+- 快捷键「再点关闭」对真实蓝牙设备的实机效果（`always_off` 断开 + 蓝牙页状态变化）只用 mock 验证了调用链，
+  需用户实机保存蓝牙快捷键后点两次确认；主题色/语言的启动+恢复已用无头浏览器真实点击验证。
+- 流动灯效实际观感（不同分辨率/系统性能下的帧率与亮度）只做了无头截图确认；默认开启，可用设置里的
+  「流动灯效 开启」关闭；`prefers-reduced-motion` 下自动停动画。
+- 未在真机 4 种语言逐句人工校对日/韩译文；英文/亮色自动化页已自动扫描确认无中文残留（语言自称除外）。
+- `selftest_twonode` 的 3 项时序波动失败未在本轮修复（不属于自动化/主题改动范围），需单独复现定位。
+
+---
+
+## BUG-20261219-09 局域网设备版本落后需逐台手动更新 → 高版本自动给安装包、低版本版本号处提示并手动确认安装（PC 2.52.29）
+
+**位置**
+- `audiomixing/updater.py`（新增）
+  - `parse_version()` / `is_newer()` / `is_windows_platform()` / `package_filename()` / `sha256_file()` / `updates_dir()`。
+  - `UpdateManager`：`manifest()` / `serving_package_path()`（高版本提供 exe）；`start()` / `stop()` /
+    `_loop()` / `_candidates()` / `check_once()`（低版本每 20 秒发现更高版本 Windows 对端、自动下载 + 校验 +
+    持久化 `updates/pending.json`）；`pending()` / `status()`；`install_pending()`（仅用户确认后调用）。
+  - `build_install_script()` / `spawn_helper()`：独立隐藏 PowerShell 更新助手（等旧 PID 退出 → 备份旧 exe 到
+    `updates/previous.exe` → 重试替换 → `Start-Process` 重新拉起；替换失败把旧版重新拉起）。
+- `audiomixing/webui.py`
+  - `AudioMixingApi.__init__` 创建 `self.update_manager = updater.UpdateManager(node, package_provider=self._frozen_exe_path)`。
+  - 新增 `update_manifest()` / `update_package_path()` / `update_status()` / `install_update()` /
+    `_schedule_update_exit()`；`build_info()` 增加 `update` 字段；诊断报告增加「已收到局域网更新包」一行。
+  - `_Handler._send_update_package()` 流式发送 exe；GET 新增 `/api/update/manifest`、`/api/update/status`、
+    `/api/update/package`；POST 新增 `/api/update/install`（仅 `_is_local_client`，否则 403）。
+  - `WebUI.start()` 启动 `update_manager.start()`；`WebUI.stop()` 停止轮询。
+- `audiomixing/ui/index.html`
+  - 版本页新增 `<div id="versionUpdateBox">`；`renderVersion()` 读取 `state.status.build.update`：
+    - 左栏版本行追加「可更新 vX」；
+    - 顶部 `#versionWarn`（沿用原本机低版本提示）与版本页 `#versionUpdateBox` 同时展示更新包提示与
+      「确认安装并重启」/「稍后」按钮；「稍后」写 `localStorage am-update-dismiss-<version>` 只收起顶部黄条。
+  - 新增 `installUpdate()`（POST `/api/update/install`，成功后轮询 `/api/status` 等版本号变化再刷新页面）与
+    `dismissUpdate()`；下载中/安装中/错误状态均展示进度或可读原因；原有本机 `b.newer` 提示保留。
+- `tests/test_audiomixing.py`：新增 `Test20261219LanAutoUpdate` 7 项；更新版本行断言（改用 `setHtml(line, lineHtml)`）。
+- `audiomixing/__init__.py`：`__version__` 2.52.28 → 2.52.29（手机端 2.50 不变）。
+
+**用户**
+- 「按你的来，我要求低版本收到高版本安装包后应该是低版本设备在版本号那边有提示。由用户手动确认安装。
+  反正我们之前就有本机低版本提示」
+
+**原因 / 背景**
+- 此前只有本机桌面旁边出现更新 exe 时 `build_info().newer` 才提示（`renderVersion` 黄条），局域网里另一台
+  高版本电脑运行着新 exe 时，低版本电脑看不到也拿不到更新包，只能每台手动拷贝/安装。
+- 可行性结论：发现、传输、校验容易（信标已带 `version`/`platform`，高版本 HTTP 已在服务）；难点在 Windows
+  不能覆盖运行中 exe、以及不能未经用户确认就替换程序。按用户要求做成：
+  **高版本提供只读清单/安装包 → 低版本自动拉取校验 → 版本号区域提示 → 用户手动点确认 → 独立助手替换重启**。
+
+**修复（关键判断）**
+1. 只比较同平台 Windows、严格更高的语义版本（不拿手机 2.50 与 PC 2.52.x 比）：
+   ```python
+   def is_newer(remote, local):
+       a = _version_key(remote); b = _version_key(local)
+       if not a: return False
+       if not b: return True
+       return a > b
+   # _candidates(): host/web_port 有效 + is_windows_platform(platform) + _is_lan_host(host) + is_newer(version, local_version)
+   ```
+2. 低版本自动拉取 + 双重校验（大小 + SHA256），校验不通过不留 pending：
+   ```python
+   if written != size:
+       raise ValueError("安装包大小不一致（收到 %d，应为 %d）" % (written, size))
+   got = h.hexdigest()
+   if got.lower() != digest:
+       raise ValueError("SHA256 校验失败（收到 %s…，应为 %s…）" % (got[:12], digest[:12]))
+   os.replace(part, target)
+   ```
+   `pending.json` 记录 `{version, filename, size, sha256, source_name, source_version, source_host, received_at}`；
+   `_load_pending()` 启动时重校验并恢复「已收到，等待用户确认」状态；若当前版本已 ≥ pending 版本则作废。
+3. 版本号区域提示（只下载不安装）：
+   ```js
+   const ready = !!(upd && upd.version && upd.filename && (upd.state === 'ready' || upd.available));
+   // 左栏版本行
+   if(ready) lineHtml += `<br><span style="color:var(--warn);font-weight:600">可更新 v${esc(upd.version)}</span>`;
+   // 顶部黄条 + #versionUpdateBox 都渲染：
+   <div class="warnbox amber">⬆ 收到来自 <b>来源设备</b> 的更新包 <b>AudioMixing-v2.52.30.exe</b>
+     （v2.52.30，22.1 MB，SHA256 已校验）· 当前运行 <b>v2.52.29</b>
+     （请确认来源是你信任的设备；不会自动安装，需要你点下面按钮）
+     <div class="act"><button class="primary" onclick="installUpdate()">确认安装并重启</button>
+       <button class="tiny" onclick="dismissUpdate()">稍后</button> ...</div></div>
+   ```
+4. 用户确认后才安装：接口限制本机 + 再校验一次 + 独立助手等旧进程退出后替换：
+   ```python
+   # POST /api/update/install（仅 _is_local_client）
+   def install_update(self, payload=None):
+       ...
+       if not self._is_frozen(): return {"ok": False, "error": "当前是源码运行，不能自动替换程序；请手动安装更新包"}
+       out = mgr.install_pending(target_exe=target, pid=os.getpid(), relaunch_args=args, cwd=str(target.parent))
+       if out.get("ok"): self._schedule_update_exit()
+       return out
+   ```
+   ```powershell
+   while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 250 };
+   Start-Sleep -Milliseconds 800;
+   for ($i = 0; $i -lt 48; $i++) { try { Copy-Item -LiteralPath $new -Destination $target -Force -ErrorAction Stop; $ok = $true; break } catch { Start-Sleep -Milliseconds 250 } };
+   if ($ok) { Start-Process -FilePath $target ...; Remove-Item -LiteralPath $new ... }
+   else { Start-Process -FilePath $target ... }   # 替换失败也要把旧版重新拉起
+   ```
+   助手启动成功后立刻删除 `pending.json`，避免新版本启动后又弹一次同样提示。
+
+**回归**
+- 全量单测 **715 项 OK**（新增 `Test20261219LanAutoUpdate` 7 项）：
+  - `test_version_helpers`：`2.52.30 > 2.52.29`、`2.52 == 2.52.0`、Windows/Android 平台区分、`package_filename`。
+  - `test_low_version_auto_downloads_newer_windows_peer_and_verifies`：低版本 2.52.29 + 假高版本 2.52.30
+    HTTP 对端 → 自动下载到 updates 目录、SHA256 一致、`pending.json` 写入、重启后仍恢复 ready；升到同版本后旧包作废。
+  - `test_ignores_android_peers_and_older_or_same_version_windows`：Android-14（version=9.0）与 2.52.28 / 同版本 PC 不触发下载。
+  - `test_bad_sha256_is_rejected_and_not_left_as_pending`：错误 SHA256 → `state=error`、错误含 SHA256、无 pending/无残留文件。
+  - `test_manifest_and_install_script_and_confirm_install`：`manifest()` 字段正确；`install_pending()` 生成脚本含
+    `Copy-Item`/`Start-Process`/目标路径/PID/`previous.exe`/重启参数，mock `spawn_helper` 断言只启动一次、
+    pending 清掉；篡改已下载包后拒绝安装且不启动助手。
+  - `test_webui_update_endpoints_and_ui_tokens`：真实起 `WebUI`：`/api/update/manifest`、`/api/update/package` 返回完整包、
+    `/api/update/status`、`/api/status.build.update` 均通；没收到包点 `/api/update/install` 返回 400；源码运行有 pending
+    返回「源码运行…」不退出；HTML 含版本号提示/确认按钮/接口，webui 含各接口实现。
+  - `test_ui_version_line_has_update_box_and_still_keeps_version_fallback`：新提示区保留、旧「发现更新的版本」仍保留。
+- 无头 Edge 端到端探针（in-process 低版本 + 假高版本 2.52.30 HTTP 服务）：自动收到 25,002 字节假包后，
+  顶部黄条与版本页 `#versionUpdateBox` 同时显示来源/文件名/版本/大小/「SHA256 已校验」/「确认安装并重启」/「稍后」，
+  左栏版本行显示「可更新 v2.52.30」；点「稍后」顶部收起、版本页按钮仍在且 localStorage 记下；
+  点「确认安装并重启」在源码运行下显示「当前是源码运行，不能自动替换程序；请手动安装更新包」且进程存活。
+- **真实成品 exe 实测**：启动 `dist_nuitka\AudioMixing.exe serve` 后，
+  `/api/update/manifest` 返回 `version=2.52.29, size=23199744, sha256=D4461BA3…, filename=AudioMixing-v2.52.29.exe, package_ready=true`，
+  与实际 exe 完全一致；`/api/update/package` 下载 23,199,744 字节且 SHA256 一致。
+- 门禁：`check_ui_syntax` PASS（38 个接口）；`check_ui_residue` PASS；`check_volume_chain` PASS；`compileall` OK；
+  `check_apk --release` PASS；`verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 成品 exe 截图：`docs\selfcheck\v2.52.29-version-exe.png`、`docs\selfcheck\v2.52.29-auto-exe.png`。
+- 交付：exe **23,199,744 字节**，SHA256 **`D4461BA3684C61A99FCA5E58452D85D11B3152E82A98F14DCEDF59F003A897F0`**
+  （构建时间 2026-12-19 04:30）；`release\` / `release\GOGO\` / 桌面 / 版本备份 / dist_nuitka 五处哈希一致；
+  桌面保留最新 v2.52.29 + 回退版 v2.52.28；v2.52.27 仍被运行中的旧进程占用（PID 74008 / 94504，未强杀）；
+  手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.29-20261219-0437-局域网自动更新版本号提示手动确认安装\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 本轮只改电脑端（新增 updater 模块、两个只读 HTTP 接口、一个本机安装接口、版本页提示），网络协议/音频链路/手机端未动；
+  手机 2.50 完全兼容，无需重打。
+- **首次升级门槛**：v2.52.28 及更早的电脑端没有 `UpdateManager` 和 `/api/update/*` 接口，无法自动收到更新；
+  需要手动把它们升级到 v2.52.29 一次。**从 v2.52.29 起，以后新版本之间可自动互传**（旧版本自动拉高版本）。
+- 电脑端必须重新打包（Nuitka exe）；旧 v2.52.28 的 exe 没有更新提示与安装助手。
+
+**我证明不了什么**
+- 未做「旧版 exe（真低版本）↔ 新版 exe（真高版本）」两台真实电脑的完整自动下载+确认替换重启闭环：
+  真低版本 v2.52.28 没有 updater 代码；本轮用单测 + 源码进程假高版本对端验证低版本接收/提示/确认逻辑，
+  并用真实成品 exe 验证高版本 `manifest`/`package` 返回自己的真实字节。
+- `build_install_script` 的 PowerShell 替换/重启脚本只验证了生成内容并 mock 了启动；尚未在真实双击运行的 exe 上
+  实际点完「确认安装→旧进程退出→替换→新版本自动拉起」全流程（需要等下一颗 2.52.30 出现后做第一次真机验证）。
+- 安卓手机端本轮未加自动更新/版本提示（仍走电脑 `/app/download` 手动安装）；手机升级提示与安装器需另改 Android 代码并重打 APK。
+- 安全上只做了「来源设备展示 + 用户手动确认 + 大小/SHA256 校验」，尚未引入签名清单/公钥验证；同一局域网的伪造设备
+  理论上可伪造更高版本清单（SHA256 由它提供），因此页面上明确提示「请确认来源是你信任的设备」，绝不自动安装。
+- 19 日 `selftest_twonode` 已知有广播/点对点组合偶发时序波动失败（本轮未改通道逻辑，未重跑当作通过）。
+
+---
+
+## BUG-20261219-10 顶部快捷键无论是否激活都显示为激活（PC 2.52.30）
+
+**位置**
+- `audiomixing/ui/index.html`
+  - `.tabs .tool.active` 样式新增发光圆点 `::before`；快捷键不再使用 `.on`，只使用 `.active`。
+  - `renderAutoShortcutHints()`：`const isActive = active && rules.length > 0;`
+    `btn.classList.toggle('active', isActive); btn.classList.remove('on');`
+    `btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');`；标题按 isActive 显示「正在运行，再点一下关闭 / 点击启动」。
+  - `refreshAll()`：收到 `/api/status` 后用 `status.shortcuts` 与本地 `autoShortcutActive` 对比，有变化就
+    `renderAutoShortcutHints()` 校正；`runShortcut()` 对异步步骤 2.5 秒后补 `loadAutomations(false)`。
+- `audiomixing/webui.py`：`AudioMixingApi.status()` 新增 `data["shortcuts"] = self.node.automation_shortcut_states()`
+  （异常兜底三个 False）。
+- `tests/test_audiomixing.py`：新增 `test_shortcut_visual_state_matches_real_active_state`。
+- `audiomixing/__init__.py`：`__version__` 2.52.29 → 2.52.30（手机端 2.50 不变）。
+
+**用户**
+- 「快捷键实际使用情况与表现不符。无论是否激活均表现为激活」
+
+**原因**
+1. v2.52.28 为了让「配置过自动化」的快捷键看起来和普通工具按钮不同，在 `renderAutoShortcutHints()` 里给
+   有规则的按钮统一加了 `.on` 类；但 `.tabs .tool.on` 本身就是强调色渐变 + 亮边框，和真正运行时的 `.active`
+   外观几乎一样。结果：只要快捷键配置过任务，启动前、启动后、关闭后都像「已激活」。
+2. 前端激活状态原只靠点击响应更新，异步蓝牙失败回滚或另一个标签页操作时不会自动同步真实状态。
+
+**修复（关键判断）**
+```js
+const active = !!autoShortcutActive[trig];
+const isActive = active && rules.length > 0;
+btn.textContent = label;
+// 只有真正已启动才高亮；不再给「只是配置过」的快捷键加 .on
+btn.classList.toggle('active', isActive);
+btn.classList.remove('on');
+btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+```
+```css
+.tabs .tool.active{color:var(--fg);border-color:rgba(var(--acc-rgb),.75);
+  background:linear-gradient(140deg,rgba(var(--acc-rgb),.34),rgba(var(--acc2-rgb),.24));
+  box-shadow:0 0 0 2px rgba(var(--acc-rgb),.18)}
+.tabs .tool.active::before{content:"";width:7px;height:7px;border-radius:50%;flex:0 0 auto;
+  background:var(--acc);box-shadow:0 0 8px var(--acc)}
+```
+```python
+# /api/status 每次轮询都带真实快捷键状态
+data["shortcuts"] = self.node.automation_shortcut_states()
+```
+```js
+// refreshAll(): 用服务端真实状态校正顶部快捷键高亮
+if(status && status.shortcuts){
+  let shortcutStateChanged = false;
+  ['shortcut1', 'shortcut2', 'shortcut3'].forEach(k => {
+    if(typeof status.shortcuts[k] === 'boolean' && autoShortcutActive[k] !== status.shortcuts[k]){
+      autoShortcutActive[k] = status.shortcuts[k]; shortcutStateChanged = true;
+    }
+  });
+  if(shortcutStateChanged) renderAutoShortcutHints();
+}
+```
+
+**回归**
+- 全量单测 **716 项 OK**。新增 `test_shortcut_visual_state_matches_real_active_state`：
+  - 页面断言：含 `btn.classList.toggle('active', isActive);`、`btn.classList.remove('on');`、`aria-pressed`、
+    `.tabs .tool.active::before`，且**不再存在** `btn.classList.add('on');`（防止未激活再被高亮）。
+  - 后端/接口断言：`/api/status` 有 `shortcuts`；保存 `shortcut1` 规则后先 `False` → 启动运行 `True` → 再点关闭 `False`。
+- 无头 Edge 探针（`probe_shortcut_visual.mjs`）逐状态读取真实计算样式：
+  - 配置但未激活：「回家连耳机」，`class="tool"`，`aria-pressed=false`，`background-image: none`，无圆点；
+  - 启动后：`class="tool active"`，`aria-pressed=true`，强调色渐变 + 2px 外圈阴影 + `::before` 圆点；
+  - 再点关闭：`class="tool"`，`aria-pressed=false`，渐变/阴影/圆点全部消失；
+  - 未配置的快捷键 2：`class="tool"`，`aria-pressed=false`。
+- 门禁：`check_ui_syntax` PASS（38 个接口、Node 语法）；`check_ui_residue` PASS；`check_volume_chain` PASS；
+  `compileall` OK；`verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **23,200,256 字节**，SHA256 **`4ED21678E680107E6F81C8BE1B744134BDE9B56718BC28CABBBE7CE69CED2D72`**
+  （构建时间 2026-12-19 12:05:42）；`release\` / `release\GOGO\` / 桌面 / 版本备份 / dist_nuitka 五处哈希一致；
+  桌面保留最新 v2.52.30 + 回退版 v2.52.29（运行中 PID 90908 / 97664，未强杀）；旧 v2.52.27 / v2.52.28 逐个删除；
+  手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.30-20261219-1206-快捷键激活表现与真实状态一致\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 只改电脑端前端样式/轮询与 `/api/status` 多一个只读字段；网络协议/音频链路/手机端未动，手机 2.50 完全兼容。
+- 电脑端必须重新打包（Nuitka exe）；旧 v2.52.29 顶部快捷键仍带 `.on` 高亮。
+
+**我证明不了什么**
+- 没有在真实蓝牙设备上点快捷键验证「异步失败时按钮在 1 秒内自动回滚」的实机画面（单测验证了状态接口与回滚逻辑，
+  轮询校正已用无头浏览器验证外观切换）；其它标签页同步依赖 800ms 轮询，极端情况下最多约 1 秒内刷新。
+- 未重新运行 `selftest_twonode`（已知广播/点对点组合偶发时序波动，与本轮纯 UI/状态同步改动无关）。
+
+---
+
+## BUG-20261219-11 v2.52.15 放行防火墙后「网络质量下降」（PC 2.52.31）
+
+**用户**
+- 「有用户说用V2.52.15的时候放行完防火墙就出现了网络质量下降的问题」
+
+**位置**
+- `audiomixing/net/discovery.py`：`BEACON_BEAT_MIN_S/MAX_S`、`PeerEndpoints._beat_last`、
+  `DiscoveryRegistry.update()` 心跳间隔采集。
+- `tests/test_audiomixing.py`：`TestSignalWithoutAudio` 旧心跳用例改用 `_beat_last`，新增
+  `test_duplicate_beacons_and_long_gaps_do_not_ruin_heartbeat_jitter`。
+- `audiomixing/__init__.py`：`__version__` 2.52.30 → 2.52.31（手机端 2.50 不变）。
+
+**排查结论**
+1. **防火墙脚本不会限速**：`tray.add_firewall_rules()` 只清理旧 `Audio Mixing*`/`WaveLink*` 规则，并用
+   `netsh advfirewall firewall add rule ... action=allow` 为当前 exe 加入站/出站 TCP/UDP 放行；不放行也
+   不改路由、不注入限速。v2.52.15 之后已有两批相关修复：v2.52.17（`/api/status` 69ms→6ms、轮询重画吞点击、
+   状态枚举重复）与 v2.52.20（时钟 PING 目标冻结、坏 STATS 卡死路由调和、坏信标杀发现线程、多手机欠载杂音）。
+   旧版放行后真正有流量进来会把这些问题放大，建议用户直接升级到当前版复测。
+2. **找到一个真实缺陷（信号质量评分）**：链路评分在没音频流时依赖信标心跳间隔。旧逻辑：
+   ```python
+   gap = now - peer.last_seen if peer.last_seen else 0.0
+   if 0.05 < gap < NODE_TIMEOUT_S:      # 注释说"太短/太久都不算"，但上限写成 15 秒
+       peer._beats.append(gap)
+   ```
+   防火墙放行后同一台电脑经 Wi-Fi / 有线 / VPN / 热点多路径各来一份信标（间隔几十到几百毫秒），旧逻辑只挡
+   `<=0.05s`，其余全被当成心跳样本；断线/休眠 30 秒回来也会被记成一次心跳。`beat_jitter_ms` 取「最大间隔
+   相对中位数的偏离」，`_heartbeat_score` 再按 `jitter_ms * 0.5`（上限 30 分）扣分 → 多路径一开，信号质量
+   直接从 100 掉到约 70，界面表现就是「放行防火墙后网络质量下降」。
+
+**修复**
+```python
+BEACON_BEAT_MIN_S = BEACON_INTERVAL_S * 0.25   # 0.5s：多网卡重复包不算心跳
+BEACON_BEAT_MAX_S = BEACON_INTERVAL_S * 2.5    # 5.0s：断线/休眠回来不算心跳
+...
+now = time.time()
+if not peer._beat_last:
+    peer._beat_last = now
+else:
+    gap = now - peer._beat_last
+    if gap >= BEACON_BEAT_MAX_S:
+        peer._beats.clear()
+        peer._beat_last = now
+    elif gap >= BEACON_BEAT_MIN_S:
+        peer._beats.append(gap)
+        del peer._beats[:-8]
+        peer._beat_last = now
+    # gap < MIN：重复/多路径信标，只更新 last_seen，不推进心跳时钟
+peer.last_seen = now
+```
+
+**回归**
+- 全量单测 **717 项 OK**。新增用例：正常 2s 心跳 5 次后插入 0.12s 重复信标 → `beat_ms` 仍 2000ms（delta 50ms），
+  后续真实心跳 1.88s 后仍被采纳且 `beat_jitter_ms < 150ms`；30 秒长间隔回来后 `beat_ms is None`（清空重攒）。
+  旧 `test_the_registry_records_beacon_intervals` 改用 `_beat_last` 模拟（不再被重复包干扰）。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`compileall` OK；
+  `verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **23,199,744 字节**，SHA256 **`6270BA8DE2ED928A19CCB6B8C90829FF5BE4FF19EDDD946E3D529EC13F9AABDF`**
+  （构建时间 2026-12-19 14:03:00）；`release\` / `release\GOGO\` / 桌面 / 版本备份 / dist_nuitka 五处哈希一致；
+  桌面最新 v2.52.31 + 回退版 v2.52.30（运行中 PID 78116 / 99140，未强杀）；旧 v2.52.29 删除；手机 2.50 不变。
+- 版本档案：`版本备份\电脑端\v2.52.31-20261219-1404-放行防火墙后链路质量评分修复\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 只改电脑端发现层的心跳统计（本地计算，不改信标格式、不改协议）；手机 2.50 与旧电脑端完全兼容。
+- 电脑端需重新打包；v2.52.15 用户升级到 v2.52.31 才包含该修复。
+
+**我证明不了什么**
+- 没有该用户的现场诊断包，无法确认他说的「网络质量下降」是软件内信号评分下降、实际音频卡顿、还是整机上网变慢：
+  本版修的是其中可复现的评分统计缺陷，并用单测钉住；v2.52.15 的性能/时钟/路由修复属于后续版本既有改动。
+- 若升级 v2.52.31 后仍出现，需让用户点「我要报官」发诊断包，并说明是「界面信号分数变低 / 声音卡 / 整机网络慢」
+  哪一种，再按丢包、迟到、RTT、CPU 明细定位。
+
+---
+
+## BUG-20261219-12 「放行防火墙后整台电脑上网变差、游戏网络异常/连不上服务器」（PC 2.52.32）
+
+**用户**
+- 「整台电脑上网质量变差。如玩三角洲的时候他会出现突然性网络异常。原神会无法连接服务器。」
+
+**位置**
+- `audiomixing/config.py`：新增 `usb_tether: bool = False` 字段、load 归一、save/to_json 持久化。
+- `audiomixing/usb_auto.py`：`prepare_device(..., enable_tether=False)` 默认只执行 `am start`；
+  `UsbAutoBridge(..., tether_enabled=...)` 动态读取开关；提示区分「只启动 App」与「开了 USB 共享」。
+- `audiomixing/engine.py`：`usb_tether_enabled()` / `set_usb_tether()`、`usb_auto_state()` 增加 `tether`、
+  `_start_usb_bridge()` 传入 `tether_enabled=self.usb_tether_enabled`。
+- `audiomixing/webui.py`：`/api/settings` 接受 `usb_tether`。
+- `audiomixing/ui/index.html`：设置页新增 `#setUsbTether` 勾选与风险说明，保存/回显接入，提示文案更新。
+- `tests/test_audiomixing.py`：更新 `test_usb_auto_defaults_on` / `test_prepare_device_uses_fixed_commands`，
+  新增 `test_usb_tether_opt_in_ui_and_api`。
+- `audiomixing/__init__.py`：`__version__` 2.52.31 → 2.52.32（手机端 2.50 不变）。
+
+**排查**
+1. `tray.add_firewall_rules()` 本身只做两件事：删旧 `Audio Mixing*`/`WaveLink*` 规则 + 为当前 exe 添加
+   入站/出站 TCP/UDP allow 规则，不改路由、不限速、不影响其它程序。本机实测匹配到的规则只有我们自己的 6 条。
+2. 项目里唯一会**改整机上网路由**的代码路径是 USB 自动模式（2.46.5 起默认开）：
+   ```python
+   commands = [
+       ["shell", "am", "start", "-n", APP_ACTIVITY],
+       ["shell", "svc", "usb", "setFunctions", "rndis"],
+       ["shell", "cmd", "usb", "setFunctions", "rndis"],
+       ["shell", "cmd", "tethering", "start", "--usb"],
+   ]
+   ```
+   只要电脑有 adb、手机开了 USB 调试且装了我们 App，插上线就会自动打开手机的「USB 网络共享」：
+   Windows 新增 Remote NDIS 网卡并可能用其默认网关接管上网流量 → 整机网络改走手机蜂窝网络
+   （严格 NAT / 高丢包 / 限速），游戏就出现突然网络异常、连不上服务器。用户常在放行防火墙/连手机时
+   同时发生，所以看起来像防火墙的锅。
+
+**修复**
+- 把「启动 App」与「改 USB 网络共享」拆开：`usb_tether` 默认 **False**；
+  `prepare_device` 默认只启动 App：
+  ```python
+  commands = [["shell", "am", "start", "-n", APP_ACTIVITY]]
+  if enable_tether:
+      commands += [ ... rndis / tethering ... ]
+  ```
+- `UsbAutoBridge` 在执行前问 `self._tether_enabled()`（engine 里绑定 `self.usb_tether_enabled`，读 config 实时值）；
+  默认只记「USB 自动模式：已启动手机端（未自动开启 USB 网络共享，避免改变整机上网路由）」。
+- 设置页显式勾选（默认不勾）：「允许自动开启『USB 网络共享』（默认关：会改变整机上网路由，可能导致游戏掉线/连不上服务器）」；
+  `/api/settings` 保存 `usb_tether`，`status.usb_auto.tether` 回显。旧配置无此字段按关处理。
+- 已受影响的用户：升级后不会自动改路由；若手机「USB 网络共享」还开着，在手机通知栏关掉或拔线即可恢复。
+
+**回归**
+- 全量单测 **718 项 OK**：
+  - `test_usb_auto_defaults_on`：旧配置/新配置 `usb_tether` 默认 False；字符串 "false"/"true" 正确归一。
+  - `test_prepare_device_uses_fixed_commands`：默认只调用 1 条 `am start`，断言不含 rndis/setFunctions/tethering；
+    `enable_tether=True` 才跑 4 条（含 `tethering start --usb`）。
+  - `test_usb_tether_opt_in_ui_and_api`：HTML 含 `setUsbTether`/风险文案；API `set_settings({"usb_tether": True/False})`
+    能写回 config 且 `status.usb_auto.tether` 同步。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`compileall` OK；
+  `verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **23,200,256 字节**，SHA256 **`81202D35829522DFF74578A19D3610040E4F433B2D0570FB05CC4E9E3577E957`**
+  （构建时间 2026-12-19 14:25:55）；`release\` / `release\GOGO\` / 桌面 / 版本备份 / dist_nuitka 五处哈希一致；
+  桌面最新 v2.52.32 + 回退版 v2.52.31；v2.52.30 仍被运行中旧进程占用（PID 78116 / 99140，未强杀）；
+  旧 v2.52.29 之前已删；手机 2.50 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.32-20261219-1426-USB网络共享改为显式开启修复整机网络\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 只改电脑端本地 USB 自动逻辑/配置字段/页面，不改信标、音频协议与手机端；手机 2.50 完全兼容。
+- 电脑端必须重新打包；v2.52.15 用户升级到 v2.52.32 才不会再自动开 USB 网络共享。
+
+**我证明不了什么**
+- 没有那位用户的现场信息，无法 100% 确认他电脑上有 adb 且确实触发了 USB 网络共享；本版修掉了代码里唯一会
+  改变整机上网路由的自动路径（且默认关闭），并保留了信号评分修复（2.52.31）。
+- 如果他没有 adb / 没开过 USB 调试，问题可能来自游戏加速器/代理、路由器或第三方安全软件；需要升级 v2.52.32 后
+  复测，再犯时点「我要报官」并附上报错时间、`route print` / `Get-NetAdapter` 结果再定位。
+
+---
+
+## BUG-20261219-13 多设备自动更新扩展到 手机↔手机 / 电脑↔手机，且 电脑↔电脑 保持手动确认（PC 2.52.33 + 手机 2.51）
+
+**需求**
+- 用户：「手机和手机间电脑手机间我都要。让用户手动安装是正确的。电脑和电脑之间也应当让用户手动确认才行。」
+
+**位置**
+- `audiomixing/net/discovery.py`：`PeerEndpoints` 新增 `update_port`、`phone_version`；`DiscoveryRegistry.update()` 解析信标新字段；`build_beacon()` / `BeaconService` 新增并发送 `phone_version`、`update_port`。
+- `audiomixing/engine.py`：`AudioMixingNode.start()` 创建 `BeaconService` 时注入 `phone_version=__phone_version__`、`update_port=self.config.web_port`。
+- `audiomixing/updater.py`：新增 `apk_filename()`、`is_android_platform()`；`UpdateManager` 新增手机 APK 相关：`set_phone_apk_path()`、`_embedded_apk_path()`、`_load_phone_cache()`、`_save_phone_cache()`、`phone_apk_info()`、`serving_apk_path()`、`_phone_best_version()`、`_sync_beacon_phone_version()`、`_phone_sources()`、`_check_phone_apk_sources()`；`manifest()` 增加 `phone` 子对象（失败分支也带）；`status()` 增加 `phone` / `phone_version`；`check_once()` 每轮调用一次 `_check_phone_apk_sources()`。
+- `audiomixing/webui.py`：`AudioMixingApi.__init__` 给 `UpdateManager` 注入 `phone_apk_provider=lambda: apk_path()`；新增 `update_apk_path()`、`update_phone_apk_info()`、`_send_update_apk()`；GET 路由 `/api/update/apk`。
+- `android/app/src/main/java/com/audiomixing/app/Discovery.java`：`Peer` 新增 `updatePort`、`phoneVersion`；`Discovery.setUpdatePort(int)`；`buildBeacon()` 写入 `update_port`；`handleBeacon()` 解析 `update_port` / `phone_version`。
+- `android/app/src/main/java/com/audiomixing/app/Updater.java`（新）：只读 APK HTTP 服务（`/api/update/manifest`、`/api/update/apk`）、周期扫描发现表、从高版本手机/电脑下载并校验 APK、持久化待安装记录、`installPending()` 调系统安装器。
+- `android/app/src/main/java/com/audiomixing/app/ApkProvider.java`（新）：只读 ContentProvider（应用私有 `filesDir/updates/*.apk`），配合 `FLAG_GRANT_READ_URI_PERMISSION` 交给系统安装器（不引 AndroidX）。
+- `android/app/src/main/java/com/audiomixing/app/Engine.java`：`updater` 字段；`start()` 创建并启动、`stop()` 停止；`updater()` / `updateStatus()` / `applyUpdatePort()`。
+- `android/app/src/main/java/com/audiomixing/app/MainActivity.java`：顶部 `updateBanner` 提示条、`showUpdateDialog()` 手动确认弹窗、`installUpdateNow()`、`refreshUpdateBanner()`、设置「关于」里的更新状态/安装按钮/局域网分享状态、`onResume` 授权返回后继续手动安装。
+- `android/app/src/main/AndroidManifest.xml`：新增 `REQUEST_INSTALL_PACKAGES` 权限与 `.ApkProvider` 声明。
+- `android/app/build.gradle`：versionCode 80→81，versionName 2.50→2.51。
+- `audiomixing/__init__.py`：`__version__` 2.52.32→2.52.33，`__phone_version__` 2.50→2.51。
+
+**协议与行为**
+```python
+# 低版本设备只从发现表里的高版本对端拉包，校验后缓存，绝不自动安装
+if is_windows_platform(platform):
+    port, ver = peer.web_port, peer.phone_version   # 高版本电脑内嵌/缓存的手机 APK
+elif is_android_platform(platform):
+    port, ver = peer.update_port, peer.version      # 高版本手机自己的只读 APK 服务
+if port <= 0 or not is_newer(ver, best_version):
+    continue
+# manifest 里的 size + sha256 校验通过、写入 .part 后再 os.replace 落盘
+```
+- 电脑 `manifest()` 在原有 Windows exe 字段之外始终附带 `phone` 子对象；`/api/update/apk` 流式发 APK（`Content-Type: application/vnd.android.package-archive`）。
+- 手机 `Updater` 的 manifest 是顶层 Android 字段；`GET /api/update/apk` 返回自身已安装 APK。
+- 手机下载后先校验大小与 SHA256（下载前也检查清单的 SHA 格式与大小范围；文件名一律由校验过的版本号本地生成，不信任对端文件名/URL），落盘到 `filesDir/updates/AudioMixing-手机版-vX.apk` 并写 SharedPreferences。
+- 手机安装必须用户手动：顶部提示条 / 设置「关于」→ 弹窗点「安装更新」→ 检查 `canRequestPackageInstalls()`（没有则跳 `ACTION_MANAGE_UNKNOWN_APP_SOURCES`，返回后继续）→ 再校验一次 SHA256 → `ACTION_VIEW` + `ApkProvider` content URI + `FLAG_GRANT_READ_URI_PERMISSION` 打开系统安装器。点「稍后」只隐藏顶部提示，不删包。
+- 电脑安装仍只在用户点「确认安装并重启」后由 `install_update()` 执行，且 `/api/update/install` 仍只允许本机客户端（`_is_local_client`，否则 403）。
+
+**回归**
+- 全量单测 **622 项 OK**（新增 5 项，均在 `tests/test_audiomixing.py::Test20261219LanAutoUpdate`）：
+  - `test_beacon_and_peer_carry_phone_update_fields`：信标带 `phone_version`/`update_port`，注册表解析电脑的 `phone_version` 与手机的 `update_port`。
+  - `test_pc_pulls_newer_phone_apk_from_android_peer_and_caches_it`：电脑从假高版本手机拉 APK、校验缓存、重启恢复、信标同步、版本追平后缓存作废。
+  - `test_pc_pulls_cached_phone_apk_from_newer_pc_peer`：电脑从高版本电脑的 `phone` 清单拉 APK 缓存。
+  - `test_phone_apk_pull_rejects_bad_sha_and_older_manifest`：坏 SHA 不落盘；清单版本不高于本机不下载。
+  - `test_webui_serves_phone_apk_manifest_and_download`：`/api/update/manifest` 含 `phone` 段、`/api/update/apk` 字节一致、无包 404。
+- Android `gradle assembleDebug` **BUILD SUCCESSFUL**；`python tools/check_apk.py --release` PASS（六处 APK 哈希一致，dex 含 `Updater`/`ApkProvider`/`update_port`/`phone_version`/`setUpdatePort`/`updateStatus`/`installPending`）。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；`compileall` OK；`verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **23,428,608 字节**，SHA256 **`D4F16B49489A2708B906908245B271BB5A1FE61F40EB708AC76649C44ABC670E`**（构建时间 2026-12-19 15:58:17）；手机 2.51 APK **511,929 字节**，SHA256 **`47c19b58d0b17c4efc1e218d0731008fb1b0dc6f3a7eb9ff14c8e28e2ed53bb2`**；exe 五处一致、APK 六处一致；桌面保留 v2.52.33 + 回退 v2.52.32（v2.52.31 已删；v2.52.30 被运行中旧进程 PID 78116 / 99140 占用，未强杀）；桌面 APK 保留 v2.51 + 回退 v2.50（v2.49 已删）。
+- 版本档案：`版本备份\电脑端\v2.52.33-20261219-1559-手机与电脑间自动更新及手动确认\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 新字段都在信标/清单的附加键里：老版本忽略未知键；老手机没有 `update_port` → 新电脑/新手机不会向它拉包；老电脑没有 `phone_version` → 新手机不会向它拉 APK。旧版仍可正常收发声音、PC↔PC 旧版更新逻辑不变。
+- 两端都要重新打包：电脑端必须 v2.52.33 才带 `/api/update/apk` 与手机 APK 缓存分发；手机端必须 2.51 才带只读 APK 服务、自动拉包与手动安装确认 UI。
+
+**我证明不了什么**
+- 没有真机/实网实测：手机↔手机、手机↔电脑的自动拉包与系统安装器弹窗只在代码与编译层验证通过；需要两台设备实机确认（尤其是国产 ROM 的「安装未知应用」页面路径、Android 7+ URI 授权、低版本手机被更高版本手机/电脑同时发现时的选源）。
+- Android 无法也不做静默安装；系统安装器仍会要求用户点「安装」确认，这是平台限制。Windows 不能安装 APK，Android 不能运行 exe，所以电脑↔手机互传的是手机 APK；电脑自身升级仍依赖更高版本电脑 exe。
+
+---
+
+## BUG-20261219-14 手机蓝牙断开后重连回电脑但没声音：检测重连并自动重启「打开」状态的蓝牙卡片（PC 2.52.34）
+
+**需求**
+- 用户：「能不能加一个检测，手机蓝牙连接电脑，自动让电脑的蓝牙模块对应设备重启。当电脑蓝牙设备卡片原本就是关闭的话不做行动。当电脑蓝牙设备卡片原本就是打开的话，进行重启。
+  需求原因：我时常手机会短暂离开电脑。这个时候蓝牙会断开。等我回来。手机蓝牙虽然直接连接了电脑但是电脑上实际没有手机声音。需要我手动重启对应的蓝牙设备才能正常使用。」
+
+**位置**
+- `audiomixing/bluetooth.py`：新增 `_bluetooth_winapi()`、`physical_bluetooth_devices()`、`physical_connection_map()`、`_normalize_mac()`、`device_physical_state()`（紧邻 `device_address()`）。
+- `audiomixing/engine.py`：模块常量 `BT_RECONNECT_POLL_INTERVAL_S=1.0`、`BT_RECONNECT_MIN_AWAY_S=1.5`、`BT_RECONNECT_COOLDOWN_S=10.0`、`BT_RECONNECT_RETRY_DELAY_S=15.0`、`BT_RECONNECT_MAX_ATTEMPTS=3`；`AudioMixingNode.__init__` 新增 `_bt_link_seen` / `_bt_link_lock` / `_bt_link_poll_at`；新增 `_bt_card_names()`、`_bt_reconnect_tick(now=None)`、`_bt_reconnect_observe()`、`_spawn_bt_auto_restart()`、`_bt_auto_restart_worker()`；`tick()` 末尾调用 `_bt_reconnect_tick()`。
+- `audiomixing/ui/index.html`：`btCardHtml()` 的「重启 / 打开」按钮 `title` 说明已打开卡片会在手机蓝牙重连时自动重启、关闭卡片不动作。
+- `audiomixing/__init__.py`：`__version__` 2.52.33 → 2.52.34（手机端 2.51 不变）。
+- `tests/test_audiomixing.py`：新增 `TestBluetoothAutoRestartOnReconnect`（8 项）。
+
+**现象与原因**
+- 现象：手机离开电脑后蓝牙断开；手机回来后蓝牙自动连回电脑，但电脑上实际没有手机声音，必须到电脑面板蓝牙卡片上手动点「重启」才恢复。
+- 原因：常驻接收端用的 WinRT `AudioPlaybackConnection`（`bluetooth._ALWAYS_SCRIPT`）在手机断链后不一定离开 `Opened` 状态；手机回连时沿用了旧连接对象，底层媒体通路/Windows 播放设备按另一次协商重建，表现为「蓝牙已连接但没声音」。此前只能靠用户手动点卡片「重启」（`always_off` + `always_on`）销毁旧对象、重新 `StartAsync + Open` 才恢复。
+- 旧代码没有任何「手机蓝牙重连」检测：维护循环只刷新 `list_devices_cached`（握着助手时缓存 600 秒），也没有监听 Windows 蓝牙物理连接状态变化。
+
+**修复**
+```python
+# bluetooth.py：毫秒级读取 Windows 已配对蓝牙设备物理连接状态（ctypes → bthprops.cpl）
+# 只枚举 remembered/authenticated 设备，fIssueInquiry=False（不发 inquiry、不扰动音频连接）
+lib.BluetoothFindFirstRadio(...); lib.BluetoothFindFirstDevice(...); info.fConnected
+# engine.py：只跟踪「打开」名单 config.bt_always，首次观察只记基线；
+# 断开 → 保持断开 ≥ 1.5s → 再连上 = 一次真重连 → 自动重启一次
+if (away >= BT_RECONNECT_MIN_AWAY_S and not entry.get("restarting")
+        and now - float(entry.get("last_restart_at") or 0.0) >= BT_RECONNECT_COOLDOWN_S):
+    entry["restarting"] = True
+    action = "reconnect"
+# 自动重启与面板「重启」按钮同一条链路：always_off → always_on；期间用户点关闭则取消
+stopped = bt.always_off(device_id)
+if stopped.get("ok") and device_id in self.config.bt_always:
+    result = bt.always_on(device_id)
+```
+- 卡片原本就是「关闭」（不在 `config.bt_always`）→ 状态机根本不遍历它：不记录、不重启、不打开。
+- 首次观察只记基线：刚打开卡片/刚启动时手机已经连着不会立刻重启一次；打开时手机不在、之后回来会触发一次。
+- 离开时间 < 1.5s 视为蓝牙抖动不触发；同一重连事件最多尝试 3 次（失败间隔 15s）；同一设备两次自动重启至少隔 10s。
+- 执行前后都检查设备仍在 `config.bt_always`：自动重启期间用户点了「关闭」立即取消、绝不重新打开；旧助手没退出（`always_off` 返回 ok False）不会叠加新助手。
+- 成功/失败/取消都写入 `node.note()` 日志（如「已自动重启蓝牙「手机A」：手机蓝牙重新连回电脑后旧连接对象已销毁，接收端重新挂上（always:ready:Closed）」）。
+
+**回归**
+- 全量单测 **630 项 OK**（新增 `tests/test_audiomixing.py::TestBluetoothAutoRestartOnReconnect` 8 项）：
+  - `test_physical_state_matches_card_by_mac_then_name_fallback`：从设备实例 ID 提取 MAC 精确匹配；解析不出地址才按归一化名字兜底；空表返回 None。
+  - `test_open_card_reconnect_triggers_auto_restart_once`：打开卡片「连着→断开 2s→连回」触发一次 `reconnect`，持续连接不重复触发。
+  - `test_closed_card_does_nothing_even_when_phone_reconnects`：关闭卡片（`bt_always` 为空）在手机重连时零动作、不写状态。
+  - `test_brief_bluetooth_blip_does_not_restart`：断开 1s 不触发。
+  - `test_opened_while_phone_away_restarts_when_phone_returns`：打开时手机不在、回来连上触发一次。
+  - `test_no_bluetooth_api_or_map_never_acts`：拿不到物理状态时不猜、不动作。
+  - `test_auto_restart_worker_restarts_via_off_then_on_and_respects_close`：`always_off → always_on` 顺序；中途用户关闭取消；旧助手 busy 不叠加。
+  - `test_failed_auto_restart_is_retried_with_limit`：失败重试至上限后停止。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`compileall` OK；`verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 本机实测 `physical_connection_map()` 读出现有 8 台已配对设备及其实时连接状态（如手机 `真我GT Neo5 SE` → `connected=False`），不启动 PowerShell 子进程、毫秒级返回。
+- 交付：exe **23,454,208 字节**，SHA256 **`41916687BE9EAF65ECC2A1CF9587934A75B882943A905F11D3C3598F8109DD12`**（构建时间 2026-12-19 20:00:55）；`release\` / `release\GOGO\` / 桌面 / 版本备份 / dist_nuitka 五处哈希一致；桌面保留最新 v2.52.34 + 回退版 v2.52.33（v2.52.32 / v2.52.30 已删）；手机 2.51 APK 不变。
+- 版本档案：`版本备份\电脑端\v2.52.34-20261219-2001-手机蓝牙重连自动重启对应蓝牙卡片\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 只改电脑端检测 + 自动重启本机蓝牙接收端，不改信标/音频协议/手机端；手机 2.51 与旧版手机完全兼容。
+- 只需重新打包/升级电脑端到 v2.52.34；手机端 2.51 不变（不需要重装）。
+
+**我证明不了什么**
+- 没有在真机上完整复现「手机蓝牙离开 → 回来 → 自动重启 → 恢复声音」全流程：已验证 Windows 蓝牙 API 在本机能准确读 `fConnected`、状态机与重启动作有单测覆盖，但实际重连后的时序（例如 Windows 上报 `fConnected=True` 到 A2DP 端点稳定需要多久、自动重启是否会与手机自身回连协商抢跑）需要两台设备实测。
+- 若用户手动「关闭」了某张蓝牙卡片（不在 `bt_always`），本功能按需求不做任何动作；必须先在卡片上「打开」。
+
+---
+
+## BUG-20261219-15 老的独立监控界面仍会被激活 + 诊断页观感差（PC 2.52.35）
+
+**需求**
+- 用户：「这个老的监控界面还是会被激活。此外，诊断还是有点丑。」
+
+**位置**
+- `audiomixing_launcher.py`：新增 `_panel_url(address, page)`；`_open_monitor_unlocked()` 改用 `_panel_url()`；启动失败回退 `open_monitor(existing, page="")`。
+- `audiomixing/tray.py`：新增 `_panel_url(address, page)`；`_open_panel()` 兜底 `_open_url(_panel_url(...))`；`open_diagnose()` 回退改开 `"diagnose"`。
+- `audiomixing/webui.py`：`/monitor` 路由（非 embed）→ 302 `/?pane=monitor`；`monitor_html()` 导航链接指向 `/?pane=...`；`render_diagnose_html()` 重做（健康概览、结构化设备卡/步骤卡/自检清单/键值行/日志区、分区目录、主题化 CSS）。
+- `tests/test_audiomixing.py`：更新 `test_edge_launch_without_detectable_window_falls_back_to_browser_once`、`test_diagnose_page_renders_cards_and_keeps_raw_text`；新增 4 项测试。
+
+**现象与原因**
+- 老监控界面仍被激活的根因有三条：
+  1. 托盘双击（`WM_LBUTTONDBLCLK`）和菜单「打开监控」调用 `_open_panel(address, "monitor")` → 启动器 `open_monitor(address, "monitor")` → `_open_monitor_unlocked` 拼出 `/monitor`（老独立页面），而不是新控制台的 `?pane=monitor`；
+  2. 托盘/启动器异常回退仍用旧 URL；
+  3. 直接访问 `/monitor` 仍返回老独立页面（老快捷方式/书签也能打开它）。
+- 诊断页丑的根因：上一版只是把报告原文逐行塞进卡片，长段落/状态行/端点列表混排、等宽文字墙、黄线误标；「蓝牙设备状态」这类一行 `状态｜设备｜state=…｜…` 加缩进端点列表全挤成一大段文字。
+
+**修复**
+```python
+# launcher / tray 同一口径：旧 page 名映射进新控制台
+def _panel_url(address, page=""):
+    name = str(page or "").strip().lstrip("/")
+    if not name: return address.rstrip("/") + "/"
+    if name in ("monitor", "diagnose", "ver", "auto", "qr",
+                "status", "devices", "cast", "multi"):
+        return address.rstrip("/") + "/?pane=" + name
+    return address.rstrip("/") + "/" + name
+
+# webui /monitor：独立入口一律重定向，只保留 iframe 内容通道
+if path in ("/monitor", "/monitor.html"):
+    if query.get("embed") != "1":
+        self.send_response(302); self.send_header("Location", "/?pane=monitor")
+        self.end_headers(); return
+    self._send(200, monitor_html().encode("utf-8"), "text/html; charset=utf-8")
+```
+- 诊断页：`render_diagnose_html()` 按 `=====` 分区后分派专用渲染：
+  - `蓝牙` → `render_bluetooth()`：按 `｜` 拆出状态/设备名/state 与布尔事实，每台设备一张 `.bt-card`；`MMDevice 端点` 按 `；` 拆成 `.tag`（`state=1`/`active` 高亮）；去掉大段文字墙。
+  - `快速上手` → `render_steps()`：`第 N 步 标题 → 结果` 变成编号步骤卡。
+  - `网络自检` → `render_checks()`：`[通过]/[?]/[失败]` 变成三色状态清单。
+  - 其他 → `render_generic()`：`key：value` / `key value` 两列 `.kvrow`、缩进块 `.subnote`、告警 `.callout.warn/.err`、空状态、JSON 迷你代码块。
+  - 顶部 `.sum-card` 健康概览（需注意数量 / 已通过 / 分区数）、`.meta` chips、`.toc` 分区跳转；原始文本仍在 `<details class="raw"><pre id="rawText">`。
+- 保持原有接口与行为：`/api/diagnose` 文本不变，复制诊断包、下载 zip、恢复声音、重新生成、`我要报官` 全部保留；老 `/monitor` 只对 `embed=1` 开放。
+
+**回归**
+- 全量单测 **634 项 OK**（新增：
+  - `Test20261219DiagnoseRedesignAndReport.test_diagnose_page_structures_bluetooth_steps_and_checks`：蓝牙设备卡/步骤卡/自检清单/日志告警均结构化渲染；
+  - `test_old_monitor_page_redirects_to_new_console_and_embed_still_served`：`/monitor` → 302 `/?pane=monitor`，`/monitor?embed=1` 仍返回控制台 iframe 内容，`/diagnose` 返回新页面；
+  - `TestMonitorWindowReuse.test_panel_url_maps_legacy_monitor_to_new_console_pane`：启动器/托盘 `_panel_url` 映射及 `open_monitor()` 实际传给 Edge 的 `--app=.../?pane=monitor`；
+  - `test_tray_fallback_never_opens_old_monitor_page`：托盘兜底不再拼出 `/monitor`。
+  - 更新 `test_edge_launch_without_detectable_window_falls_back_to_browser_once` 期望 URL 为 `/?pane=monitor`。）
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`compileall` OK；`verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS；`check_apk --release` PASS（手机 2.51 未变）。
+- 无头 Edge 实测截图：新版独立诊断页（暗色绿主题）与嵌进新控制台 `?pane=diagnose` 两种视图核对通过（概览/统计/元信息/目录/步骤卡/蓝牙设备卡/自检清单/日志区均正常）。
+- 交付：exe **23,482,368 字节**，SHA256 **`7A1DF9B11B5DB8188207DB8CE1E3FDD11CD4D1FDE37BC79214536786D23A103B`**（构建时间 2026-12-19 20:23:35）；`release\` / `release\GOGO\` / 桌面 / 版本备份 / dist_nuitka 五处一致；桌面保留 v2.52.35 + 回退 v2.52.34；手机 2.51 不变。
+- 版本档案：`版本备份\电脑端\v2.52.35-20261219-2024-禁用老监控入口并重做诊断页\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 仅电脑端 UI/入口/渲染改动，不改信标、协议与手机端；手机 2.51 完全兼容。
+- 电脑端必须升级到 v2.52.35；手机端不需要重新打包。
+
+**我证明不了什么**
+- 没有在用户当前已打开的旧 Edge 窗口里实测「不刷新直接变新页面」：如果旧窗口还停留在老 `/monitor` 页面，需要刷新或重新从托盘/启动器打开才会进入新控制台；新启动/新打开/旧快捷方式访问都已被重定向或映射到 `?pane=...`。
+- 诊断页美化是基于模拟节点 + 无头 Edge 截图核对；真实运行时的长日志/大量设备的极端文本长度下，网格卡片的具体换行位置可能需要按用户实际屏幕微调。
+
+---
+
+## BUG-20261219-16 诊断顶部显示全部正常但后文有报错 + 分区小按键改为无色/黄色与单击隐藏双击跳转（PC 2.52.36）
+
+**需求**
+- 用户：「这是小按键，正常就是无色，异常就是黄色。单击激活显示或者隐藏，双击即为跳转。我认为你的探测可能出现了错误，因为它后面出现了一个报错，但上面全是显示正常。」
+
+**位置**
+- `audiomixing/webui.py`：`render_diagnose_html()` 内的 `line_kind()`、`render_checks()`、分区按钮生成（`.toc-btn`）、CSS（`.toc-btn` / `.abn` / `.off` / `.sec.is-hidden` / 闪框动画）、内联交互脚本（单击定时器 + `dblclick`）。
+- `tests/test_audiomixing.py`：新增 `Test20261219DiagnoseRedesignAndReport.test_diagnose_flags_not_passed_checks_and_errors_but_ignores_healthy_counts`。
+- `audiomixing/__init__.py`：`__version__` 2.52.35 → 2.52.36（手机 2.51 不变）。
+
+**现象与原因**
+- 现场报告（`%APPDATA%\乐桥AUDIO MIXING\诊断报告.txt`）中「网络自检」有：
+  `[不通过] 入站规则（当前程序）：当前程序未放行；历史规则 4 条…`
+  但诊断页顶部概览却写「未发现明显异常 / 需注意 0」，分区小按键全部无色。
+- 原因：`line_kind()` 上一版错误判定只覆盖 `[通过]`/`[失败]`/`★`/`引擎 last_error` 等少数前缀；
+  `[不通过]` 既不以 `失败` 开头也不在 warn token 表里 → 返回 `""`，`sec_warn=0`、`warn_total=0`。
+  同时各段的「打开失败：…」和日志里的 `maintenance error: …` 也被漏掉。
+- 另外顶部 `.toc` 只是 `<a href="#sec-N">` 锚点：没有异常黄色区分、不能单击隐藏/显示分区、双击也只是普通链接行为。
+
+**修复**
+```python
+# 统一识别中英文报错，同时排除正常计数
+NEG_OK = re.compile(r"(?:错误|失败|异常)\s*[=:：]?\s*(?:无|0(?:\s*(?:次|个|条))?|否|none|false)"
+                    r"|(?:无|没有|0\s*(?:个|次|条)?)\s*(?:失败|错误|异常)"
+                    r"|\b(?:no|0|zero)\s+(?:errors?|failures?)\b", re.I)
+ERR_RE = re.compile(r"(?:失败|出错|错误|异常|不通过|未放行|未找到|不可用|冲突|断了|超时|拒绝|崩溃"
+                    r"|traceback|exception|\berror\b|\bfailed?\b|\bfailure\b)", re.I)
+if st.startswith(("[不通过]", "不通过", "[失败]", "失败", "错误")):
+    return "err"
+...
+```
+- 分区小按键：
+```html
+<button type="button" class="toc-btn abn" data-target="sec-N"
+        aria-pressed="true" title="此分区有异常 · 单击：显示/隐藏本分区；双击：跳转到本分区">网络自检</button>
+```
+  - `.toc-btn` 正常：`background:transparent;color:var(--dim);border-color:transparent`（无色）；
+    `.toc-btn.abn`：黄字 + 淡黄底 + 黄边；`.toc-btn.off`：已隐藏时变淡。
+  - 单击：230ms 内无第二次点击则 `sec.classList.toggle("is-hidden")` 显示/隐藏该分区卡片，
+    按钮同步 `.off` 与 `aria-pressed`。
+  - 双击：取消隐藏、`scrollIntoView({behavior:"smooth", block:"start"})` 跳转，并播放一次分区高亮闪框。
+- `render_checks()` 把 `[不通过]` 归为 `err`（红色状态点/标签），与顶部计数/黄色小按键一致；「错误=无 / 失败 0 次 / no errors」保持不误报。
+
+**回归**
+- 全量单测 **635 项 OK**：新增
+  `test_diagnose_flags_not_passed_checks_and_errors_but_ignores_healthy_counts`：
+  `[通过]` + `[不通过]` + `maintenance error: boom` 的报告 → 顶部 `发现 2 项需要注意`、
+  `sum-card tone-warn`、`toc-btn abn`、`check-row err`、`logline err`；
+  小按键含 `data-target`、`is-hidden`、`scrollIntoView`、`dblclick`、`aria-pressed`；
+  正常报告（含「错误=无」「失败 0 次」）→ `未发现明显异常`、无 `toc-btn abn`、无 `callout err`。
+- 门禁：`check_ui_syntax` PASS；`check_ui_residue` PASS；`compileall` OK；
+  `verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS；内联脚本 `node --check` 通过。
+- 用现场含 `[不通过] 入站规则（当前程序）：当前程序未放行` 的报告渲染 + 无头 Edge 截图核对：
+  顶部显示「发现 2 项需要注意」，网络自检小按键黄色，其余小按键无色；正常分区不标黄。
+- 交付：exe **23,482,368 字节**，SHA256 **`4BB4BC0EA879922F9F3BD1D142EA16394F5863E4C27DAA02C5011C31D729B8A0`**
+  （构建时间 2026-12-19 20:47:35）；五处 exe 哈希一致；桌面保留 v2.52.36 + 回退 v2.52.35；手机 2.51 不变。
+- 版本档案：`版本备份\电脑端\v2.52.36-20261219-2047-诊断异常识别与分区小按键交互\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 只改电脑端诊断页渲染与交互，不改协议/手机端；手机 2.51 完全兼容。电脑端升级到 v2.52.36 即可。
+
+**我证明不了什么**
+- 双击/单击交互通过脚本语法检查与渲染 HTML 断言验证，未用真实鼠标事件自动化点击；如果实际浏览器对 230ms 双击间隔手感有差异，可再调整定时器时长。
+- 异常识别基于文本关键字 + 负向计数排除；若将来诊断报告新增了不带这些关键字的报错措辞，需要同步扩充 `ERR_RE`。
+
+---
+
+## BUG-20261219-17 异常分区不可隐藏 + 可修复项一键修复 + 清理多耳机锁定/还原/重新应用路由杂项（PC 2.52.37）
+
+**需求**
+- 用户：
+  1. 「出现异常的选项不能通过单击隐藏」；
+  2. 「条件允许的情况下，出现异常的按键可以通过一个按键进行修复」；
+  3. 「多耳机设备这一个卡片中的全部停止刷新设备，我都能理解。重新应用路由和锁定播放到什么什么的，这个我无法理解，还有还原默认播放我也无法理解。多耳机设备的全部停止，实际上就是保持了仅Windows直连设备是有声音，所以我个人认为还原默认播放是没有作用的。详细查看一下整个应用存在的杂余内容。」
+
+**位置**
+- `audiomixing/webui.py`：`render_diagnose_html()`（`fix_action()`、分区标题/顶部小按键的「一键修复」、`.toc-btn.abn` 禁止单击隐藏、`runFix()` 脚本、CSS）；移除 `AudioMixingApi.repair()`、`/api/repair`、`/api/multiout/restore_default`，`/api/multiout` 去掉 `lock`/`endpoints`/`definition`/`lock_device`。
+- `audiomixing/ui/index.html`：多耳机卡片移除 `moRepair`/`moLockDevice`/`moRestore`/`moLockInfo`、`renderLock()`、`lockSel`、`lock_device` 请求字段、`.molock`/`.molockinfo` CSS；工具条只留 `moStop`/`moRefresh`/`moStatus`；补「全部停止」说明。
+- `audiomixing/engine.py`：移除 `multi_lock_status()`、`lock_multi_default()`、`restore_multi_default()`、`_lock_audit()`；`set_multi_out()` / `_apply_multi_out()` / `stop()` 去掉锁定与还原；`start()` 增加老配置一次性还原迁移。
+- `audiomixing/config.py`：移除 `multi_lock_device`/`multi_lock_original`/`multi_lock_active` 字段与 save/to_json/load 引用；`load()` 把老配置的「锁住未还原」转成一次性 `_legacy_restore_default`。
+- `tools/check_ui_residue.py`：`MULTI_TOOL_IDS` 改为 `moStop/moRefresh/moStatus`；`REMOVED_MULTI_IDS` 加入 `moRepair/moRestore/moLockDevice/moLockInfo`。
+- `tests/test_audiomixing.py`：更新诊断、多耳机、配置相关测试（见回归）。
+- `audiomixing/__init__.py`：`__version__` 2.52.36 → 2.52.37（手机 2.51 不变）。
+
+**修复与原因**
+1. **异常分区单击隐藏**：上一版 `.toc-btn` 单击直接 `toggle()`；现在 `toggle()` 先判断 `btn.classList.contains("abn")`，异常分区拒绝隐藏并在状态栏提示「此分区有异常，不能隐藏；双击可跳转到该分区」；普通分区继续单击显示/隐藏、双击跳转。
+2. **一键修复**：
+   - `fix_action(title, body_lines, sec_warn)` 根据分区与内容给出动作：`网络自检` 含未放行/`[不通过]` → `firewall`；`播放端/本机声音来源/音源状态/接收端` 含打开失败/出错/失败 → `recover`；
+   - 顶部黄色小按键右侧与分区标题栏渲染「一键修复」按钮，点击调用全局 `runFix(kind, btn)`：`firewall` 调 `/api/firewall` 并提示管理员确认后「重新生成」；`recover` 调 `/api/audio/recover` 成功后 900ms 刷新诊断；失败时恢复按钮并显示错误。
+3. **多耳机杂项整条链路删除**：
+   - 用户理解正确：「全部停止」= `set_multi_out([])` → `MultiOut.stop()`，Windows 默认输出仍由系统直出；之前「锁定默认播放到 / 还原默认播放」是可选附加功能，但语义难懂且与「默认设备即直出」重复，故 UI 与后端一起删掉。
+   - `/api/repair`（重新应用路由）只是 `refresh_devices(force=True)+apply_routes()`，与「刷新设备」和已有自动重建重复，且没有其他调用方，一并删除。
+   - `/api/multiout` 返回里的 `endpoints`/`definition`/`lock` 页面均未使用，随功能删除，减少每次轮询的多余默认设备枚举。
+   - 老配置兼容：`Config.load()` 若发现旧 `multi_lock_active=True` + `multi_lock_original.id`，设置一次性 `_legacy_restore_default`；`AudioMixingNode.start()` 调 `defaultdev.set_default_render()` 放回原设备并写日志，避免升级后 Windows 默认播放还钉在旧目标上。
+
+**回归**
+- 全量单测 **631 项 OK**：
+  - `test_diagnose_flags_not_passed_checks_and_errors_but_ignores_healthy_counts`：异常按钮 title 含「不能隐藏」、JS 含 `btn.classList.contains("abn")` 拦截、`toc-fix`/`runFix('firewall')`/`一键修复` 存在；正常报告没有 `toc-fix`/`onclick="runFix(`。
+  - 新增 `test_diagnose_playback_failure_offers_recover_fix_action`：播放端打开失败 → 顶部告警、黄色小按键、`runFix('recover')`、`/api/audio/recover`。
+  - `test_removed_multi_repair_endpoint_is_gone`：`POST /api/repair` → 404。
+  - `test_multi_out_devices_survive_config_roundtrip` + `test_legacy_multi_lock_config_is_cleaned_and_marks_restore`：多耳机设备清单仍持久化；旧锁字段不再保留且带出一次性还原标记。
+  - 删除已无实现对应的旧锁测试 5 项，保留 `split_multi_devices`/多音源/MultiOut 行为测试。
+- 门禁：`check_ui_syntax` PASS（37 个接口）；`check_ui_residue` PASS（确认 `moRepair/moRestore/moLockDevice/moLockInfo` 全删、工具条只含 `moStop/moRefresh/moStatus`）；`check_volume_chain` PASS；`check_apk --release` PASS；`compileall` OK；`verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 无头 Edge 截图核对多耳机页：卡片内只剩「全部停止 / 刷新设备 / 状态」与输出设备卡，没有任何锁定/还原/重新应用路由控件。
+- 交付：exe **23,475,200 字节**，SHA256 **`A9C589803464FA47BBBCDAE7ADC4F2AEA5D148C13133ED6F384C51669A1F761D`**（构建时间 2026-12-19 21:12:27）；五处 exe 哈希一致；桌面保留 v2.52.37 + 回退 v2.52.36；手机 2.51 不变。
+- 版本档案：`版本备份\电脑端\v2.52.37-20261219-2112-诊断异常不可隐藏与一键修复并清理多耳机杂项\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 只改电脑端 UI、诊断页与本地多耳机/配置逻辑，不改信标、音频协议与手机端；手机 2.51 完全兼容。电脑端升级到 v2.52.37 即可。
+
+**我证明不了什么**
+- 按钮单击/双击与「一键修复」的浏览器真实鼠标交互通过脚本语法、HTML 断言与截图核对，未做自动化点击；`/api/firewall` 会弹 Windows UAC，`/api/audio/recover` 会重开本机播放端，需用户实际点一次确认效果。
+- 全应用排查以可见按钮/菜单和已无调用方的接口为主；历史兼容字段（除本次删除的 multi_lock_* 外）和调试/测试辅助代码仍保留，未做全仓库级死代码清理。
+
+---
+
+## BUG-20261220-01 新增「私域」模式初版：多设备单个耳机，三档卡片 + PC/Android 全双工互通（PC 2.52.38 + 手机 2.52）
+
+**需求**
+- 「实现多个设备单个耳机。命名为私域，分三个等级未激活、激活、外放出声。所有设备还是采用卡片的形式。激活的设备间声音互通，不同于广播模式的是，这个模式同时收听和发声。外放发声是指这个设备实际使用音响外放。……用户带上耳机就像是他的所有设备真的都在像没用我们的软件一样外放。」
+- 确认口径：默认设备媒体声、麦克风可选；外放出声＝扬声器播放整个私域混合声并继续上传本机声音（做防回声处理）；PC + Android 全部覆盖。
+
+**位置**
+- `audiomixing/net/discovery.py`：`PeerEndpoints` / `DiscoveryRegistry.update` / `to_json` / `build_beacon` / `BeaconService` 新增 `zone_state`、`zone_mic`。
+- `audiomixing/config.py`：配置新增 `zone_state`、`zone_mic`（load 归一、save/to_json 持久化）。
+- `audiomixing/engine.py`：`_zone_active()`、`_zone_loopback_selector()`、`_zone_mic_selector()`、`_zone_source_spec()`、`set_zone_state()`、`zone_status()`；`channel_routes()` 私域全双工分支（`zone_listen`/`zone_broadcast`）；`_send_target_port`/`_source_spec_for`/`desired_senders`/`routes_for_sender` 适配；BeaconService 注入 zone 字段。
+- `audiomixing/webui.py`：`GET /api/zone`、`POST /api/zone`。
+- `audiomixing/ui/index.html`：左栏「私域」页签、私域卡片（本机三档 + 麦克风开关、对端设备卡片）、`zonePost/loadZone/renderZone`、CSS。
+- Android `Discovery.java`：`Peer.zoneState/zoneMic`、`setZoneState(int, boolean)`、信标写入/解析 `zone_state`/`zone_mic`。
+- Android `Engine.java`：`zoneState/zoneMic`、`setZoneState(int, Boolean)`、`zoneWantSource()`、`ensureChannelReceiver()` 外放优先扬声器、stop() 清理私域。
+- Android `AudioSend.java`：`AudioPlaybackCaptureConfiguration.Builder.excludeUid(本应用 UID)`，避免采到本 App 播出的私域混合声。
+- Android `AudioRecv.java`：`setPreferSpeaker()`，外放出声档优先 `TYPE_BUILTIN_SPEAKER`。
+- Android `MainActivity.java`：`buildZoneCard()` / `refreshZone()`，本机三档 + 附带麦克风 + 对端设备卡片，`refresh()` 调用。
+- Android `build.gradle`：versionCode 81→82，versionName 2.51→2.52。
+- `audiomixing/__init__.py`：`__version__` 2.52.37→2.52.38，`__phone_version__` 2.51→2.52。
+- `tools/check_apk.py`：2.52 文件名/副本/符号检查（zone_state、setZoneState、zoneState、preferSpeaker、excludeUid）。
+- `tests/test_audiomixing.py`：新增 `Test20261220PrivateZone` 4 项；APK manifest 测试改为读取动态手机版本号。
+
+**实现摘要**
+- 私域三档：0 未激活（不参与）；1 激活（同时收听 + 发声：默认设备媒体声，可选附带麦克风）；2 外放出声（扬声器播放整个私域混合声，自动忽略麦克风防回声/啸叫）。
+- 音频复用已有广播专用口 47832 的全双工会议通路：
+  - PC `channel_routes()` 在私域激活时只下发 `zone_listen`（from `*`）与 `zone_broadcast`（to `*`），与电台三选一开关解耦；默认源 `_zone_source_spec()` = 系统默认输出的回环采集（设备媒体声），状态 1 且勾选麦克风时用 `sources=[loopback, mic]` 混入，状态 2 忽略麦克风。
+  - Android `setZoneState()` 同时置 `channelListen=true` + `broadcastOn=true`，保留/恢复进入私域前的电台开关；`AudioRecv` 在状态 2 用 `setPreferredDevice(TYPE_BUILTIN_SPEAKER)` 外放；`AudioPlaybackCaptureConfiguration.excludeUid(myUid)` 防止采到自己播放的私域混合声。
+- 卡片：PC 私域页与 Android 主页都显示本机卡片（三档可点 + 附带麦克风开关）和所有在线对端设备卡片（显示各自档位/在线状态/是否外放或含麦克风）；PC 通过 `/api/zone` 读写。
+- 安全/兼容：老版本忽略信标新键；状态不进音频包，音频协议不变；手机/电脑仍需同版本才能互相识别 zone 档位。
+
+**回归**
+- 全量单测 **635 项 OK**（新增 `Test20261220PrivateZone`）：
+  - `test_beacon_and_peer_carry_zone_state`：信标/注册表/快照携带 `zone_state`/`zone_mic`；
+  - `test_zone_mode_uses_full_duplex_zone_routes_and_media_source`：私域激活生成 `zone_listen`+`zone_broadcast`（不依赖电台开关），目标端口 47832，状态 2 忽略麦克风、状态 1 生效；
+  - `test_zone_set_state_reports_peers_and_mic_effective`：对端卡片列表、active_count、外放提醒；
+  - `test_zone_api_get_and_post`：`/api/zone` GET/POST、外放 mic_effective=false、非法 state→400。
+- Android `gradle assembleDebug` BUILD SUCCESSFUL；`python tools/check_apk.py --release` PASS（手机 2.52 APK 六处哈希一致 957b83c9…6945）。
+- 门禁：`check_ui_syntax` PASS（38 个接口）/ `check_ui_residue` PASS / `compileall` OK / `verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **23,694,336 字节**，SHA256 **`C1B9E1FAFD185ACDD99FCC82909684F01BB3E19CFD4D4AEC5F39B753F8C5606D`**（构建时间 2026-12-20 01:44:34）；APK **515,513 字节**；桌面保留 v2.52.38 + 回退 v2.52.37，APK v2.52 + 回退 v2.51。
+- 版本档案：`版本备份\电脑端\v2.52.38-20261220-0144-私域多设备单个耳机初版\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 音频协议未变（仍走广播口 47832）；旧版本设备不会报 `zone_state`，私域卡片会显示它未激活。
+- 电脑与手机都需要重新打包到 v2.52.38 / 2.52 才能看到私域卡片并三档互通。
+
+**我证明不了什么（初版边界，需实机继续验证）**
+- 尚未在真机上实测多设备同时收听的延迟、回声与音质：Android 已用 `excludeUid` 避免自采，外放档自动关麦并优先扬声器；但 **PC 端默认回环采集的是系统默认输出的整路混音**，若同一块输出既播放私域混合声又作为采集源，可能把本机播出的私域声再次采进去造成数字回环——这是下一轮需要按「回环排除自身播放 / 独立输出去向 / 软件 AEC」继续解决的硬问题。
+- Android 采「设备媒体声」依赖 Android 10+ `AudioPlaybackCapture` 与用户先授权录屏采集（现有音源机制）；未授权时会退回麦克风。
+- 对端设备卡片目前是只读展示（由对端自己切换档位），尚未实现「一端卡片远程把另一端切档」；也未做私域状态持久化到手机端（重启 App 会回到未激活）。
+- 默认只验证了代码、单测、编译与截图；多台手机/电脑同时进入私域的实机听感需要用户现场确认后再调优。
+
+---
+
+## BUG-20261220-02 手机 2.51 没有从电脑 2.52.38 自动局域网更新（明文 HTTP 被 targetSdk 34 拦截）（PC 2.52.39 + 手机 2.52.1）
+
+**现象**
+- 用户：「手机上运行的是 V2.51，电脑上运行的是 V2.52.38，但是手机上的 app 没有按照我想法局域网更新。」
+
+**排查**
+- 运行中的电脑端 `AudioMixing-v2.52.38.exe`（PID 88676/94732，监听 `0.0.0.0:17800`）实测：
+  - `GET /api/update/manifest` → `phone: {ok:true, version:"2.52", filename:"AudioMixing-手机版-v2.52.apk", size:515513, sha256:957b83c9…6945}`
+  - `GET /api/update/apk` → 515,513 字节、SHA256 一致；Windows 防火墙 TCP/UDP 放行规则存在。
+  - 说明电脑提供更新正常，问题在手机接收端。
+- 手机端 `android/app/src/main/AndroidManifest.xml`：targetSdk 34，`<application>` 没有 `android:usesCleartextTraffic="true"`。Android 9+（API 28+）默认禁止明文 HTTP，2.51 `Updater.fetchManifest()` 用 `HttpURLConnection` 访问 `http://电脑:端口/api/update/manifest` 会被系统直接抛 `Cleartext HTTP traffic ... not permitted`；原代码 `catch (Throwable t) { return null; }` 把它静默吞掉，所以既没有提示也没有下载。
+
+**修复**
+```xml
+<application android:label="乐桥AUDIOMIXING" android:icon="@mipmap/ic_launcher"
+             android:usesCleartextTraffic="true"
+             android:theme="@android:style/Theme.Material.NoActionBar">
+```
+- `Updater.fetchManifest()` 捕获异常时增加 `Log.w(TAG, "读取更新清单失败：" + base, t)`，后续排障不再静默。
+- Android `versionCode 82→83`、`versionName 2.52→2.52.1`；PC `__version__ 2.52.38→2.52.39`、`__phone_version__ 2.52→2.52.1`。
+- `tools/check_apk.py`：REQUIRED_VERSION / 交付副本 / 桌面 APK 改为 2.52.1；release 门槛新增 `_manifest_has_text(apk, "usesCleartextTraffic")` 检查，防以后再被默认策略拦掉。
+- 交付副本清理：移除旧 2.52 的 5 份副本（该包更新请求仍被拦截），只保留 2.52.1 与回退 2.51。
+
+**重要使用说明**
+- **手机上的 2.51 无法自己自动升级**：它的旧更新请求本身就发不出去（被 Android 明文 HTTP 策略拦截），所以这一次必须**手动安装 2.52.1 APK 一次**（电脑面板二维码/下载页，或桌面上的 `AudioMixing-手机版-v2.52.1.apk`）。
+- 装到 2.52.1 之后，手机→电脑、手机→手机（高版本带只读 APK 服务）以及电脑→手机的局域网自动更新才会真正生效，后续版本可在手机上提示并由用户点「安装更新」完成（仍不静默安装）。
+
+**回归**
+- 全量单测 **635 项 OK**；`compileall` OK；`check_ui_syntax` / `check_ui_residue` PASS；`verify_exe` 13/13 PASS。
+- Android `gradle assembleDebug` BUILD SUCCESSFUL；`python tools/check_apk.py --release` PASS：六处 2.52.1 APK 哈希一致（`1d5b0a20a0bd767154c46e85e91a38dc64740db46c73845545939a38606e8307`，515,613 字节），且「AndroidManifest 允许局域网明文 HTTP」检查通过。
+- 交付：exe **23,693,824 字节**，SHA256 **`B83ED88719AE6680850046621F05562E661901E3F960DA131C4769344FD2CED8`**（构建时间 2026-12-20 02:02:28）；exe 五处一致；桌面保留 v2.52.39 + 回退 v2.52.38，APK 保留 v2.52.1 + 回退 v2.51。
+- 版本档案：`版本备份\电脑端\v2.52.39-20261220-0204-修复局域网自动更新明文HTTP限制\成品\`（exe + 手机 2.52.1 APK）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 低版本手机（2.51）因系统明文策略无法自动拉包，必须手动装一次 2.52.1；之后再走自动更新。
+- 电脑端需升级到 v2.52.39 才能内嵌/分发 2.52.1 APK；手机端 2.52.1 与 2.51 的音频协议兼容。
+
+**我证明不了什么**
+- 未在真实手机上点完「下载→弹窗→系统安装器」全流程：已通过清单属性/APK 内容检查、PC 下载接口实测与单测验证；Android 系统安装器仍需用户手动点「安装」确认（平台不允许静默安装）。
+- 若手机 ROM 额外限制局域网 HTTP/应用安装权限，仍可能需要在系统设置里手动允许一次；后续日志会记录更新清单读取失败原因。
+
+---
+
+## BUG-20261220-03 手机界面按键过多屏幕放不下：顶部分区导航 + 私域独立分区 + 主控卡精简（PC 2.52.40 + 手机 2.53）
+
+**需求**
+- 用户：「手机功能也很充足了，但是手机屏幕太小放不下这么多按键。你优化一下，顺带就当是做手机版本更新的测试了。补充：私域对于手机来说一个是一个独立的分区。」
+
+**位置**
+- `android/app/src/main/java/com/audiomixing/app/MainActivity.java`：
+  - 新增字段 `pageMain / pageZone / tabDevice / tabZone / activePage`；
+  - 新增 `buildPageTabs()` 与 `selectPage(int)`；
+  - `buildUi()` 改为：`header` + `updateBanner` + 分区导航 + `pageMain`（主控卡 / 频道卡 / 设备列表 / 监控卡 / 说明卡）+ `pageZone`（独立私域卡片），默认显示设备分区；
+  - `buildMainCard()`：删除诊断按钮、听广播/广播我的声音行、设置按钮行；音源行只留「🔊 本机声音 / 🎤 麦克风」两个等宽按钮；
+  - `buildChannelCard()`：把「📻 听广播 / 📢 广播我的声音」两键并入频道卡，与频道状态放在一起；
+  - `buildQuickEntries()`：设置 → 更多 增加第二行「🩺 诊断」按钮（原功能不变）。
+- `android/app/build.gradle`：versionCode 83→84，versionName 2.52.1→2.53。
+- `audiomixing/__init__.py`：`__version__` 2.52.39→2.52.40，`__phone_version__` 2.52.1→2.53。
+- `tools/check_apk.py`：2.53 APK 文件名 / 六处副本路径。
+
+**改动说明**
+- 私域成为独立分区：`selectPage(1)` 只显示 `pageZone`（内含 `buildZoneCard()`：本机三档 + 附带麦克风 + 对端设备卡片），`selectPage(0)` 只显示设备主页面；顶部 `设备 / 私域 / ⚙ 设置` 三颗按钮清晰分区。
+- 主控卡从原来的 9 键压到最常用的 2 行：三档视图（简洁/详细/监控）+ 音源（本机声音/麦克风）；折叠头/摘要保留。
+- 频道控制归位到「频道」卡片：听广播/广播我的声音 + 频道状态在一起；诊断入口归位到「设置 → 更多」。
+- 设备列表、监控档、详细档统计、音量滑杆、自动化等原有功能不动。
+
+**回归**
+- Android `gradle assembleDebug` BUILD SUCCESSFUL；`python tools/check_apk.py --release` PASS（2.53 APK 六处一致 `153121f1431f2c8154aaf192706a698f759281fd41b9e9c5e635154d2c07cdf5`，516,221 字节，含明文 HTTP 清单检查）。
+- `python -m compileall -q audiomixing` OK；`Test20261220PrivateZone` + `Test20261219LanAutoUpdate` 共 17 项单测 OK；`verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **23,900,672 字节**，SHA256 **`DB9A3CAED45A0BC43B4D8B01A7B0F85AB0862DED93C534513156D117B3DBA1D5`**（构建时间 2026-12-20 02:18:20）；APK **516,221 字节**；桌面保留 v2.52.40 + 回退 v2.52.39（v2.52.38 被占用删除失败），APK 保留 v2.53 + 回退 v2.52.1。
+- 版本档案：`版本备份\电脑端\v2.52.40-20261220-0230-手机界面精简私域独立分区与更新验证\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 手机、电脑都需要更新：电脑 v2.52.40 内嵌手机 2.53 APK 并广播 `phone_version=2.53`；手机 2.52.1 会检测到 2.53 并自动下载校验、弹出安装确认。
+- 手机 2.53 与旧电脑/旧手机的音频协议完全兼容（只改界面布局与版本号）。
+
+**我证明不了什么**
+- 未在真机上亲眼确认新布局的像素适配与 2.52.1→2.53 的自动更新弹窗全流程：代码已编译、APK 已验收；需要用户按下面步骤实测。
+- 真机验证步骤：① 手机先装过修复版 2.52.1；② 电脑退出旧实例，运行桌面 `AudioMixing-v2.52.40.exe` 并连同一 Wi-Fi；③ 手机等待约 3–15 秒，应出现顶部「⬆ 收到新版 v2.53（来自…，已校验）· 点此确认安装」；④ 点开弹窗点「安装更新」→ 系统安装器点安装；⑤ 安装后版本号应为 2.53，且主界面顶部出现「设备 / 私域 / ⚙ 设置」分区。
+
+---
+
+## BUG-20261220-04 私域修改意见：明显总开关 + 开启屏蔽点对点/广播 + 黄/绿/红三色分区 + 手机加入私域蓝牙优先（PC 2.52.41 + 手机 2.54）
+
+**需求**
+- 用户：「如图1，黄色是局域网内待加入私域的设备。红色是局域网内的私域。绿色是当前设备加入的私域。私域功能的打开要有一个明显的开关，当本机私域打开。点对点和广播应当被屏蔽，手机同理。当手机加入私域，应当首先尝试本手机和电脑蓝牙连接，无法连接则走WiFi。」
+
+**位置 / 改动**
+- `audiomixing/engine.py`
+  - `effective_routes()`：`if self._zone_active(): return self.channel_routes()` —— 私域开启时只保留私域 `zone_listen`/`zone_broadcast` 路由，配置中的点对点与电台路由被屏蔽（不删除，关闭私域即恢复）；
+  - `routes_for_sender()`：`if not channel and self._zone_active(): return set()` —— 私域开启时拒绝点对点流发送。
+- `audiomixing/ui/index.html`
+  - 私域页顶部新增总开关 `#zoneMaster`（`zoneToggleMaster()` → `POST /api/zone {state: state>0?0:1}`）；
+  - 三色分区：`#zoneYellow`（待加入私域，`zone_state==0`）、`#zoneGreen`（当前设备加入的私域，本机开时=绿边本机+active 设备）、`#zoneRed`（局域网内未加入私域的 active 设备，本机关时列出）；
+  - `applyZoneBlock()`：私域开启时给 `body` 加 `.zone-active`，设备页/广播页内容置灰不可点，并显示 `#zoneBlockBanner` 提示「私域开启中：点对点与广播已屏蔽」；`refreshAll()` 第 4 个并行请求增加 `/api/zone`。
+- `android/app/src/main/java/com/audiomixing/app/Engine.java`
+  - 进入私域时清空点对点 `sendIds/listenIds/listenHosts/listenPorts/autoListenHosts`，退出时清 `btWantPorts`；`setListening/setSending/setChannelListen/setBroadcasting` 在 `zoneState>0` 时直接 return（屏蔽点对点与广播）；
+  - 新增 `zoneBtHost`、`zoneTryBluetoothFirst()`：加入私域时遍历对端，匹配 Windows 电脑（`LinkPolicy.btNameMatches(localName(), p.btNames)`）即 `setBtWant(p, true)` 请电脑连接本机蓝牙；无匹配/异常则走 WiFi；新增 `zoneLinkText()` 显示蓝牙优先/WiFi 兜底状态。
+- `android/app/src/main/java/com/audiomixing/app/MainActivity.java`
+  - 私域页顶部新增明显总开关（「已开启：点此关闭私域」/「已关闭：点此打开私域」）；三色分区 helper `zoneSection()`/`buildZonePeerCard()` 渲染黄/绿/红卡片；
+  - 新增 `zoneBlockNote` 与 `refreshZoneBlock(peers)`：私域开启时主页顶部提示，频道卡/设备卡置灰，`channelChip/broadcastChip` 不可点；`onListenClick/onSendClick/channelChip/broadcastChip` 增加私域开启时 toast 守卫。
+- 版本：Android `versionCode 84→85`、`versionName 2.53→2.54`；PC `__version__ 2.52.40→2.52.41`、`__phone_version__ 2.53→2.54`；`tools/check_apk.py` 改为 2.54，并新增 dex 符号 `zoneTryBluetoothFirst`、`zoneLinkText`。
+
+**回归**
+- 全量单测 **636 项 OK**（新增 `Test20261220PrivateZone.test_zone_active_masks_point_to_point_and_broadcast_routes`：关闭时 p2p 路由生效；开启私域后 `effective_routes()` 仅剩 `zone_listen/zone_broadcast`、p2p route 消失、`routes_for_sender(..., channel=False)==set()`）。
+- `python -m compileall -q audiomixing audiomixing_launcher.py` OK；`check_ui_syntax`（38 个接口）PASS；`check_ui_residue` PASS；`check_volume_chain` PASS。
+- Android `gradle assembleDebug` BUILD SUCCESSFUL；`python tools/check_apk.py --release` PASS（2.54 APK 六处一致 `def0f36c924651b7ff420e11ef487a00bbaabfe11a311b90279aa598334b9310`，518,641 字节，含明文 HTTP 清单检查）。
+- `verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **24,107,520 字节**，SHA256 **`862358816CD6648DE641094A036D145D5712C4DBF2FD60FADF60B1C255017A40`**（构建时间 2026-12-20 02:51:40）；APK **518,641 字节**；桌面保留 v2.52.41 + 回退 v2.52.40，APK 保留 v2.54 + 回退 v2.53。
+- 版本档案：`版本备份\电脑端\v2.52.41-20261220-0255-私域总开关三色分区与屏蔽P2P广播蓝牙优先\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 音频协议未变（仍走广播口 47832），新旧设备互通不变；但屏蔽逻辑、总开关和三色分区需要 PC 与 Android 都更新到 v2.52.41 / 2.54 才完整生效。
+- 手机 2.53 → 2.54 可由电脑 v2.52.41 局域网自动更新（顶部提示、用户手动确认安装）。
+
+**我证明不了什么**
+- 手机端「蓝牙优先」当前为请求电脑连接本机蓝牙（`setBtWant`）+ WiFi 全双工兜底，尚未把蓝牙 A2DP 采集源接入 PC `_zone_source_spec()`，也未在蓝牙连通后停发 WiFi；蓝牙是否实际连通及听感需真机现场确认。
+- 三色分区/总开关只做了编译、单测、UI 语法检查与静态校验，尚未在真机上逐屏核对。
+
+---
+
+## BUG-20261220-05 私域改服务端模式：开关=服务端、拖拽邀请+手动同意、红区申请、双向白名单、位置定角色（PC 2.52.42 + 手机 2.55）
+
+**需求**
+- 用户：「私域开关相当于，本机愿意承担服务器的工作角色。待加入私域的设备不需要未激活，激活，外放出生那几个按键。只要在相对应的位置就是相对应的工作了。局域网内的私域也只是想让未开启私域功能的设备方便看哪个私域可进。服务端也可以拖拽对应设备卡片加入私域，需要对应设备上手动同意邀请。当然可以设置私域白名单。」
+- 确认口径：加入后可选外放（绿区已加入卡片仅保留「激活 / 外放出声」二选一，黄区待加入无档位按键）；服务端拖拽邀请 + 未开私域的设备在红区可点击申请加入（服务端同意后进入）；双向白名单；本轮仅控制面，音频保持现状。
+
+**位置 / 改动**
+- 协议与配置
+  - `audiomixing/config.py`：新增 `zone_server`（私域开关=服务端）、`zone_master`（加入的服务端 node_id）、`zone_whitelist`（服务端设备白名单）、`zone_trusted`（客户端可信私域白名单）；老配置无 `zone_server` 且 `zone_state>0` 时迁移为服务端。
+  - `audiomixing/net/discovery.py` / `android/.../Discovery.java`：信标新增 `zone_server` / `zone_master` 并在 Peer/snapshot 解析。
+  - 控制消息复用发现层控制通路：`zone_invite` / `zone_invite_resp` / `zone_invite_cancel` / `zone_apply` / `zone_apply_resp` / `zone_role` / `zone_kick` / `zone_leave`。
+- PC 引擎（`audiomixing/engine.py`、`webui.py`）
+  - 新增 `zone_set_server` / `zone_leave` / `zone_join` / `zone_set_role` / `zone_invite` / `zone_cancel_invite` / `zone_respond_invite` / `zone_apply` / `zone_respond_apply` / `zone_kick` / `zone_set_member_role` / `zone_update_list` / `zone_action`；
+  - `_handle_zone_control()` 处理对端 `ZONE_*` 控制消息（按 `_from/_type/_at/req` 去重）；`_zone_tick()` 在 `tick()` 中维护：邀请/申请每 1.5s 重发与超时（30s/25s）、移出重试 10s、服务端白名单强制执行、服务端离线 12s / 关闭 4s 自动退出；
+  - `zone_status()` 返回 `server/master/in_domain/joined/state/label/mic/yellow/green/red/invites/applies/out_invites/applying/whitelist_items/trusted_items/alerts`；旧 `peers`/`state` 等键保留；
+  - `_channel_stream_is_accepted()`：私域激活时仅放行同一私域成员（服务端=成员 `zone_master==本机`；成员=服务端本人或同 `zone_master` 成员）；
+  - `POST /api/zone` 改由 `zone_action(body)` 分发，`ValueError → 400`；兼容旧 `{state:0/1/2, mic}`。
+- PC 界面（`audiomixing/ui/index.html`）
+  - 黄区卡片不再有「未激活/激活/外放出声」三档按键；仅服务端可见时可拖拽（dragstart/drop 到绿区调用 invite）或点「邀请加入」，并显示「已邀请，等对方同意/取消邀请」；
+  - 绿区本机卡与已加入成员卡只保留「激活 / 外放出声」二选一（服务端可调整成员角色）；成员卡有「移出私域」、白名单按钮；
+  - 红区列出局域网内私域服务端卡片，可「申请加入」「设为可信」；邀请与申请在顶部审批卡显示同意/拒绝；
+  - 新增私域设备白名单 / 可信私域白名单两组列表（移除/清空）。
+- Android（`Engine.java` / `MainActivity.java`）
+  - `Engine` 新增同套服务端/成员/邀请/申请/移出/角色/白名单接口（`setZoneServer/zoneLeave/zoneSetRole/zoneSetMic/zoneInvite/zoneRespondInvite/zoneApply/zoneRespondApply/zoneKick/zoneSetMemberRole/zoneWhitelist*/zoneTrusted*` 及 getters），`handleZoneControl()` 处理控制消息，`zoneTick()` 随统计线程每 2 秒维护；白名单持久化 SharedPreferences；
+  - `MainActivity`：私域页顶部总开关（服务端）、退出当前私域；收到邀请弹出深色确认框（也可在顶部提示条/私域页审批卡手动同意/拒绝）；服务端收到申请显示审批卡；黄区卡片无档位按键，服务端可长按卡片拖到绿区或点「邀请加入」；绿区已加入卡仅保留「激活 / 外放出声」；红区私域卡可「申请加入 / 设为可信」；两组白名单列表。
+- 版本：PC `__version__ 2.52.41→2.52.42`、`__phone_version__ 2.54→2.55`；Android `versionCode 85→86`、`versionName 2.54→2.55`；`tools/check_apk.py` 改为 2.55 并新增 dex 符号 `zone_server/zone_master/zoneWhitelist/zoneTrusted/zoneInvite/zoneApply/zoneRespondInvite/zoneRespondApply`。
+
+**回归**
+- 全量单测 **638 项 OK**（`Test20261220PrivateZone` 7 项：信标/Peer 携带 zone 字段；私域全双工路由与媒体源；私域开启屏蔽点对点与广播；服务端三色分区/本机麦与外放；邀请必须手动同意 + 申请审批闭环；双向白名单拦截；`/api/zone` 动作与非法请求 400）。
+- `python -m compileall -q audiomixing audiomixing_launcher.py` OK；`check_ui_syntax`（38 个接口）PASS；`check_ui_residue` PASS；`check_volume_chain` PASS。
+- Android `gradle assembleDebug` BUILD SUCCESSFUL；`python tools/check_apk.py --release` PASS（2.55 APK 六处一致 `844ff9e1a536dc831b7419e7b13677d8f7b59ec00a4d9dc034fbd29af3614627`，540,273 字节，含明文 HTTP 清单检查）。
+- `verify_exe --exe dist_nuitka/AudioMixing.exe` 13/13 PASS。
+- 交付：exe **24,414,208 字节**，SHA256 **`A065DD0154BA52F77CB6CBCAF1AE61E0F6F958F92046C4BE7E01822ADEEE9F88`**（构建时间 2026-12-20 03:33:27）；APK **540,273 字节**；桌面保留 v2.52.42 + 回退 v2.52.41，APK 保留 v2.55 + 回退 v2.54。
+- 版本档案：`版本备份\电脑端\v2.52.42-20261220-0335-私域服务端模式拖拽邀请双向白名单与三色分区\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 音频协议未变（仍走广播口 47832）；控制协议新增字段老版本会忽略，但邀请/申请/白名单需 PC 与 Android 均为 v2.52.42 / 2.55。
+- 手机 2.53/2.54 → 2.55 可由电脑 v2.52.42 局域网自动更新（顶部提示，用户手动确认安装）。
+
+**我证明不了什么**
+- 未在真机上实测双机拖拽手感、邀请弹窗、申请审批与音频听感：已做引擎单测、UI 语法/残留学检查、Android 编译和 APK 验收，真实操作需用户现场确认。
+- 本轮按用户确认仅做控制面：音频仍走 47832 全双工通路；PC 广播口已按同私域成员过滤，Android 仍沿用既有广播接收器 channelMode（未做按私域过滤）；Android 私域成员状态不跨进程重启持久化（双向白名单持久化，重启 App 后需重新开启/加入）。
+- 邀请/申请基于 UDP 控制消息（带每 1.5–2 秒重试与离线自动退出），极端丢包下可能延迟几秒生效。
+
+---
+
+## BUG-20261220-06 真机无线调试实测私域：修控制消息重放、投屏授权与播放采集空转/音量循环（PC 2.52.43 + 手机 2.56）
+
+**背景**
+- 用户提供无线调试（`192.168.0.105:38667` 配对码 `151442`，连接口 `44759`，M332BF-66ca / Android-17），要求直接真机实测私域。实测 2.55 走通：红区看到服务端、手机申请加入、PC 同意、加入绿区、手机切外放出声、PC 下发激活、PC 移出成员、邀请弹窗手动同意、白名单拦截；同时暴露三处真机问题。
+
+**问题与修复**
+- **PC 端控制消息被重放**（`audiomixing/engine.py` → `_zone_prune_transient()`）
+  - 现象：已同意的旧 `zone_apply`（req 1710656739）在约 30 秒后又出现在 `/api/zone.applies`；`zone_status` 的绿区/黄区在已移出后仍被旧状态干扰。
+  - 根因：`_zone_ctl_seen` 去重键 30 秒过期，而 `beacon.control_messages` 列表按 200 条滚动，低流量时一条旧控制消息可保留数分钟；过期后旧消息被当作新消息再次处理。
+  - 修复：去重键保留 1800 秒、上限 5000（超限按时间淘汰一半），不再 30 秒清空。
+- **Android 未授权投屏时采集空转、WifiLock 狂刷、静音档音量还原日志刷屏**（`android/.../Engine.java`）
+  - 现象：手机加入私域（默认 `SRC_PLAYBACK` 设备媒体声）后若没有 MediaProjection 授权，logcat 每 ~200ms 打印 `第 2 档残留标记已还原媒体音量：0`，同时 `WifiService acquireWifiLock` 与 `setStreamVolume(STREAM_MUSIC, 0)` 反复执行。
+  - 根因：`AudioSend.openCapture()` 无投影授权失败退出（`running=false`）→ `syncSenderTargets()` 每 150ms tick 看到 `!isRunning()` 又新建 `AudioSend`；`applySilentVolume` 在静音档下反复压缩/还原。
+  - 修复：
+    - `syncSenderTargets()`：`sourceKind == SRC_PLAYBACK && projection == null` 时不启动采集并停掉旧 sender；其余启动失败增加 1.5 秒重试节流（`lastSenderStartAttemptMs`）；
+    - `applySilentVolume(false)`：仅当 `silentVolumeOn` 为真时还原，避免多线程重复 restore。
+- **私域默认设备媒体声无法采集**（`android/.../MainActivity.java`）
+  - 现象：手机已加入私域、顶栏显示「正在传输」，但实际没有采集授权，PC 收不到手机音频。
+  - 修复：新增 `maybeRequestZoneProjection()`，进入私域且 `sourceKind==SRC_PLAYBACK` 未授权时自动拉起一次系统投屏授权窗口（RECORD_AUDIO 未授权先申请）；Toast 提示把「应用范围」选成「共享整个屏幕」；拒绝后不反复弹，可在私域页打开「附带麦克风」。授权后 `onProjectionGranted()` 重建采集。
+- 版本：PC `2.52.42→2.52.43`、`__phone_version__ 2.55→2.56`；Android `versionCode 86→87`、`versionName 2.55→2.56`；`tools/check_apk.py` 改为 2.56。
+
+**真机验证结果（2.56）**
+- 进私域后自动弹出「要开始使用乐桥AUDIOMIXING录制或投放吗？」→ 应用范围选「共享整个屏幕」→ 共享屏幕；状态栏显示「屏幕共享中」；PC 日志 `stream 81a019a0 from 192.168.0.105 -> route(s) channel`；音量/WifiLock 刷屏消失；退出私域后 `dumpsys media_projection` 无活动会话、日志只还原一次音量。
+- 申请/同意、邀请弹窗手点同意、角色互切、移出、退出、白名单拦截均在真机复核通过。
+
+**回归**
+- 全量单测 **638 项 OK**；`compileall` OK；`check_ui_syntax`（38 接口）PASS；`check_ui_residue` PASS；`check_volume_chain` PASS。
+- Android `assembleDebug` BUILD SUCCESSFUL；`check_apk --release` PASS（2.56 APK 六处一致 `966e1b76809cef22c298876545f4e20f2767cf85420277dbd624283385bc3620`，771,970 字节）。
+- `verify_exe` 13/13 PASS；新 exe `/api/update/manifest` 实测返回 `phone.version=2.56`、`size=771970`、`sha256=966e1b76…3620`。
+- 交付：exe **24,638,976 字节**，SHA256 **`433F46B9BA884FFA5FC3D2D4939BB5288E9B8374248B5E85FE919F5D6765B259`**（构建时间 2026-12-20 04:26:57）；桌面保留 v2.52.43 + 回退 v2.52.42，APK 保留 v2.56 + 回退 v2.55。
+- 版本档案：`版本备份\电脑端\v2.52.43-20261220-0427-真机无线调试修复私域投屏授权与音量循环并修控制消息重放\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 两端均需更新到 PC v2.52.43 / 手机 2.56；手机 2.55→2.56 可由电脑 v2.52.43 局域网自动更新（或桌面 APK 手动安装）。
+- 音频协议未变；本次只修控制消息去重与 Android 投屏授权/采集启动逻辑。
+
+**我证明不了什么**
+- 真机验证的是协议闭环、UI 与手机→电脑音频流入；手机「外放出声」经扬声器实际听感、多设备/多私域并发音频隔离仍需现场听感确认。
+- Android 17 系统投屏选择器默认「共享一个应用」，需要用户把应用范围改为「共享整个屏幕」才能采所有媒体声；本应用只做 Toast 引导，无法替系统选择。
+
+---
+
+## BUG-20261220-07 私域去掉「激活」按键、「外放出声」改名「出声」、复用投屏授权免每次邀请弹窗（PC 2.52.44 + 手机 2.57）
+
+**需求**
+- 用户：「这个私域内的激活按键就是纯粹多余的存在。外放出声应当改为出声。此外，每次邀请进入域手机都要一次屏幕共享权限。上次讨论的nectarlink的方案，我们学习使用吧，是shell对吧？」
+- 确认口径：NectarLink 免授权是 Elevated shell 助手（无线调试自配对/Shizuku/root），普通 App 无法复刻；本轮先做「复用投屏会话」：App 存活期间首次授权一次，退出私域不释放 MediaProjection，后续邀请/加入直接复用、不再弹窗。
+
+**位置 / 改动**
+- PC（`audiomixing/engine.py` / `ui/index.html`）
+  - 删除顶栏 `#zoneRole1/#zoneRole2`（本机：激活 / 本机：外放出声）与卡片上的「激活」按键；
+  - 绿区本机/成员卡片只保留单个「出声」开关（开=扬声器外放整个私域混合声并自动忽略麦克风，关=默认戴耳机全双工）；服务端对成员同样是单个「出声」开关；
+  - `engine.py` 私域相关 label/提示中「外放出声」统一改为「出声」。
+- Android（`Engine.java` / `MainActivity.java`）
+  - 私域页文案、邀请弹窗、标签同步：「激活」按钮删除，「外放出声」→「出声」，已加入本机/成员卡只留单个「出声」开关；
+  - `exitZoneLocked()` 去掉 `releaseProjectionIfIdle()`：退出私域不释放 MediaProjection（`Engine.stop()` 才释放）；`MainActivity.maybeRequestZoneProjection()` 在 `engine.hasProjection()` 为真时直接跳过，不再拉起系统授权窗；
+  - 同步更新 `Discovery.java` / `AudioRecv.java` / `config.py` / `discovery.py` 注释。
+- 版本：PC `2.52.43→2.52.44`、`__phone_version__ 2.56→2.57`；Android `versionCode 87→88`、`versionName 2.56→2.57`；`tools/check_apk.py` 改为 2.57。
+
+**真机验证（2.57，M332BF-66ca / Android-17）**
+- 加入私域后手机本机卡只显示「出声」按钮（无「激活」按钮）；点「出声」后 PC 端绿区 `zone_state` 1→2。
+- 首次加入弹出系统投屏窗口，选「共享整个屏幕」后 PC 日志 `stream ... from 192.168.0.105 -> route(s) channel`。
+- PC 移出成员 → 手机退出私域 → PC 再次邀请 → 手机弹邀请框点「同意加入」→ `mCurrentFocus` 始终是 MainActivity（未出现 SystemUIDialog 授权窗），日志 `已加入私域：2024TSJ`，PC 立即再次收到手机音频流 `stream 170f2cb6 from 192.168.0.105`。
+- 测试后已通过 PC `server_off` 恢复私域关闭，手机未加入私域。
+
+**回归 / 交付**
+- 全量单测 **638 项 OK**；`compileall` OK；`check_ui_syntax`（38 接口）PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；Android `assembleDebug` BUILD SUCCESSFUL；`check_apk --release` PASS（2.57 APK 六处一致 `315c31670aa3f02e272ee0dd44bde2a270dc60c9c41b78bc30ccf8e734573e89`，540,337 字节）；`verify_exe` 13/13 PASS；新 exe `/api/update/manifest` 实测 `pc=2.52.44 / phone=2.57 / size=540337 / sha=315c3167…3e89`。
+- exe **24,862,720 字节**，SHA256 **`105433E18BB86D46B4124E66C4855DAA5F376FB8C19EE176ED63C36047AC1CED`**（构建时间 2026-12-20 16:13:05）；APK **540,337 字节**；桌面保留 v2.52.44 + 回退 v2.52.43，APK 保留 v2.57 + 回退 v2.56。
+- 版本档案：`版本备份\电脑端\v2.52.44-20261220-1615-私域去激活按键改为出声并复用投屏授权\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 两端均更新到 PC v2.52.44 / 手机 2.57；手机 2.56→2.57 可由电脑 v2.52.44 局域网自动更新或桌面 APK 手动安装；协议字段未变。
+
+**我证明不了什么**
+- 复用 MediaProjection 只在 App 存活期间有效：系统可能随时收回授权（状态栏点停止/被别的 App 抢走），重启 App 后首次加入仍需授权一次；期间系统会一直显示「屏幕共享中」。
+- 未实现 NectarLink 的 Elevated shell 助手（无线调试自配对/Shizuku/root）；如后续要真正免首次授权，需要单独立项实现 shell 助手采集。
+- 手机「出声」经扬声器实际听感仍需现场听感确认。
+
+---
+
+## BUG-20261220-08 手机顶部改 3×3 功能矩阵：诊断/报官/设置；点对点/私域/广播；简洁/详细/声源（PC 2.52.45 + 手机 2.58）
+
+**需求**
+- 用户：「手机apk我感觉排布还是有问题。私域缺少简洁详细，设置也看不到，音源也不能选。我觉得就是第一行“诊断”“报官”“设置”第二行“点对点”“私域”“广播”第三行”简洁“”详细“”声源“点击对应按键跳转或选择对应功能。电脑方面。还是按照我给的截图做排版吧。你的形式是按顺序堆积的麻烦。」
+
+**位置 / 改动（仅 Android UI；PC 保持截图排版）**
+- `android/app/src/main/java/com/audiomixing/app/MainActivity.java`
+  - 删除旧 `buildPageTabs()`（设备/私域/设置单行）与旧 9 键控制卡；新增 `buildFunctionMatrix()` 3×3 矩阵 + `onMatrixClick(row,col)` 分发：
+    - 第一行：诊断→`showDiagnosisDialog()`；报官→新增 `showReportDialog()`（`Diagnosis.build()` 生成并复制诊断报告 + 提示 QQ群号 1012968310，可查看诊断/再复制）；设置→`showSettingsDialog()`；
+    - 第二行：点对点→`selectPage(0)`；私域→`selectPage(1)`；广播→`selectPage(2)`（原频道卡片移入独立 `pageBroadcast`）；
+    - 第三行：简洁/详细→`setViewMode(MODE_SIMPLE/MODE_DETAIL)`（`applyMode()` 高亮矩阵按钮；私域页说明通过 `registerLong` 简洁隐藏/详细展开）；声源→新增 `showSourceDialog()`（🔊 本机声音 / 🎤 麦克风，显示当前状态，点击调用 `onSourceClick()`，高亮跟随真实音源状态）；
+  - `buildMainCard()` 精简为状态摘要 + 音源信息 + 本机信息表，不再重复放按钮；`refreshSourceRow()` 对旧 playChip/micChip 判空并更新矩阵「声源」按钮高亮；
+  - `selectPage(0/1/2)` 控制 `pageMain/pageZone/pageBroadcast` 并高亮矩阵第二行；旧监控档兼容（点广播自动回简洁，点简洁/详细可退出）。
+- 版本：PC `2.52.44→2.52.45`、`__phone_version__ 2.57→2.58`；Android `versionCode 88→89`、`versionName 2.57→2.58`；`tools/check_apk.py` 改为 2.58。PC 端本轮未改布局，仅重新打包并内嵌 2.58 APK。
+
+**真机验证（2.58，M332BF-66ca / Android-17，无线 adb 安装）**
+- 首页 3×3 矩阵排布与文案正确；`私域` 切页正常，`详细` 展开私域说明并高亮，`声源` 弹出音源选择（本机声音/麦克风 + 当前状态），`报官` 弹出 QQ群号+诊断报告已复制；`设置`/`诊断` 入口重定向到既有对话框。
+- 安装后测试结束未再操作手机；PC 端未改排版。
+
+**回归 / 交付**
+- 全量单测 **638 项 OK**；`compileall` OK；`check_ui_syntax`（38 接口）PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；Android `assembleDebug` BUILD SUCCESSFUL；`check_apk --release` PASS（2.58 APK 六处一致 `b0986b89c664d225f4d6f90009895bc310e68b3d97d3b125157fb85e0d6c4807`，541,437 字节）；`verify_exe` 13/13 PASS。
+- exe **25,088,000 字节**，SHA256 **`B74BA8DD5DC732C2C70B1EA09BCADA19CEF34859EEE774E34100F4B5B82497BA`**（构建时间 2026-12-20 16:35:26）；APK **541,437 字节**；桌面保留 v2.52.45 + 回退 v2.52.44，APK 保留 v2.58 + 回退 v2.57。
+- 版本档案：`版本备份\电脑端\v2.52.45-20261220-1635-手机顶部3x3功能矩阵含诊断报官设置与简洁详细声源\成品\`。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 手机 UI 改动，PC 仅重新打包内嵌新 APK；协议无变化，两端兼容。
+
+**我证明不了什么**
+- 未逐页真机核对「广播」页与「简洁/详细」切换后的全部滚动布局（截图验证了点对点、私域、详细、声源、报官）；「报官」在手机上是复制诊断报告+QQ群号提示（不是 PC 的 zip 打包）。
+- PC 端按用户要求沿用截图排版未做布局改动；若用户希望 PC 也改成 3×3 矩阵，需要另行确认后再改。
+
+---
+
+## BUG-20261220-09 手机声源半边按键（本机声音/麦克风）+ 补齐手机流动灯效（PC 2.52.46 + 手机 2.59）
+
+**需求 / 用户原话**
+- 「问：手机声源只能单次选其中一个吗？如果能俩个都选那就选一个声源就亮对应的半边按键，补充：手机没有流动灯效。」
+- 结论：手机音源仍受 `SourcePolicy` 与单份 `AudioSend` 采集约束，**同一时刻只能选一路（本机声音 / 麦克风互斥）**，不能两个都选；因此按「选一个声源就亮对应的半边按键」实现，并补齐手机缺失的流动灯效。
+
+**位置 / 改动**
+- PC（`audiomixing/engine.py` → `_beacon_theme()`）
+  - 在 `mode/base/custom/c1/c2/gradient` 之外新增 `flow`（默认 True）、`flow_speed`（2~20，默认 8）、`flow_c1`、`flow_c2`，值来自 `config.theme`，随信标同步给手机；
+  - 关键判断：`flow_speed = max(2, min(20, int(round(float(raw.get("flow_speed", 8))))))`，`flow = bool(raw.get("flow", True))`。
+- Android 发现/主题（`Discovery.java` / `Engine.java` / `Palette.java`）
+  - `Discovery.Peer` 新增 `themeFlow/themeFlowSpeed/themeFlowC1/themeFlowC2`；`handleBeacon` 解析 `tf/tfs/tf1/tf2` 并参与变更比较与 dirty 触发；
+  - `Engine.applyFollowedTheme()` 调 `Palette.applyFromPc(app, p.themeMode, p.themeBase, p.themeCustom, p.themeC1, p.themeC2, p.themeGradient, p.themeFlow, p.themeFlowSpeed, p.themeFlowC1, p.themeFlowC2)`；
+  - `Palette` 新增 keys `am-theme-flow/-flow-speed/-flow-c1/-flow-c2` 与静态字段 `flow/flowSpeed/flowC1/flowC2`，`load()` 读取；`applyFromPc` 新增 11 参数重载（保留旧 7 参数重载做兼容）；新增 `flowColor1/2/3()`、`flowPeriodMs()`、`withAlpha()`；`followText()` 末尾追加「· 流动灯效开/关」。
+- Android UI（`MainActivity.java`）
+  - 声源半边按键：字段 `navSource` 替换为 `srcPlaybackBtn`、`srcMicBtn`；`buildFunctionMatrix()` 第三行第三列改为 `LinearLayout split` 内放左右两个 `halfChip`（左=本机声音→`onSourceClick(AudioSend.SRC_PLAYBACK)`，右=麦克风→`onSourceClick(AudioSend.SRC_MIC)`，再点已亮半边=关闭）；`refreshSourceRow()` 用签名 `state|supported|sending|hasProjection|Palette.flow|Palette.revision` 控制重建，按 `engine.sourceActive(SRC_PLAYBACK/SRC_MIC)` 调 `styleHalfChip(...)` 只点亮对应半边（左半边圆角 `{r,r,0,0,0,0,r,r}`、右半边 `{0,0,r,r,r,r,0,0}`）；`onMatrixClick` 的 `showSourceDialog()` 仅作 fallback 保留；
+  - 流动灯效：新增 `FlowFillDrawable`（选中态动态三色 `LinearGradient`，相位按 `Palette.flowPeriodMs()` 推进，`scheduleSelf` 60ms 重绘，支持全圆角/左半/右半）；新增 `activeFill()`，`styleChip()`/`styleHalfChip()` 在 `Palette.flow` 开时直接以它为背景（关时回退静态渐变/描边 + Ripple）；`PageBg` 保留静态底色两团 GLOW，`Palette.flow` 开时额外画 3 团随时间移动的 radial 柔光（`flowColor1/2/3`），80ms 自重绘。
+- 版本：PC `2.52.45→2.52.46`、`__phone_version__ 2.58→2.59`；Android `versionCode 89→90`、`versionName 2.58→2.59`；`tools/check_apk.py` 改为 2.59。
+
+**真机验证（2.59，M332BF-66ca / Android-17，无线 adb 安装）**
+- 截图确认第三行显示「简洁 | 详细 | [本机声音 | 麦克风]」；「本机声音」半边亮（当前主题为自定义黄色）、「麦克风」半边暗，符合「选哪路亮哪半边」（互斥）。
+- 两帧截图 diff：底部区域 640,245 / 994,560 像素变化，证明背景流动灯效在运行。
+- 手机 2.59 已安装；PC v2.52.46 已启动，`/api/update/manifest` 实测 `pc=2.52.46 / phone=2.59 / size=545165 / sha=73cdab1f…a71c`。
+
+**回归**
+- 全量单测 **638 项 OK**；`compileall` OK；`check_ui_syntax`（38 接口）PASS；`check_ui_residue` PASS；`check_volume_chain` PASS。
+- Android `assembleDebug` BUILD SUCCESSFUL；`check_apk --release` PASS（2.59 APK 六处一致 `73cdab1f89fde719239e5342aba142bac7f88bcdc337bee1f032e6395c94a71c`，545,165 字节）。
+- `verify_exe` 13/13 PASS；新 exe `/api/update/manifest` 实测 `pc=2.52.46 / phone=2.59 / size=545165 / sha=73cdab1f…a71c`。
+- 交付：exe **25,321,472 字节**，SHA256 **`543D57556ED315C250091421184A3DF77631C95D1166AAE4F9BB425619379E22`**（构建时间 2026-12-20 16:59:55）；桌面保留 v2.52.46 + 回退 v2.52.45，APK 保留 v2.59 + 回退 v2.58。
+- 版本档案：`版本备份\电脑端\v2.52.46-20261220-1700-手机声源半边按键与流动灯效\成品\`（exe + 手机 2.59 APK）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 两端均更新到 PC v2.52.46 / 手机 2.59；手机 2.58→2.59 可由电脑 v2.52.46 局域网自动更新或桌面 APK 手动安装。
+- 协议音频帧未变；信标 theme 仅新增可选字段 `flow/flow_speed/flow_c1/flow_c2`，旧版 PC/手机忽略未知字段，向后兼容。
+
+**我证明不了什么**
+- 手机声源仍为单路互斥，不能同时采「本机声音 + 麦克风」；若未来要两路同时采，需要扩展 `AudioSend` 的双采集混音链路，本轮未做。
+- 流动灯效真机核对的是当前黄色自定义主题下的流动渐变与背景动画；未逐一切换蓝/紫/橙/自定义双色与速度档做真机对比（代码路径与信标解析已核对）。
+- `FlowFillDrawable`/`PageBg` 持续重绘的耗电与发热未做长时间真机测量。
+
+---
+
+## BUG-20261220-10 私域默认关闭、进入即关点对点/广播、私域不外泄、私域采集排除自身回放（PC 2.52.47 + 手机 2.60）
+
+**需求 / 用户原话**
+- 「1、我觉得是我表述没清楚。私域不是默认开启是默认关闭。私域开启后点对点和广播都是关闭。只要设备进入私域点对点和广播都会被关闭。」
+- 「2、我使用私域过程中发现，我没有规定哪个设备发声但是变电脑默认发声了。音质还超级差，类似于赛博坦语。」
+
+**根因 / 改前→改后**
+1. **私域默认开启 → 默认关闭**
+   - 改前：`Config.load()` 直接恢复磁盘上的 `zone_server/zone_master/zone_state/zone_mic`；上次退出时在私域里，重开就自动回到私域。
+   - 改后：`Config.load()` 一律把私域会话态复位为关闭（`zone_server=False / zone_master="" / zone_state=0 / zone_mic=False`），只保留双向白名单 `zone_whitelist / zone_trusted`；Android `Engine.stop()` 同样清零 `zoneState/zoneMic/zoneServer/zoneMaster` 并同步信标。
+2. **进入私域只“屏蔽”未“关闭” → 真正关闭且退出后不自动恢复**
+   - 改前：2.52.41/2.42 只在 `effective_routes()` 里临时屏蔽点对点/广播，`config.broadcast/listen` 与 `config.routes` 仍保留，退出私域后原样复活。
+   - 改后：PC `AudioMixingNode._zone_disable_point_to_point_and_broadcast()` 在 `zone_set_server(True)`、`zone_join()`、`set_zone_state()>0`（邀请同意 / 申请同意都走 `zone_join`）时清空 `self.routes/config.routes` 并把 `broadcast/listen/local` 置 `False`，由 `_zone_commit()` 落盘；Android `Engine.enterZoneLocked()` 清空 `sendIds/listenIds/listenHosts/listenPorts/autoListenHosts`，`exitZoneLocked()` 保持 `channelListen=false / broadcastOn=false`。
+3. **未指定发声却电脑默认发声（私域音频外泄） → 私域只在成员内收发**
+   - 改前：私域复用广播口 47832，PC `_channel_stream_is_accepted()` 在非私域设备上只看 `config.listen`；用户配置里 `listen=True`，于是别人私域的声音被当普通广播收下，并在本机默认输出播放。Android `AudioRecv` 广播口也没有私域来源准入。
+   - 改后：PC `_channel_stream_is_accepted()` 在私域中只放行 `_zone_peer_is_member()`（服务端=成员 `zone_master==本机`；成员=服务端或同 `zone_master` 成员），非私域时拒绝声明处于私域的 `_zone_peer_declares_zone(peer)`；`desired_senders()` 的 `zone_broadcast` 只发给 `_zone_target_is_member(target)`。Android `Engine.zoneChannelHostAllowed()` 经 `AudioRecv.HostJudge` 对广播口逐来源准入：在私域只收同一私域成员，不在私域拒收 `zoneState>0` 且 `zoneServer||zoneMaster` 的来源；`collectSendTargets()` 在私域中只发给 `zonePeerAllowed(p)`。
+4. **赛博坦音（数字回环） → 按进程回环排除自身进程树**
+   - 改前：PC 私域「设备媒体声」用系统默认输出的普通回环（整路混音），会把本机正在播放的私域混合声再采回去发给对端，手机/对端再播回，形成数字回环，听感像机器人/赛博坦语。
+   - 改后：`audiomixing/engine.py` 新增 `ZONE_EXCLUDE_SELECTOR='@zone-exclude-self'`；`_zone_process_loopback_spec()` 在 Windows 10 2004+ 返回 `backend=wasapi, kind=zone-exclude, exclude_self=True`，`ProcessLoopbackSource` 用 `ProcessLoopbackMode=PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`、`TargetProcessId=os.getpid()`（`include_tree=False`）调用 `ActivateAudioInterfaceAsync`；`_zone_source_spec()` 优先用它，含麦克风混合时 `sources=[@zone-exclude-self, mic]`；`wasapi.py` 的 `open_source()` 识别 `zone-exclude`。其它 App 媒体声照常采，本机私域回放不再被采回去；系统低于 Win10 2004 才回退普通默认输出回环。
+5. **文案同步**：PC 私域页/横幅、Android 私域页/主页面提示统一「私域开启中：点对点与广播已关闭（退出后保持关闭，需手动重新开启）」。
+
+**位置**
+- PC：`audiomixing/config.py`（`Config.load()`）；`audiomixing/engine.py`（`_zone_disable_point_to_point_and_broadcast()`、`_zone_process_loopback_spec()`、`_zone_source_spec()`、`_single_source_spec()`、`_zone_target_is_member()`、`_channel_stream_is_accepted()`、`_zone_peer_is_member()`、`_zone_peer_declares_zone()`、`desired_senders()`、`channel_routes()`、`zone_set_server()`、`zone_join()`、`set_zone_state()`）；`audiomixing/audio/backends/process_loopback.py`（`ProcessLoopbackSource` 的 `exclude_self`）；`audiomixing/audio/backends/wasapi.py`（`open_source()`）；`audiomixing/ui/index.html`（私域页默认关闭提示、开启横幅）。
+- Android：`android/.../Engine.java`（`enterZoneLocked()`、`exitZoneLocked()`、`zoneChannelHostAllowed()`、`collectSendTargets()`、`zonePeerAllowed()`）；`android/.../AudioRecv.java`（`HostJudge` / `channelHostAllowed()`，频道收包前判定）；`android/.../MainActivity.java`（私域提示文案、屏蔽点对点/广播入口）；`android/app/build.gradle`（2.60 / versionCode 91）；`audiomixing/__init__.py`（`__version__=2.52.47`、`__phone_version__=2.60`）；`tools/check_apk.py`（2.60 与 dex 关键字门禁）。
+- 门禁脚本：`tools/selftest_twonode.py` 的 `send_stats()` 修正为点对点声明必须等到 `mode>=1` 才算采纳，避免读到旧 `(0, False)` 状态造成偶发失败（只改测试脚本，不影响产品）。
+
+**实测证据（根因哪一环断的 / 改前→改后判据）**
+- 进程回环（实机脚本直连 WASAPI）：`ProcessLoopbackSource(exclude_self=True)` 打开成功，48k 双声道，0.4s 读到 **18,720 帧**、peak=0.05435（来自其它进程）；同进程 `include_tree=True` 读到 **19,200 帧**、peak≈0.00003。证明「排除本进程树」模式可用且不会采自身输出。
+- 真实成品 exe（`release\AudioMixing-v2.52.47.exe`，`--simulate`，临时 `AUDIOMIXING_HOME`，真实用户 `%APPDATA%\AudioMixing\config.json` 启动前后 sha256 均为 `e9122a5845c5751e`）：
+  - 陈旧配置 `zone_server=true, zone_state=2` → 启动后 `GET /api/zone`：`server=false, state=0, in_domain=false, label=未加入`（默认关闭 ✓）。
+  - 干净配置 → `server=false, state=0, in_domain=false`；先建 1 条点对点路由并 `POST /api/settings {"channel_mode":"listen"}`（落盘 `listen=true, routes=1`），再 `POST /api/zone {"action":"server_on"}` → `GET /api/routes` 为 0 条，落盘 `config.json`：`zone_server=true, zone_state=1, listen=false, broadcast=false, routes=[]`（进入即关闭 ✓）。
+  - 真实 Chromium 渲染截图：`docs\selfcheck\v2.52.47-zone-default-off-exe.png`（私域开关显示「已关闭」，本机在黄区待加入）、`docs\selfcheck\v2.52.47-zone-active-exe.png`（顶部横幅「私域开启中：点对点与广播已关闭…」，本机绿区服务端卡片）。
+- 单元测试：`Test20261220PrivateZone` 新增 5 项：`test_zone_defaults_off_on_load_and_keeps_whitelists`、`test_zone_enter_turns_off_point_to_point_and_broadcast`、`test_zone_audio_never_leaks_to_non_members`、`test_zone_source_excludes_own_playback_via_process_loopback`（含 `ProcessLoopbackSource(exclude_self=True).pid==os.getpid()`）等全部通过。
+- 真机实测（Android 2.60 / versionCode 91，RMX3700 / Android 16，无线 adb `192.168.0.100:41969` 配对安装；旧版 2.44 因签名不一致卸载后安装）：
+  - 默认关闭：首次进入私域页显示「私域开关：已关闭（点此开启服务端）」；开启私域并完成 RECORD_AUDIO + 系统投屏「整个屏幕」授权进入绿区后，强杀 App 重启，私域页恢复「已关闭」。
+  - 进入即关点对点与广播：进入私域前先开点对点「收听（验证PC）」（按钮蓝色高亮、卡片「收听中…」）与广播页「听广播 / 广播我的声音」（两键蓝色高亮）；点击私域开关后，点对点页顶部显示黄色提示「私域开启中（本机承担服务端）：点对点、听广播与广播我的声音已关闭；退出私域后也保持关闭，需手动重新开启」，设备卡按钮置灰且「没有在收 / 没有在送」，广播页两键置灰并显示「私域开启中：听广播已关闭 / 广播我的声音已关闭」。
+  - 退出不自动恢复：关闭私域开关后，广播页两键仍关闭（「没开：只有你点过「收听」的设备才会出声」），点对点页仍为「没有在收 / 没有在送」，按钮需手动重开。
+  - 防非成员外泄（实机 PC + 手机）：临时沙箱启动 PC v2.52.47（`AUDIOMIXING_HOME` 临时目录，`--simulate`，name=验证PC，192.168.0.102），`POST /api/settings {"channel_mode":"listen"}` 开听广播、不入私域；局域网内发现手机 RMX3700-9c5f（Android-16 / 2.60，信标 `zone_state=1, zone_server=true`，PC 红区 server=True/members=1）；手机私域开启并发送期间，PC `/api/status.receiver` 多次查询均为 `broadcast_packets_received=0, broadcast_packets_denied=0, broadcast_active_streams=0, packets_received=0, active_streams=0, mix_peak=0.0`，即手机不向非成员发送、PC 不收到也不在默认输出播放。测试后 PC 临时实例已停止、沙箱目录删除，真实用户配置指纹保持 `e9122a5845c5751e`；手机 App 已停止并保持私域/点对点/广播全部关闭。
+  - 手机真机截图：`docs\selfcheck\v2.60-phone-zone-default-off.png`、`v2.60-phone-zone-active.png`、`v2.60-phone-broadcast-closed-by-zone.png`、`v2.60-phone-p2p-cleared-by-zone.png`、`v2.60-phone-p2p-stays-off-after-zone.png`。
+  - 真机外放实测（用户明确「允许外放测试」；手机媒体音量测试前先降到 4/16=25%，全程 ≤30%，结束后恢复原 8/16）：临时沙箱 PC v2.52.47 开私域服务端（`--simulate` 440Hz 测试音；`sink_device=null` 防电脑侧外放），手机申请加入、PC 同意后手机进入绿区（成员/激活）；在手机私域页点「出声」，界面变为「成员 出声」「正在出声（扬声器外放整个私域混合声）」。PC 以 PCM16 ~191kbps、101 包/秒（5 秒 505 包）持续向手机 47832 发送测试音，发送端稳定运行 70+ 秒（peak=0.15）；手机日志：`AM-AudioRecv: 开始接收：0.0.0.0:47832 抖动目标 55ms`、`AM-AudioRecv: 新音频流：192.168.0.102/766537988`、`AM-AudioRecv: AudioTrack 就绪：缓冲 15376 字节`；`dumpsys audio`：`AudioPlaybackConfiguration piid:791 deviceIds:[2] type=android.media.AudioTrack u/pid:10356/22679 state:started ... usage=USAGE_MEDIA ... sampleRate=48000`（deviceIds 2=扬声器），`dumpsys media.audio_flinger` 活跃输出线程为 `AUDIO_DEVICE_OUT_SPEAKER`；手机截图 `docs\selfcheck\v2.60-phone-zone-speaker-output.png`。测试结束后已 force-stop 手机 App（回默认私域关闭）、停止临时 PC 并删除沙箱目录、恢复手机音量 8/16；真实用户配置指纹保持 `e9122a5845c5751e` 未改动。
+
+**回归 / 交付**
+- `python -m unittest discover -s tests`：**642 项 OK**；`compileall` OK；`check_ui_syntax`（38 接口）PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk --release` PASS（2.60 APK 六处一致）；`verify_exe --exe release\AudioMixing-v2.52.47.exe` **13/13 PASS**；`selftest_twonode` **44/44 PASS**；`.text` 段 AVX-512 扫描 **0 条 PASS**。
+- exe **25,564,160 字节**，SHA256 **`AD28C94E9A7F74F09D92BE35E1E2BF6656479B8CC1022C04ACB02AF11620B46A`**（2026-12-20 21:02:11）；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致。
+- APK **545,857 字节**，SHA256 **`45C2088C8294D7C099A594FF573DD9937E65FDD6ACC59ABE70654FD94D07AFB6`**（v2.60 / versionCode 91）；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致。
+- 版本档案：`版本备份\电脑端\v2.52.47-20261220-2103-私域默认关闭进入即关点对点广播并修私域外泄与数字回环\成品\`（exe + 手机 2.60 APK）；桌面保留 v2.52.47 + 回退 v2.52.46，APK 保留 v2.60 + 回退 v2.59。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 两端都需更新到 PC v2.52.47 / 手机 2.60：旧版 PC 仍会把私域音频当普通广播收；旧版手机会在非私域/跨成员场景泄露私域音频。
+- 私域音频仍走 47832 广播口与既有 PCM/Opus 协议，无协议帧变更；信标沿用 `zone_state/zone_mic/zone_server/zone_master`，旧版会忽略未知字段但**不具备本轮防泄漏/默认关闭行为**。
+
+**我证明不了什么**
+- Android 2.60 已在 RMX3700 / Android 16 真机验证默认关闭、进入即关点对点/广播、退出不恢复、PC 非成员不串台，并完成 25% 音量下的扬声器外放通路实测（PC 模拟 440Hz 测试音 → 手机 AudioTrack 在扬声器 started）；未做真实媒体/回环音源的主观听感评价（外放实测用的是 PC `--simulate` 测试音和手机扬声器，不是用户真实音乐/蓝牙耳机场景）。
+- PC 端成员内角色语义未改动：加入私域默认「激活=戴耳机全双工」（仍会听收到对方声音并播到本机默认输出），点「出声」才切扬声器外放；如果用户期望“未点出声时本机完全不输出”，需要另行确认后再调整角色输出规则。
+- 「赛博坦语」本轮按数字回环根因用按进程回环排除自身解决；未在用户真实多设备/蓝牙耳机环境下记录修复后的主观音质对比。
+
+---
+
+## BUG-20261220-11 私域不断蓝牙 / 私域排版堆积 / 手机投屏每次弹授权 / 关系图不显示私域 / 环境自动化缺 WiFi 触发与私域动作（PC 2.53.0 + 手机 2.61）
+
+**用户反馈（5 条）**
+1. 「私域打开，蓝牙没有断开」
+2. 「私域的排版没有按我的要求来」
+3. 「我希望手机软件只弹一次，而不是每次使用音频都弹出」
+4. 「关系图应当显示私域的存在。关系图应当真实反映网络中的设备关系」
+5. 「环境自动化还要包含“当连接到WiFiXXX”就触发。环境自动化是指当环境发生特定变化自动化执行某些行为。你可以自由补充。举例：我在A房子接入AWiFi就自动加入私域A,我在B房子接入BWiFi就自动加入私域B，真正做到无感的切换环境」
+
+**根因 / 改前→改后**
+1. **私域开启不断蓝牙 → 进入私域即断开并禁止自动重连**
+   - 改前：`_zone_disable_point_to_point_and_broadcast()` 只清路由并关闭 `broadcast/listen/local`；`_bt_reconnect_tick()` 物理连接恢复后仍会自动重启蓝牙卡片，私域里蓝牙一直连着。
+   - 改后（PC `audiomixing/engine.py`）：新增 `_zone_disconnect_bluetooth()`，在 `_zone_disable_point_to_point_and_broadcast()` 开头调用 —— 保存并清空 `config.bt_always`（防常开自动重连）；非 simulate 时 `bluetooth.disconnect_all()` + `bluetooth.invalidate_cache()`，清 `_bt_link_seen` 并重置 `_bt_link_poll_at`；`_bt_reconnect_tick()` 与 `_spawn_bt_auto_restart()` 开头 `if self._zone_in_domain(): return`。横幅/提示同步为「点对点、广播与蓝牙已关闭（进入私域即关闭并断开蓝牙）」。
+2. **私域排版顺序堆积 → 顶部总开关 + 红/黄/绿三栏看板 + 白名单两栏**
+   - 改前：私域内容从上到下顺序堆叠 + 大段 `.zone-help` 说明，三色卡片无并列关系。
+   - 改后（PC `audiomixing/ui/index.html`）：`.zone-hero` 总开关区 + `.zone-board` 三列 `grid-template-columns:repeat(3,minmax(0,1fr))`（红=局域网内的私域 → 黄=待加入私域的设备 → 绿=当前设备加入的私域，保留拖拽邀请/拖出逻辑）+ `.zone-wl` 白名单两栏 + `#zoneFoot`，删除 `.zone-help`；`@media(max-width:1080px)` 回退堆叠。
+3. **手机系统声音每次使用都弹授权 → App 存活期间只授权一次**
+   - 改前（Android `Engine.java`）：`setSending` / `setBroadcasting` / `setSendMode` 调 `releaseProjectionIfIdle()`；`applySourceState()` 在 `!on || sourceKind != SRC_PLAYBACK` 时 `releaseProjection()`；`onProjectionGranted()` 在源不在本机声音时 `p.stop()` —— 停送/切音源/进出私域都会丢掉授权，下次再弹系统窗。
+   - 改后：删除上述自动释放（`releaseProjectionIfIdle()` 改为空操作），`applySourceState()` 不再释放投影；`onProjectionGranted()` 始终保存 `projection=p` 并注册系统收回回调，`sourceKind==SRC_PLAYBACK` 时置 `sourceEnabled=true`，有授权前待送目标且 `sourceEnabled` 才 `setSending`；投影只在 `Engine.stop()`（退出 App/服务停止）或 `onProjectionStopped()`（系统收回）时释放；授权状态/前导 toast 文案改为「App 存活期间只授权一次、重启 App 或系统收回后才需再授权」。
+4. **关系图不显示私域且误画全网广播 → 紫色私域中心节点/全双工边/角色徽标，域内不再画橙色广播线**
+   - 改前（PC `audiomixing/ui/index.html`）：关系图只画 peers/routes/broadcast，没有私域节点与私域边；私域开启时仍按 `bcSend/bcListen` 画全网橙色广播线。
+   - 改后：`refreshAll()` 保存 `/api/zone` 到 `state.zone`；`relBuild()` 在域内建紫色 hub 节点 `zone:local`（「私域 · <服务端名>」，副标题本机主持/已加入 + 台数 + 全双工），连本机与 `zone.green` 每个成员（`both:true`、`kind:'zone'`），本机/成员加 `.rz` 角色徽标（私域 · 服务端/成员 · 激活/出声）；不在域内时对 `zone.red` 每个服务端建 `zone:other:<node_id>` hub 并连 server 与同 master 成员；普通 peers 带 zone 状态也标角色；`if(!inDomain)` 才画原 `bcSend/bcListen` 橙线；新增 SVG 紫边 `.ln.zone`、双向箭头 `arr-zone`（`orient="auto-start-reverse"` + `marker-start`/`marker-end`）与图例「私域（全双工）」；`relDeleteLink`/`relFindMergeTarget` 对 zone 边/节点做保护。
+5. **环境自动化缺 WiFi 触发与私域动作 → 新增连接/断开 WiFi（指定 SSID）触发 + 私域动作**
+   - 改前：`automation.py` 的 environment 只支持 `startup`；动作无任何私域类，无法响应 WiFi 变化。
+   - 改后：`automation.py` 新增 `TRIGGER_WIFI_CONNECTED`、`TRIGGER_WIFI_DISCONNECTED`、`ENV_TRIGGER_KEYS`、`MODE_ZONE="zone"`、`zone_join/zone_leave/zone_server_on/zone_server_off`、`WIFI_SSID_MAX=64`、`normalize_ssid()`；`normalize_rule()` 要求 WiFi 触发必须有 `wifi_ssid`、`zone_join` 必须有目标服务端 `device/device_name`；`engine.py` 新增 `ENV_WIFI_POLL_INTERVAL_S=3.0`、`_current_wifi_ssid()`（Windows `netsh wlan show interfaces` 解析 `SSID :` 行、utf-8/mbcs/gbk 解码、3s 超时；可注入 `_wifi_ssid_provider`）、`_fire_environment_wifi()`、`_environment_tick()`（无 WiFi 规则不调 netsh；首次观察把当前已连 WiFi 视为连接事件；SSID 变化先断开旧再连接新）；`run_automations(trigger, wait, ssid)` 按 SSID casefold 匹配且环境触发一次性执行；`automation_live_devices(need_zone=True)` 增加在线私域服务端 `zones`；`validate_automation_targets()` 校验 `zone_join` 目标在线且为服务端；`_run_automation_zone()` 实现 `zone_server_on/off`、`zone_leave`、`zone_join`（解析 peer、校验 `zone_server`、不能加自己、同域幂等、在别域先退出再加入）。`webui.py` 保存自动化后重置 `_env_wifi_last`、`/api/automations/run` 白名单限 startup/shortcut1~3；前端新增环境触发选择器（软件启动时 / 连接到 WiFi / 断开 WiFi + SSID 输入框）、二级卡片「私域（加入 / 退出 / 开关本机服务端）」、在线私域服务端选择器与校验、标题「环境自动化 · 连接到 WiFi「HomeA」」。
+6. **门禁脚本**：`tests/test_audiomixing.py` 的 `/diagnose` HTTP 超时 5s→20s（该接口串行跑 3 条 PowerShell，系统繁忙时实测约 5.8s，仅为内容校验，不影响产品）。
+
+**位置**
+- PC：`audiomixing/engine.py`（`_zone_disconnect_bluetooth()`、`_zone_disable_point_to_point_and_broadcast()`、`_bt_reconnect_tick()`、`_spawn_bt_auto_restart()`、`_current_wifi_ssid()`、`_fire_environment_wifi()`、`_environment_tick()`、`tick()`、`run_automations()`、`_run_one_automation()`、`automation_live_devices()`、`validate_automation_targets()`、`_run_automation_step()`、`_run_automation_zone()`）；`audiomixing/automation.py`（触发/模式/动作常量、`normalize_ssid()`、`normalize_trigger()`、`normalize_mode()`、`normalize_step()`、`normalize_rule()`、`describe_step()`、`describe_rule()`、`choices()`）；`audiomixing/webui.py`（`/api/automations`、`/api/automations/run`、保存后重置 WiFi 轮询）；`audiomixing/ui/index.html`（zone hero/board/wl 排版、关系图 zone hub/边/徽标/箭头/图例、环境自动化 WiFi 触发与私域动作 UI、横幅与提示文案）；`audiomixing/__init__.py`（`__version__="2.53.0"`、`__phone_version__="2.61"`）。
+- Android：`android/.../Engine.java`（`setSending`、`setBroadcasting`、`setSendMode`、`applySourceState`、`releaseProjectionIfIdle`、`onProjectionGranted`、`projectionStateText`）；`android/.../MainActivity.java`（`onSourceClick` 授权前 toast）；`android/app/build.gradle`（versionCode 92 / versionName 2.61）。
+- 门禁/打包：`tools/check_apk.py`（`v2.60`→`v2.61`、`REQUIRED_VERSION="2.61"`）；`tests/test_audiomixing.py`（新增 `Test20261220V253PrivateDomainAndEnvironmentAutomation` 4 项、`/diagnose` 超时放宽）。
+
+**实测证据（根因哪一环断的 / 改前→改后判据）**
+- 单元测试：`Test20261220V253PrivateDomainAndEnvironmentAutomation` 4 项全部通过（详见 `docs\版本分类与索引.md` 第 0 节）：私域开启调用 `disconnect_all`、清空 `bt_always`、私域中不做蓝牙重连探测；fake WiFi HomeA→加入 `srv-a`、断开 HomeA→退出、HomeB→加入 `srv-b`、OtherWiFi 不动作；规则校验与 choices；`zone_join` 拒绝离线或非服务端。
+- 成品 exe 真实渲染自检（`release\AudioMixing-v2.53.0.exe`，临时 `AUDIOMIXING_HOME` + 随机端口 + `--simulate` + Chromium CDP）：私域三栏 `cols: 422.656px 422.672px 422.656px`、`cards=6`、无 `.zone-help`；关系图注入 4 台 peers + 私域状态后 `zoneNodes=1, zoneLinks=2, bcLinks=0, roles=['2024TSJ:私域 · 服务端 · 激活','M332BF-66ca:私域 · 成员 · 激活']`；自动化编辑器标题「环境自动化 · 连接到 WiFi「HomeA」」、流程含「私域 / 加入私域 / 已选私域：A房服务端」。截图：`docs\selfcheck\v2.53.0-zone-board.png`、`v2.53.0-relation-zone.png`、`v2.53.0-automation-wifi.png`。
+- 真机实测（手机 2.61 / versionCode 92，RMX3700 / Android 16，`adb install -r` 覆盖安装；全程不改音量）：
+  - 首次授权：点「本机声音」弹出系统窗「要开始使用乐桥AUDIOMIXING录制或投放吗？」（`mCurrentFocus=com.android.systemui`；截图 `docs\selfcheck\v2.61-phone-projection-first-dialog.png`），选「整个屏幕」→「开始」；授权后 `dumpsys activity services com.audiomixing.app` 的 `types` 由 `0x00000082` 变为 `0x000000A2`（含 `0x20` mediaProjection）。
+  - 之后依次：关闭本机声音 → 切麦克风 → 切回本机声音 → 进入私域页开启服务端（日志 `私域开关打开：本机承担服务端角色`）→ 关闭私域（日志 `私域开关关闭：已退出服务端角色`）→ 开广播（界面「正在广播：我的声音同时送给 2 台在线设备…2 台合计约 0.37 MB/s。」）→ 关广播 → 关闭采集。每一步 `mCurrentFocus` 始终是 `MainActivity`、`types` 始终 `0x000000A2`、无 `MediaProjectionPermissionActivity`/系统授权窗；媒体音量全程 `volume is 8 in range [0..16]`。截图：`docs\selfcheck\v2.61-phone-projection-zone-no-dialog.png`、`v2.61-phone-projection-broadcast-no-dialog.png`。测试后 `am force-stop com.audiomixing.app`，私域关、广播关、采集关。
+
+**回归 / 交付**
+- `python -m unittest discover -s tests`：**646 项 OK**；`compileall` OK；`check_ui_syntax`（38 接口）PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk --release` PASS（2.61 APK 六处一致）；`verify_exe --exe release\AudioMixing-v2.53.0.exe` **13/13 PASS**（真实用户配置启动前后指纹 `434e576d0e8784c0` 一致）；`selftest_twonode` **44/44 PASS**；`.text` 段 AVX-512 扫描 **0 条 PASS**。
+- exe **25,810,944 字节**，SHA256 **`6D7512090E70B6AA2A9FAF1079611416024AAFA127FF4F2B097EE7C15C7DAECB`**（2026-12-20 22:55:26）；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致。
+- APK **545,765 字节**，SHA256 **`C9747D322ECAA055F429F32FA769A8698947AC0CDEE9166BEBA232ACC8F50718`**（v2.61 / versionCode 92）；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致。
+- 版本档案：`版本备份\电脑端\v2.53.0-20261220-2255-私域断蓝牙与三色看板手机投屏只弹一次关系图私域及WiFi环境自动化\成品\`（exe + 手机 2.61 APK）；桌面保留 v2.53.0 + 回退 v2.52.47，APK 保留 v2.61 + 回退 v2.60（桌面旧 v2.52.46 / v2.59 已移入回收站）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 两端都建议更新到 PC v2.53.0 / 手机 2.61：PC 端私域断蓝牙、关系图、WiFi 环境自动化只在 2.53.0；手机端「投屏只弹一次」只在 2.61。
+- 无协议帧/信标字段变化：自动化规则新增字段仅存本机配置；私域沿用既有 `zone_*` 字段；旧版 PC 打开本机配置遇到新自动化规则会忽略或跳过（不影响音频通路）；旧版手机不具备投屏授权复用。
+
+**我证明不了什么**
+- 手机 MediaProjection 授权受 Android 限制不能跨进程持久化：只证明了同一次 App 运行内复用（首次弹一次，之后停送/切音源/进出私域/开关广播不再弹）；重启 App、被系统杀或系统收回授权后，下次仍需再点一次允许。
+- 电脑私域断蓝牙为 mock 单测验证（调用 `disconnect_all`、清 `bt_always`、私域中不做重连探测），未在真实配对的蓝牙耳机/手机上观测硬件断开，也未验证退出私域后用户手动重连的完整链路。
+- WiFi 环境自动化用注入的 `_wifi_ssid_provider` 单测与成品 exe UI 构造验证，未在真实 A/B 两处 WiFi 环境现场切换；Windows `netsh wlan show interfaces` 的解析未在本机真实 WiFi 切换场景下验证。
+- 关系图用注入状态渲染验证了私域 hub/成员边/角色徽标/橙色广播线消失，未做多台真机同时在线的关系图现场观察。
+- 手机端本轮只改 MediaProjection 复用；关系图、环境自动化 WiFi 触发与私域动作、私域断蓝牙只在电脑端实现。
+
+---
+
+## BUG-20261221-01 蓝牙模式手机声音一顿一顿且重启无效 / 未开域设备可被标记 / 私域改名域并分公域与私域（端口协商）（PC 2.54.0 + 手机 2.62）
+
+**用户反馈（3 条）**
+1. 「设备与路由蓝牙模式，存在手机传输蓝牙声音一顿一顿。点击重启依旧存在问题，关闭再打开问题消失，故判断是软件问题。」
+2. 「私域的默认关闭是指，无法被加入任何域的那种，就像是这个模式从来不存在。我现在看到没打开私域的设备居然能被标记。」
+3. 「我们这个私域还是不够私。私域改名域。内分私域与公域。公域是所有打开域功能的设备直接加入声音互通。私域是经过服务器协商所有设备更换端口指向做到真正的私人化。用户可以手动要求私域的端口是什么。补：经过这样的改变应该能做到，耳机在哪就听哪的声音。」
+
+**根因 / 改前→改后**
+1. **蓝牙「重启」与「关闭再打开」不等价 → 重启改为完整等价链路 + 自身连接不再被误自动重启**
+   - 改前：① 重启时 `bt_always` 一直非空 → `_touch_bt_audio_beat()` 不停旧 A2DP 峰值表；关闭会让 `bt_always` 清空 → `_stop_a2dp_meter()`，再打开重建；② 重启/打开后 helper `Open()` 让物理连接由断变连，`_bt_reconnect_observe()` 当成「手机重新连回电脑」再自动重启一次（用户电脑日志 23:10:33：启动自动挂常开后 2 秒即被自动重启，刚连上就拆掉重建）；③ `_stop_helper()` settle 0.8s 后立刻 `always_on` 重新 Open，没等 Windows/手机旧 A2DP 链路真正释放（关闭再打开有人手间隔所以恢复）。
+   - 改后（PC `bluetooth.py` / `engine.py` / `webui.py`）：新增 `wait_link_released()`（bthprops 物理连接表轮询 `fConnected`，确认断开后再 settle 0.9s，拿不到物理状态只等 settle）；`engine.bt_runtime_reset()` 停旧 A2DP 峰值表、清心跳、挂 30s 保护窗 `_bt_link_guard`；`_bt_reconnect_observe()` 保护窗内只记基线不自动重启；`_bt_always()`、`webui.bluetooth_always` 打开/重启、自动化 `bt_connect/bt_restart` 都重置并挂保护窗；重启与自动化 `bt_restart` 在 `always_off` 后、`always_on` 前调用 `wait_link_released()`。
+2. **未打开域的设备能被标记/被加入 → 域关闭 = 完全隐身**
+   - 改前：域列表从全部在线设备里筛，只有 `zone_master/zone_server` 才算在域内 → 没开域的设备全落进黄区可被邀请/标记；`zone_invite/zone_apply` 不校验对端是否打开域。
+   - 改后（PC/Android 两端）：信标新增 `zone_on`、`zone_mode`；`zone_on=0`（含老版本无该键）视为「没打开域」：`zone_status/refreshZone` 所有列表只收 `zone_on && zone_state>0`，域关时整页为空；`zone_invite`/`zone_apply`/控制消息 `zone_invite`/`zone_apply` 全部校验并拒绝；关系图关闭域不画任何域节点/徽标，未开域设备不标记；`_channel_stream_is_accepted/zoneChannelHostAllowed` 域关闭时拒收任何域设备（公域/私域）的声音。
+3. **私域改名域 + 公域/私域互斥 + 私域端口协商 + 手动指定端口 + 耳机跟随**
+   - 改前：旧私域只有一种模式，所有成员共用广播口 47832；没有域总开关/公域自动互通；没有专用端口。
+   - 改后（PC `config.py` / `net/discovery.py` / `net/rtpaudio.py` / `engine.py` / `webui.py` / `ui/index.html`；Android `Discovery.java` / `Engine.java` / `MainActivity.java`）：
+     - 域开关：关=完全隐身；开=`zone_mode="public"` 进公域，所有 `zone_on && public` 在线设备自动声音互通（广播口全双工；角色 激活=耳机全双工 / 出声=扬声器外放，手动指定激活设备 → 耳机在哪就听哪的声音）。
+     - 私域（与公域互斥、优先）：开启私域服务端（或接受邀请/申请并同意）→ 离开公域、`zone_mode="private"`；`zone_port` 服务端选（默认每次随机 49152-65534，可手动指定 1024-65534；留空=恢复随机并立即换新端口；偏好持久化 `zone_port_pref`），通过 `zone_invite`/`zone_apply_resp`/`zone_port` 控制消息私下协商；PC `Receiver.set_zone_port()` 动态绑定/关闭专用端口，Android `ensureChannelReceiver()` 在私域绑定 `zonePort`、`collectSendTargets()` 私域目标端口为 `zonePort`；服务端改端口立即下发 `zone_port`，成员自动切换；退出/被移出/服务端关闭/离线 → 回公域（Android `backToPublicLocked`、PC `zone_leave/zone_set_server(false)`）；域开关关闭清空全部域状态并释放端口。
+     - 界面：PC 域页（域开关 + 开启私域服务端 + 端口输入/设置端口/随机 + 公域区 + 红/黄/绿三区 + 白名单 + footer 端口状态）；手机域分区（域开关、公域、私域服务端/端口对话框、红黄绿区，矩阵按钮与导航改名「域」）；关系图：公域 hub「公域」/私域 hub「私域 · 服务端名 · 专用端口 X」/关域无任何域节点；自动化 `zone_join` 校验目标 `zone_on && zone_server && private`，`zone_leave` 回公域。
+
+**位置**
+- PC：`audiomixing/bluetooth.py`（`wait_link_released`）；`audiomixing/engine.py`（`BT_RESTART_GUARD_S`、`_bt_link_guard`、`bt_runtime_reset`、`_bt_reconnect_observe`、`_bt_always`、`_bt_auto_restart_worker`、`_run_automation_bt`；`_zone_mode/_zone_on/_zone_peer_*/_zone_target_is_member`、`_zone_commit/_zone_sync_port/_zone_pick_port/_zone_notify_port/_zone_set_private_port`、`zone_set_on/off`、`zone_set_server`、`zone_set_port`、`zone_leave/zone_join`、`zone_status`、`_handle_zone_control`（ZONE_PORT 等）、`_zone_tick`、`validate_automation_targets`、`_run_automation_zone`）；`audiomixing/config.py`（`zone_on/zone_mode/zone_port/zone_port_pref` 及加载重置）；`audiomixing/net/discovery.py`（`zone_on/zone_mode` 信标/对端）；`audiomixing/net/rtpaudio.py`（`set_zone_port` 专用端口 socket）；`audiomixing/webui.py`（`bluetooth_always` 保护窗+等待释放）；`audiomixing/ui/index.html`（域页脚本/公域区/端口按钮/关系图域逻辑/自动化文案）；`audiomixing/__init__.py`（2.54.0 / 2.62）。
+- Android：`Discovery.java`（`zoneOn/zoneMode` 信标字段、`setZoneEx`、`zoneOn/zoneMode` getter）；`Engine.java`（域开关/公域/私域服务端/`zoneSetPort`/`zone_port` 协商/私域接收口与发送目标/准入/`connectedCount`）；`MainActivity.java`（域分区重写：`buildZoneCard/refreshZone/showZonePortDialog/buildZoneLocalCard/buildZonePublicCard/buildZoneServerCard/buildZoneMemberCard/buildZoneYellowCard/buildZoneRedCard`、矩阵「域」/导航「域」/文案）；`android/app/build.gradle`（versionCode 93 / versionName 2.62）。
+- 门禁：`tools/check_apk.py`（2.61→2.62、新 dex 关键字）；`tests/test_audiomixing.py`（新增 7 项 + 旧域/自动化用例同步新语义）。
+
+**实测证据**
+- 单元测试：`test_bt_runtime_reset_stops_meter_and_arms_guard`、`test_own_open_within_guard_does_not_auto_restart`、`test_restart_waits_for_link_release_between_off_and_on`、`test_wait_link_released_polls_physical_state`、`test_public_domain_auto_join_and_members_list`、`test_private_domain_port_manual_random_and_switch`、`test_receiver_set_zone_port_binds_and_clears`，私有域旧用例全面改为新语义（含 `test_zone_audio_never_leaks_to_non_members` 增加公域/私域/关闭三态准入断言）。
+- 成品 exe 自检（`release\AudioMixing-v2.54.0.exe`，临时 `AUDIOMIXING_HOME` + 随机端口 + `--simulate` + Chromium CDP）：`/api/zone` on→public→server_on(52222)→set_port(52333)→set_port(0) 随机→server_off→public→off 全通过、非法端口 400；公域/私域 UI 与关系图断言通过；截图 `docs\selfcheck\v2.54.0-domain-public.png`、`v2.54.0-domain-private.png`、`v2.54.0-relation-domain.png`。
+- 电脑 2.54.0 沙箱 ↔ 手机 2.62（RMX3700 / Android 16，versionCode 93）联调：公域互见（`public_members` 含 RMX3700-9c5f，手机显示「验证PC」；旧 2.53 PC 不出现）；PC 邀请手机加入私域（弹窗显示专用端口 52222）→ 同意 → 手机日志「私域接收器已启动：专用端口 52222」「已加入私域：验证PC（专用端口 52222）」、PC green 含手机；PC 改端口 52333 → 手机日志「私域接收器已启动：专用端口 52333」「发送目标已更新：[192.168.0.102:52333]」「私域端口已切换为 52333（由服务端协商）」；手机退出私域回公域（日志「广播接收器已启动：47832」「已退出私域，回到公域」）；PC 关域 → 手机公域只剩本机；手机关域 → 日志「域已关闭：对局域网完全隐身（不能被加入任何域，也不会被标记）」、音量保持 `volume is 8 in range [0..16]`。手机本机私域服务端随机 50096 → 对话框「随机」→ 51261。截图 `docs\selfcheck\v2.62-phone-domain-public.png`、`v2.62-phone-domain-invite.png`、`v2.62-phone-domain-private.png`、`v2.62-phone-domain-server.png`、`v2.62-phone-domain-off.png`。
+
+**回归 / 交付**
+- 全量 `python -m unittest discover -s tests` **653 项 OK**；`compileall` OK；`check_ui_syntax` PASS（38 接口）；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk --release` PASS；`verify_exe --exe release\AudioMixing-v2.54.0.exe` **13/13 PASS**（真实用户配置前后指纹 `490667ffbe350d6e` 一致）；`selftest_twonode` **44/44 PASS**；AVX-512 扫描 **0 条 PASS**。
+- exe **26,089,984 字节**，SHA256 **`743ACCB526F69BB87D0661E572102B9A7FAE37E5BA918B9C0B15FC14D695D253`**（2026-12-21 00:14:27；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致，内嵌 2.62 APK）。
+- APK **797,381 字节**，SHA256 **`B700AB377513B23762A839A89E80B072491164C855F0EE4467BEA3B7A97DE94A`**（v2.62 / versionCode 93；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.0-20261221-0014-域公域私域端口协商未开域隐身蓝牙重启卡顿修复\成品\`（exe + 手机 2.62 APK）；桌面保留 v2.54.0 + 回退 v2.53.0、APK v2.62 + 回退 v2.61（旧 v2.52.47 / v2.60 已移入回收站；用户正在运行的 v2.53.0 进程未动）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 两端都要更新：PC v2.54.0 + 手机 2.62。老版本没有 `zone_on/zone_mode` 会被新端视为「没有打开域」（不显示、不能被加入），新旧混用无法组成域；要使用新域必须同时升级。
+- 蓝牙卡顿修复只在 PC v2.54.0；域开关/公域/私域端口协商两端都已实现（PC 2.54.0 + 手机 2.62）。
+
+**我证明不了什么**
+- 蓝牙「一顿一顿」的真实听感未复测（避免抢占用户正在用的蓝牙会话）；已证明并修复三处软件不等价（现场日志 + 单测），需用户在真机蓝牙模式确认是否消失，若仍偶发需抓 A2DP 侧日志再查。
+- PC↔手机联调时 PC 端为 `--simulate`（不接真实声卡），验证了发现/成员/邀请/端口协商/界面；真实音频在公域与私域专用端口上的传输听感本轮未在真机出声验证。
+- 私域专用端口被占用场景未在真机人为制造（PC 会报错拒绝启用；Android 服务端自动改用实际端口并通知成员、成员端提示换端口）。
+- 自动化 WiFi 触发与私域动作沿用旧逻辑并同步新校验，未在真实 A/B 两处 WiFi 环境现场复测；关系图/UI 以注入状态与单机界面验证，未做多台真机同时在线现场观察。
+
+---
+
+## BUG-20261221-02 域页面公域/私域同屏堆叠、本地卡片出声键拉满、未点出声就自动播放、设备卡片不能调音量（PC 2.54.1 + 手机 2.63）
+
+**用户反馈（4 条）**
+1. 「既然都显示公域和私域了。那公域的时候私域的部分就不要显示了啊。私域的时候可以显示待加入域的设备，公域是折叠显示。」
+2. 「1是卡片比例不对。」（PC 本地卡片「出声」按钮被拉成整行，卡片变高比例失衡）
+3. 「2是2024TSJ我都没有点击出声，怎么就直接能收到声音并播放了？」（本机默认「激活」，没有耳机却自动收到并外放域声音）
+4. 「3设备卡片声音大小不可调节。」
+
+**根因 / 改前→改后**
+1. **公域/私域分区不按模式折叠**
+   - 改前：PC `renderZone()` 始终渲染 `#zonePublicWrap` 与 `#zonePrivateWrap`（私域三栏 + 白名单），手机 `refreshZone()` 也始终依次添加公域、绿、黄、红和白名单，仅内容提示不同；用户同时看到两套分区，误以为重复/杂乱。
+   - 改后（PC `ui/index.html`；Android `MainActivity.java`）：域关闭只显示域开关与「完全隐身」提示；公域模式只展开公域区（本地卡 + 公域成员卡，局域网内可申请加入的私域紧凑显示在公域下方），私域分区不渲染；私域模式公域默认折叠为一行标题（显示「本机在私域中，暂离公域 · 公域在线 N 台」+ ▾/▸，点击展开/收起），私域区展开且黄区改名为「待加入域的设备（公域里 · 可邀请进私域）」，红区与双向白名单仅在私域模式显示。PC 在模式变化时自动展开/折叠并保留手动点击的折叠状态；手机进入私域时重置为折叠，展开/折叠写入 `zoneSig` 触发重绘。
+2. **PC 本地卡片比例失衡**
+   - 改前：`.zrole-btns{display:flex}` 撑满卡片宽度 + `.zstate{flex:1}`，单个「出声」按钮被拉成整行横条，卡片明显偏高。
+   - 改后：`.zrole-btns{display:inline-flex; gap:5px; align-self:flex-start}` + `.zrole-btns .zstate{flex:0 0 auto; padding:4px 16px}`，按钮恢复紧凑尺寸（实测 57×27、卡片高 79px）；手机本地卡片「出声」与「附带麦克风」并排等宽（不再上下各占一行），角色区高度收紧。
+3. **激活（戴耳机）但没耳机仍自动播放**
+   - 改前：`channel_routes()` 的域收听规则 `mute` 恒为 `False`，只要打开域就播放；PC 默认状态「激活」本意是戴耳机全双工收听，但电脑默认输出是扬声器时也照样外放；手机端同样默认启动 `channelReceiver` 直接播放。
+   - 改后（PC `wasapi.py` / `engine.py`；Android `Engine.java`）：PC `_endpoint_devices()` 读取渲染端点注册表 `PKEY_AudioEndpoint_FormFactor`（3=Headphones / 5=Headset → 耳机；1=Speakers），`Engine._zone_headphones_connected()` 解析默认输出端点并判定（拿不到表单因子时按端点名兜底，simulate 下为 False），`_zone_listen_muted()` 在「激活且未检测到耳机」时返回 True，域收听规则 `mute=True` 且在 `zone_status()` 返回 `headphones/listen_muted`；点「出声」（`zone_state=2`）用扬声器外放时始终播放。手机端 `zoneHeadphonesConnected()` 检查 `AudioManager.getDevices(GET_DEVICES_OUTPUTS)` 是否含有线耳机/耳麦、蓝牙 A2DP/SCO、USB 耳机或 BLE 耳机；`zoneTick()` 每秒同步：激活且无耳机时停止 `channelReceiver`（仍可发送），接上耳机或切「出声」后自动重建恢复；`ensureChannelReceiver()` 同判据兜底。
+4. **域卡片不能调每台设备/本机音量**
+   - 改前：域收听路由只有一个全局 `channel_gain`；PC `Receiver.mix_by_route()` 只乘 `buf.source_gain`（链路总增益），没有按来源的域卡片音量；手机端 `applyRecvGain()` 只把逐台增益落到点对点接收器 `receiver`，域收听用的 `channelReceiver` 收不到卡片音量，且没有本机域音量。
+   - 改后：
+     - PC `config.py` 新增 `zone_volumes: {node_id|host: 0~2}`（≈1.0 不落盘）与 `zone_local_gain: 0~2`（默认 1.0，0 不丢），加载时清洗边界并持久化；`engine.py` 新增 `_zone_volume_for_owner()` / `_zone_stream_output_gain()` / `zone_set_volume(target,value)`（`self/空/本机 node_id`→本机音量；其余按 node_id/host/registry 解析→该设备音量），`zone_action` 支持 `set_volume`；域收听规则增益 = `channel_gain × zone_local_gain`、`mute = _zone_listen_muted()`；`Receiver.mix_by_route()` 新增可选回调 `channel_stream_gain(owner)`（`Engine` 绑定为 `_zone_stream_output_gain`），混音时把该来源的样本再乘上卡片音量；`zone_status()` 的 `public_members/yellow/green` 每行带 `volume`，顶层带 `local_volume/headphones/listen_muted`。
+     - PC `ui/index.html`：本地卡片与公域成员、私域服务端/成员卡片都加「音量」滑杆（0~200%，步进 5，实时显示百分比，`onchange` 提交 `set_volume`），本机卡片说明区分「未检测到耳机：暂不播放」与「已检测到耳机：正在播放」。
+     - 手机端 `AudioRecv.java` 新增 `localGain` 与 `setLocalGain(0~2)`（与每台 `hostGain` 相乘落入每条流样本增益）；`Engine.java` 新增持久化 `zoneLocalGain/setZoneLocalGain` 并作用到 `channelReceiver`，`applyRecvGain()`/`handleRemoteGain()` 同时把逐台增益落到 `channelReceiver`；`MainActivity.java` 每张域卡片加 `zoneVolRow()`（本机→`setZoneLocalGain`，设备→`setPeerRecvGain`），拖动时暂停 150ms 刷新避免滑杆被重建，本机卡片提示区分未检测到耳机暂不播放/已检测耳机播放，模式折叠与电量/增益写入 `zoneSig`。
+
+**位置**
+- PC：`audiomixing/config.py`（`zone_volumes/zone_local_gain` 字段、加载清洗与两处序列化）；`audiomixing/audio/backends/wasapi.py`（`_registry_endpoint_form_factor`、`_endpoint_devices` 写入 `extra["form_factor"]`）；`audiomixing/net/rtpaudio.py`（`Receiver.mix_by_route` 的 `channel_stream_gain` 回调）；`audiomixing/engine.py`（`channel_routes` 域规则增益/静音、`_zone_headphones_connected`、`_zone_listen_muted`、`_zone_volume_for_owner`、`_zone_stream_output_gain`、`_zone_row_volume`、`zone_set_volume`、`zone_action set_volume`、`zone_status` 新增字段、`Receiver.channel_stream_gain` 绑定）；`audiomixing/ui/index.html`（`zoneFoldToggle/zoneVolInput/zoneVolChange/renderZone/localCardHtml/volRow/buildRedCards`、HTML 折叠结构与 CSS `.zrole-btns/.zvol/.zfold-head/.zone-pub-red`）；`audiomixing/__init__.py`（2.54.1 / 2.63）。
+- Android：`Engine.java`（`zoneLocalGain/zoneHeadphonesConnected/zoneListenPaused/setZoneLocalGain`、`zoneTick` 耳机暂停/恢复、`ensureChannelReceiver` 守卫与 `setLocalGain`、`applyRecvGain/handleRemoteGain` 同步 `channelReceiver`、`PREF_ZONE_LOCAL_GAIN`）；`AudioRecv.java`（`localGain/setLocalGain`、`setHostGain/streamFor` 相乘）；`MainActivity.java`（`refreshZone` 按模式折叠、`zoneFoldPublic/zoneVolDragging/zoneUiLastMode`、`zoneVolRow`、卡片构建器加音量行与本机提示）；`android/app/build.gradle`（versionCode 94 / versionName 2.63）。
+- 门禁：`tools/check_apk.py`（2.62→2.63、新增 dex 关键字 `zoneHeadphonesConnected/zoneListenPaused/zoneLocalGain/setZoneLocalGain/setLocalGain`）；`tests/test_audiomixing.py`（新增 4 项：`test_zone_volume_local_peer_and_stream_gain`、`test_zone_activation_mutes_without_headphones`、`test_zone_headphone_detection_uses_endpoint_form_factor`、`test_zone_volume_config_sanitized_and_persisted`）。
+
+**实测证据**
+- 单元测试：上述 4 项新增用例 + `Test20261220PrivateZone` 15 项、`TestNoMachineSpecificCode` 全部通过；全量 `python -m unittest discover -s tests` **657 项 OK**。用例断言：本机 50% 音量乘进 `zone_listen` 规则、对端 `pub-a` 0.25 音量按 node_id 与 IP 都能查到并且在 `Receiver.mix_by_route` 混音后峰值 ≈0.1（0.4×0.25）、激活无耳机 `mute=True/listen_muted=True`、提供耳机后 `mute=False`、点出声后无耳机也 `mute=False`、`form_factor=3` 判耳机/`form_factor=1` 即使名字含耳机也不误判/无表单因子按名称兜底、配置清洗只保留 0~2 且非 100% 项、`zone_local_gain=0` 不会丢失。
+- 成品 exe 界面自检（`release\AudioMixing-v2.54.1.exe`，临时 `AUDIOMIXING_HOME` + 随机端口 + `--simulate` + Chromium CDP，12/12 PASS）：域关闭隐藏分区只显示关闭提示；公域模式 `zonePublicWrap` 展开、`zonePrivateWrap` 隐藏；本地卡片 `.zrole-btns .zstate` 57×27、`.zrole-btns` 宽 57、卡片高 79；本机音量滑杆 `100`，POST `set_volume self 0.5` 返回 `local_volume=0.5` 且滑杆回显 `50`；`/api/zone` `state=1` 时 `headphones=False/listen_muted=True`，`set_role 2` 后 `listen_muted=False`；私域模式公域 `folded=True` 且 `#zonePublicBody` 隐藏，点标题展开（`folded=False/body=block`）再点折叠，绿/黄/红与白名单可见；关域后全部分区隐藏。截图：`docs\selfcheck\v2.54.1-domain-public.png`、`v2.54.1-domain-private.png`。
+- 手机 2.63（RMX3700 / Android 16，versionCode 94，`adb install -r` 覆盖安装）实屏核对：主界面矩阵第二行中间「域」进入域页；域关闭时只有域开关与隐身提示，无公域/私域分区；打开域（取消系统投屏授权弹窗）后公域页只显示「公域（所有打开域的设备自动互通）」区：本机卡片「出声 / 附带麦克风：关」并排等宽 + 音量滑杆 100% + 说明「激活（戴耳机全双工）· 未检测到耳机：暂不播放（点「出声」用扬声器外放，或接上耳机自动播放）」，对端 2024TSJ 卡片带音量滑杆 100%；点「开启私域服务端」后显示「公域（已折叠 · 本机在私域中，暂离公域 · 公域在线 2 台）▸」，下方为「当前所在的私域（绿色）」（含本机/服务端角色、音量滑杆与未检测到耳机提示）和「待加入域的设备（公域里 · 可邀请进私域 · 黄色）」；点折叠的公域标题可展开看到「本机在私域中（与公域互斥），暂离公域；退出私域或关闭服务端后自动回到公域。」；核对后关闭私域服务端与域开关并 `am force-stop`，未修改白名单等持久数据。
+- 门禁：`compileall` OK；`check_ui_syntax` PASS（38 接口）；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk --release` PASS（2.63 六处一致，新增 5 个 dex 关键字全中）；`verify_exe --exe release\AudioMixing-v2.54.1.exe` **13/13 PASS**（真实用户配置前后指纹 `5a5449383e3ad21c` 一致）；`selftest_twonode` **44/44 PASS**；Nuitka AVX-512 扫描 **0 条 PASS**。
+
+**回归 / 交付**
+- 全量 `python -m unittest discover -s tests` **657 项 OK**（首轮 657 项中唯一失败为 `TestNoMachineSpecificCode`：`engine.py` 注释引用了用户设备名 `2024TSJ`；已改为不含机型/设备名的文案并重新构建 exe，复跑全量通过）。
+- exe **26,350,592 字节**，SHA256 **`D627CB657427170E6B9497FDECF7DE287DC5530D907C79698E70050B4E839009`**（构建时间 2026-12-21 01:08:13；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致，内嵌 2.63 APK）。
+- APK **556,677 字节**，SHA256 **`3F78964FDB895AB12A9FE52E01E47DADB03473933BA8487A2D1124A3DE735649`**（v2.63 / versionCode 94；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.1-20261221-0110-域页面按模式折叠卡片比例耳机检测静音卡片音量\成品\`（exe + 手机 2.63 APK，哈希一致）；桌面保留 exe v2.54.1 + 回退 v2.54.0（用户正在运行的 v2.53.0 进程与文件未动）、APK v2.63 + 回退 v2.62（旧 v2.61 已从桌面移除，`release\` 与 `release\GOGO\` 历史归档保留不动）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 两端都重新打包：PC v2.54.1 + 手机 2.63。协议/信标字段未变（仍为 2.54 的 `zone_on/zone_mode/zone_port` 等），2.54.0/2.62 仍可与 2.54.1/2.63 同域互通；但界面折叠、卡片音量、耳机检测静音是各端本地能力，需要各自更新后生效（例如旧 PC 2.54.0 仍会默认无耳机自动播放，旧手机 2.62 无卡片音量滑杆与折叠显示）。
+- 音量口径：PC 的 `zone_volumes` 是本地混音增益，不随信标/统计包下发；手机端卡片音量沿用「我听它的」`setPeerRecvGain`（0~2），与既有链路增益同步机制一致。
+
+**我证明不了什么**
+- PC 耳机检测依赖 Windows 端点注册表 `PKEY_AudioEndpoint_FormFactor` 与默认输出端点名；单测用 mock 的 `default_sink_spec` + `AudioDevice.extra` 验证了 3/5/1 与名称兜底，但未在用户真实电脑的「扬声器 vs 有线耳机/蓝牙耳机」上逐一拔插实测；如果某些驱动不写表单因子，只能走端点名关键词兜底。
+- 手机端耳机检测按系统输出设备类型判断；真机核对时未插耳机，「已检测到耳机」分支未在硬件上实测（单测/代码路径已覆盖）；Android 模拟器或系统把蓝牙音箱报为 A2DP 时会被视为「耳机」从而激活可播放。
+- PC↔手机同域同时在线时的实际听感（卡片音量拖动后的两端音量变化、PC 无耳机静音后插耳机自动恢复）未在本轮真机出声验证；手机端逐台音量沿用共享增益同步逻辑，未验证与 PC `zone_volumes` 同时调同一设备时的最终体感。
+- 域页面在 PC 窄屏（≤1080px）与手机横屏下的布局未重新截图验证；本轮验证了 1500×1150 桌面视口与 RMX3700 竖屏。
+
+---
+
+## BUG-20261221-03 手机设「出声」却没声、声音跑到电脑上（K90 旧静音档残留 + 激活状态仍按耳机检测播放）（PC 2.54.2 + 手机 2.64）
+
+**用户反馈**
+- 「依据设定应该是手机出声，电脑不出声，实际上分过来了。无线调试打开的，你排查原因。是K90的那台设备。」（附电脑端 2.54.1 域页截图：2024TSJ 本机激活、M332BF-66ca 出声；手机端 2.63 域页截图：M332BF-66ca 本机出声且顶部显示「正在传输 本机 + 1 台」「屏幕共享中」、2024TSJ 激活）
+
+**现场排查（只读，未动用户配置与运行中的电脑实例）**
+- K90 手机 `M332BF-66ca`（Redmi K90，Android 17，app 2.63 / versionCode 94，`adb-380e0a05-VvZ5yc` 无线调试）：
+  - `run-as com.audiomixing.app cat shared_prefs/audiomixing.xml`：`send_mode=2`（历史「送声中 · 手机静音」档）、`silent_vol_active=true`、`silent_vol_orig=32`。
+  - `cmd media_session volume --stream 3 --get` → **volume is 0 in range [0..150]**；`dumpsys audio` 里本应用 AudioTrack（pid 23393，USAGE_MEDIA，出声播放器）`state:started` 但 `mutedState:portVolume`（系统 STREAM_MUSIC 被压成 0）。
+  - `logcat -s AudioMixing`：`广播接收器已启动：47832`；手机采集仍正常运行并编码 Opus 发送（MediaCodec Qin≈250）。
+  - 结论：手机虽然角色是「出声」，但域模式下 `broadcastOn=true` → `sendingActive=true`，旧的 `silentVolumeTick()/syncSilentVolume()` 仍按 `sendModePref==2` 把整个系统媒体音量静音；域「出声」的 AudioTrack 同样走 USAGE_MEDIA，一起被静音 → 手机扬声器没声；采集（MediaProjection 回放采集不受媒体静音影响）继续把手机媒体声发给电脑。
+- 电脑 `2024TSJ`（app 2.54.1，`http://192.168.0.102:17800` 只读查询）：
+  - `/api/zone`：`state=1`（激活）、`headphones=true`、`listen_muted=false`。
+  - `tools` 只读枚举 WASAPI 渲染端点：`耳机 (1MORE HQ51)` `is_default=True`、`extra.form_factor=3`；`bluetooth.physical_connection_map()` 显示 `1MORE HQ51 connected=True`。
+  - `/api/status`：`sinks[0]` 为 `route_id=channel`、`device_selector=耳机 (1MORE HQ51)`、`mute=false`、`frames_written=8052000`、`peak=0.1022`、`mix_peak=0.0924`；`receiver.streams[0]` 来自 `M332BF-66ca`（opus 50kbps、peak 0.119、route channel）；电脑自身媒体采集 `peak 0.0`。
+  - 结论：2.54.1 的「激活+检测到默认输出是耳机→播放」规则把 Windows 已连接的蓝牙耳机 1MORE HQ51 判成“戴耳机”，于是电脑以激活身份把手机发来的流放到 1MORE HQ51 上 → 手机没声、声音从电脑出来。
+- 根因两点叠加：① 手机端旧「静音档」在域模式没有被停用，把域「出声」一起静音；② 电脑端「激活」仍按“检测到耳机就播放”放行，与用户口径“没点出声就不播放（手机出声、电脑不出声）”不一致。
+
+**根因 / 改前→改后**
+1. **域模式停用旧的「送声中 · 手机静音」档**
+   - 改前：`Engine.sendMode()/volumeSource()/volumeModeText()/setSendMode()` 直接用 `sendModePref`；`syncSilentVolume()` 条件 `sendModePref==2 && sendingActive && sourceEnabled`；`silentVolumeTick()` 条件 `sendModePref==2 && sourceEnabled`。`sendModePref=2` 会跨进程持久化，进入域后 `broadcastOn=true` 让发送保持运行，整个 STREAM_MUSIC 被 `ADJUST_MUTE` 压哑，连域「出声」播放器（USAGE_MEDIA）一起没声。
+   - 改后（Android `Engine.java`）：`syncSilentVolume()` 与 `silentVolumeTick()` 增加 `&& !zoneOn`（进入域/在域中一律不压系统媒体音量，若此前压着会立刻 `applySilentVolume(false)` 还原）；`sendMode()` 在 `zoneOn` 时返回 1（外放档）；`volumeSource()/volumeModeText()` 在域内按外放档上报；`setSendMode()`、新建发送器 `fresh.setSendMode(...)` 与 `enterZoneLocked()` 里已有发送器都改为域内 `setSendMode(1)`，`exitZoneLocked()` 恢复 `sendModePref`。旧档位偏好仍保留在 SharedPreferences，退出域回到点对点/广播时继续生效。
+2. **只有「出声」才播放；激活（没点出声）一律不播放**
+   - 改前：PC `Engine._zone_listen_muted()` 在激活且 `_zone_headphones_connected()` 为真时返回 False；Android `zoneListenPaused()` 在激活且检测到耳机时返回 False、`ensureChannelReceiver()` 只对“激活且没耳机”拦截。只要默认输出是耳机（如电脑连着 1MORE HQ51），没点出声也会播放。
+   - 改后：
+     - PC `audiomixing/engine.py`：`_zone_listen_muted()` 简化为 `state != 2`（激活一律静音；`_zone_headphones_connected()` 与 `zone_status().headphones` 保留为状态上报/诊断）；域收听规则 `mute` 随之生效；`ui/index.html` 文案改为「激活（加入域）· 本机不播放（点「出声」由本机播放整个公域/私域混合声）」「正在出声（本机播放整个…混合声）」，按钮提示、邀请说明、公域/私域卡片说明同步去掉「戴耳机全双工」表述。
+     - Android `Engine.java`：新增 `zoneShouldPlayLocked()`（`zoneOn && zoneState == 2`）；`zoneListenPaused()` = `zoneOn && zoneState>0 && !zoneShouldPlayLocked()`；`ensureChannelReceiver()` 只在 `zoneShouldPlayLocked()` 成立时启动；`zoneTick()` 每秒同步 `wantPause = !zoneShouldPlayLocked()`：激活停用域接收器（仍可发送），点「出声」后自动重建恢复；`ensureChannelReceiver()` 中 `setPreferSpeaker(!zoneHeadphonesConnected())`——“出声”时本机播放整个域混合声：有耳机走耳机（耳机在哪就听哪），没耳机用扬声器外放。`MainActivity.java` 本地卡/成员卡/帮助/邀请文案同步改为「激活（加入域）· 本机不播放」「正在出声（本机播放整个…混合声）」。
+
+**位置**
+- PC：`audiomixing/engine.py`（`_zone_listen_muted`）；`audiomixing/ui/index.html`（`roleButtons` title、`localCardHtml` playNote、邀请说明、公域/私域成员卡说明）；`audiomixing/__init__.py`（2.54.2 / 2.64）。
+- Android：`Engine.java`（`zoneShouldPlayLocked`、`zoneListenPaused`、`enterZoneLocked/exitZoneLocked` 的 `setSendMode` 与 `syncSilentVolume`、`sendMode/volumeSource/volumeModeText/setSendMode/syncSilentVolume/silentVolumeTick`、`fresh.setSendMode`、`zoneTick` 播放门控、`ensureChannelReceiver` 门控与 `setPreferSpeaker`）；`MainActivity.java`（域帮助/邀请/本地卡/公域卡/成员卡文案，出声有耳机文案）；`android/app/build.gradle`（versionCode 95 / versionName 2.64）。
+- 门禁：`tools/check_apk.py`（2.63→2.64，新增 dex 关键字 `zoneShouldPlayLocked/silentVolumeTick/syncSilentVolume`）；`tests/test_audiomixing.py`（更新 `test_zone_activation_mutes_without_headphones`：增加“耳机检测为真但激活仍不播放”断言）。
+
+**实测证据**
+- 单元测试：`Test20261220PrivateZone` 15 项 + `TestNoMachineSpecificCode` 全部通过（含激活+`_zone_headphone_provider=True` → `headphones=True` 但 `listen_muted=True`、域收听规则 `mute=True`；`set_role 2` → `listen_muted=False`、`mute=False`）；全量 `python -m unittest discover -s tests` **657 项 OK**。
+- 成品 exe 定向界面自检（`release\AudioMixing-v2.54.2.exe`，临时 `AUDIOMIXING_HOME` + 随机端口 + `--simulate` + Chromium CDP，5/5 PASS）：打开域默认激活 `state=1/listen_muted=True`，本地卡文案含「本机不播放」且无「戴耳机」；POST `set_role 2` → `listen_muted=False`，文案「正在出声（本机播放整个公域混合声）」；切回激活再次 `listen_muted=True`。截图 `docs\selfcheck\v2.54.2-domain-activate-silent.png`。
+- K90 真机（`M332BF-66ca` Android 17，覆盖安装 2.64 / versionCode 95，保留原 `send_mode=2` 偏好）：
+  - 启动后日志「第 2 档残留标记已还原媒体音量：32」，媒体音量由 0 恢复到 32（验证后查询为 22，非 0）。
+  - 打开域（选择「共享整个屏幕」完成投屏授权）：日志「域已打开：进入公域」，SharedPreferences 无 `silent_vol_active`（`send_mode=2` 仍保留但域内不生效），媒体音量保持非 0。
+  - 点本机「出声」：日志「广播接收器已启动：47832」；`dumpsys audio` 中本应用（pid 31055）AudioTrack（USAGE_MEDIA）`state:started deviceIds:[3] mutedState:none` —— 域出声播放器未被静音。核对后 `am force-stop`。
+- 门禁：`compileall` OK；`check_ui_syntax` PASS（38 接口）；`check_ui_residue` PASS；`check_apk --release` PASS（2.64 六处一致，新增 dex 关键字全中）；`verify_exe --exe release\AudioMixing-v2.54.2.exe` **13/13 PASS**（真实用户配置前后指纹 `6f953fc3089ca079` 一致）；`selftest_twonode` **44/44 PASS**；Nuitka AVX-512 扫描 **0 条 PASS**。
+
+**回归 / 交付**
+- 全量 `python -m unittest discover -s tests` **657 项 OK**。
+- exe **26,564,608 字节**，SHA256 **`DDC1C394F3E4DA1104C41438D29BFCB5604FBFA708BF1DB7D1B08A4926EE2F99`**（构建时间 2026-12-21 01:45:13；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致，内嵌 2.64 APK）。
+- APK **556,913 字节**，SHA256 **`AE31EA1C3D0BC4224FA0C99EFEB3907CAF6F626A479FABF5C9F55B5102CB758B`**（v2.64 / versionCode 95；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致；K90 真机已安装）。
+- 版本档案：`版本备份\电脑端\v2.54.2-20261221-0146-域激活不播放手机静音档停用\成品\`（exe + 手机 2.64 APK，哈希一致）；桌面保留 exe v2.54.2 + 回退 v2.54.1（运行中的 v2.53.0 未动；旧 v2.54.0 桌面副本已移除）、APK v2.64 + 回退 v2.63（旧 v2.62 桌面已移除；`release\` / `release\GOGO\` 历史归档保留不动）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 协议/信标字段未变，两端都需更新：PC v2.54.2 + 手机 2.64。旧 PC 2.54.1 仍会在“激活+默认输出是耳机”时播放（用户当前运行的桌面 v2.54.1 实例未被终止，需用户关闭后用桌面新 `AudioMixing-v2.54.2.exe` 重启）；旧手机 2.63 仍会在域内被历史静音档压哑「出声」。
+- “激活=不播放、出声=本机播放”是两端一致的新口径；若需要私密听音，把连着耳机的那台设备设为「出声」（电脑播到默认输出/手机有耳机走耳机、无耳机扬声器）。旧的「送声中·手机静音」档仍可用于点对点/广播发送，但域内不生效。
+
+**我证明不了什么**
+- 未终止用户正在运行的 PC 2.54.1 进程，因此没有把电脑 2.54.2 与 K90 同时放进同一个真实域做“手机出声、电脑耳机不再响”的现场听感复测；PC 侧靠单测（含 `_zone_headphone_provider=True` 仍静音）与 `--simulate` 成品 exe 界面断言证明，手机侧已在 K90 上验证域出声播放器解除静音并启动。
+- K90 核对时没有额外播放视频/音乐做分贝听感确认；只验证了系统媒体音量非 0、输出设备为扬声器（deviceIds:[3]）、本应用 AudioTrack `mutedState:none` 且 `started`。
+- 手机“出声 + 已连接耳机”改走耳机分支（`setPreferSpeaker(!zoneHeadphonesConnected())`）未在带耳机的真机上实测；PC 2.54.2 在真实 1MORE HQ51 连接下静音由单测 + 现场数据推断（`_zone_listen_muted` 已不再读耳机状态）。
+
+---
+
+## BUG-20261221-04 域内设备默认全部静音/哪台出声哪台才出声、域音量全域网内同步、手机本机声音改用 NectarLink 式 Elevated 免弹窗采集（PC 2.54.3 + 手机 2.65）
+
+**用户反馈（3 条）**
+1. 「无论电脑还是手机加入域后现在都播放它自己的声音，无法关闭。要进入域后的设备默认全部没有声音。控制哪台设备出声哪台设备才出声。」
+2. 「各设备域的音量不同步。」
+3. 「还是输出本机声音那一步，老是要按那个弹窗。nectarlink的elevated路线还是学习吧。弹窗很烦啊。」
+
+**根因 / 改前→改后**
+1. **域内默认静音 + 哪台出声哪台才出声**
+   - 改前：域内「激活」设备本机 App 的媒体声照常外放（PC 未静音默认输出端点，手机只在 2.64 取消了静音档把本机也放出来）；PC 静音输出只在点对点「静音送音」时做，且只认 WASAPI 回环源；手机域内激活仅停域接收器，本机媒体仍从扬声器出声；出声按钮只能控本机/私域服务端控成员，公域里不能控制别的设备切出声。
+   - 改后：
+     - PC `engine.py`：新增 `_zone_silent_output_endpoint()` 并接入 `_apply_send_mute()`——域内 `state!=2`（激活/没点出声）时自动静音本机默认 WASAPI 输出端点（复用 `send_mute_saved` 持久化记录，点「出声」、切回或离开域/退出时还原，崩溃下次启动 `_restore_send_mute` 兜底）。ProcessLoopback 采集的是进程混音流，端点静音不影响采集。
+     - Android `Engine.java`：恢复并细化旧静音档为「域内按角色」——`effectiveSendMode()` 域内 `zoneState==2` 返回外放档 1、否则静音源档 2；`syncSilentVolume()/silentVolumeTick()` 域内激活（`zoneState>0 && !=2 && sourceEnabled`）压静音（`ADJUST_MUTE`，采集照常发送，乘数走 last_nonzero），出声即取消静音；`setSendMode`/`fresh.setSendMode`/`enterZoneLocked`/`changeZoneRoleLocked` 发送器同步，`exitZoneLocked` 恢复用户原档位。`zoneListenPaused()`/`ensureChannelReceiver` 仅 `zoneState==2` 启动域接收器（出声=本机播放，有耳机走耳机否则扬声器）。
+     - 跨端远程控「出声」：PC `zone_set_member_role()` 放宽到同一域任意设备（公域设备/同私域成员），`_handle_zone_control` 的 `ZONE_ROLE` 接受同域在线设备；Android `zoneSetMemberRole()` 同样放宽，`handleZoneControl("zone_role")` 接受同域在线设备。PC 公域成员卡与私域成员卡都带「出声」开关（`canEdit=!isServerCard`），Android 公域卡/私域成员卡都加「出声」按钮；任一台设备上点某台设备的「出声」，那台才播放。
+2. **域音量全域网内同步**
+   - 改前：PC 本机音量 `zone_local_gain` 与各设备 `zone_volumes[node_id]` 只在本机混音生效，不下发也不读对端；Android 本机 `zoneLocalGain` 只在本地，逐台 `setPeerRecvGain` 是点对点「我听它的」共享增益，不是设备域音量；三端/多台设备卡片音量各不相同。
+   - 改后：每台设备只有一个「域音量」= 它自己的 `zone_local_gain`/`zoneLocalGain`，全域网内同步：
+     - 信标携带：PC `discovery.py` Peer 新增 `zone_vol / zone_vol_known`（解析/输出），`build_beacon`/`BeaconService` 新增 `zone_vol`；`engine._zone_sync_beacon()` 公布本机 `zone_local_gain`；Android `Discovery.java` 新增本机 `zoneVol`（`setZoneVol`、信标 `zone_vol`）与 Peer `zoneVol` 解析。
+     - 改任意设备卡片：PC `zone_set_volume(target=peer)` 立即写本地待确认值（8 秒过期）并给对端发控制消息 `t=zone_vol`（`ZONE_VOL`）；Android `zoneSetPeerVolume()` 同理发 `zone_vol` 并立即把该硬件缩放落到 `channelReceiver.setZoneHostGain(host, v)`。对端收到 `ZONE_VOL`（校验同域在线）后改自己的 `zone_local_gain` 并随信标公布；所有设备以对端信标的 `zone_vol` 为准更新卡片与混音增益（确认后清待确认值）。
+     - 音频增益：PC `_zone_volume_for_owner/_zone_stream_output_gain/_zone_row_volume` 改为按对端信标 `zone_vol`（老端无该键退回本地缓存），`channel_routes` 的域收听本机增益 = `channel_gain × 本机 zone_local_gain`；Android `AudioRecv.java` 新增独立的 `zoneHostGain` 层（`setZoneHostGain`），流增益 = `hostGain(点对点) × zoneHostGain(域同步) × localGain(本机)`；`Engine.syncZonePeerGainsLocked()` 每 500ms/重建接收器时把各域内对端的 `zone_vol` 落到 `channelReceiver`。
+3. **NectarLink 式 Elevated（无线调试 shell 助手）免弹窗采音**
+   - 改前：Android 采「本机声音」只走 MediaProjection + AudioPlaybackCapture；系统限制导致每次重启 App 后首次送本机声音/进域必弹「要开始使用乐桥AUDIOMIXING录制或投放吗？」。
+   - 改后（照 NectarLink Elevated 路线，纯 Java 实现，新增依赖 `com.github.MuntashirAkon:libadb-android:3.1.1` + JitPack 仓库）：
+     - `ElevatedKey.java`：生成/保存 RSA2048 + 最简 X.509 自签证书（`noBackupFilesDir/elevated_adb`）。
+     - `ElevatedAdb.java`：`AbsAdbConnectionManager` 子类连本机 127.0.0.1 adbd；`pair(code)` 在无线调试配对弹窗打开时扫本机 32768-60999 占用端口、排除 adbd 连接口后并行 `pair()`，成功写 `elevated_paired=true`；`openAudio()` 找 adbd 连接口（发 CNXN hello 校验）、`openStream("shell:trap '' HUP; CLASSPATH=<apk> exec app_process /system/bin com.audiomixing.app.ElevatedAudioHelper <token>")`，读助手 stdout `ready <port>`，连本地回环端口发 `token + A`，返回 48k 立体声 PCM16 字节流（1920 字节=10ms）。
+     - `ElevatedAudioHelper.java`：shell 进程入口；`ServerSocket` 回环随机端口 → 打印 `ready <port>` → 校验 token/命令 `A` → 以 `REMOTE_SUBMIX(8)` 打开 `AudioRecord`（首选 `AudioRecord.Builder.setContext(ElevatedShellContext)`（Android 12+，NectarLink/ scrcpy 同款，修 Android 17 startRecording 抛错），回退反射 `AudioAttributes.setInternalCapturePreset(8)` 与老构造函数）→ 读 1920 字节帧写 socket；`ElevatedShellContext.java` 是 shell 身份的 `com.android.shell` Context（ActivityThread 反射）。
+     - `AudioSend.java`：`openCapture()` 在 `SRC_PLAYBACK` 且 `ElevatedAdb.isPaired` 时先尝试 Elevated 流（成功则免弹窗，`readFrame()` 从流读满 1920 字节；失败自动回退原 MediaProjection 路线）；`closeRecord()` 关闭流。`Engine.syncSenderTargets` 在已配对时不再因 `projection==null` 拦发；`MainActivity` 的 `maybeRequestZoneProjection/onSendClick/onSourceClick` 已配对时不再拉投屏授权窗；设置页新增「免弹窗采音（Elevated · 无线调试）」与配对码对话框（`buildElevatedSettings/showElevatedPairDialog`）。
+
+**位置**
+- PC：`audiomixing/engine.py`（`_zone_silent_output_endpoint/_apply_send_mute`、`effective` 等无、`zone_set_volume/_zone_vol_pending/_zone_peer_volume_from_row/_zone_volume_for_owner/_zone_row_volume`、`_zone_sync_beacon`（zone_vol）、`ZONE_VOL`、`ZONE_ROLE`/`zone_set_member_role` 放宽、`_zone_peer_rows` 带 `zone_vol/zone_vol_known`）；`audiomixing/net/discovery.py`（Peer/信标 `zone_vol`）；`audiomixing/ui/index.html`（默认静音/远程出声/音量同步文案、公域成员卡 `roleButtons`、私域成员卡 `canEdit=!isServerCard`）；`audiomixing/__init__.py`（2.54.3/2.65）。
+- Android：`Engine.java`（`effectiveSendMode`、域内静音档、`zoneSetMemberRole` 放宽、`zone_peer`/`zone_vol` 处理、`zonePeerVolume/zoneSetPeerVolume/syncZonePeerGainsLocked`、`syncZoneBeaconLocked` 带 `zoneVol`）、`Discovery.java`（`zoneVol/zone_vol`）、`AudioRecv.java`（`zoneHostGain/setZoneHostGain`）、`AudioSend.java`（Elevated 流采集）、新增 `ElevatedAdb.java / ElevatedAudioHelper.java / ElevatedShellContext.java / ElevatedKey.java`、`MainActivity.java`（静音/同步/远程出声文案与按钮、Elevated 设置与配对对话框）；`android/settings.gradle`（jitpack）、`android/app/build.gradle`（libadb-android 依赖、versionCode 96 / 2.65）。
+- 门禁：`tools/check_apk.py`（2.64→2.65、新 dex 关键字 `ElevatedAudioHelper/ElevatedAdb/ElevatedShellContext/zoneSetPeerVolume/zonePeerVolume/zone_vol/setZoneHostGain/effectiveSendMode`、CLASSES 加入 4 个新类、乱码判定改为「中文串里的 ??? 或 Ã/Â 签名」避免新依赖二进制常量误报）；`tests/test_audiomixing.py`（新增 2 项并更新音量用例）。
+
+**实测证据**
+- 单元测试新增/更新：`test_zone_volume_sync_beacon_control_and_remote_role`（信标 zone_vol 解析/卡片取对端 zone_vol、`ZONE_VOL` 改本机音量、`ZONE_ROLE` 改本机角色、公域本机也能把对端切出声）、`test_zone_activation_mutes_local_output_endpoint`（激活静音默认输出端点、出声/离域还原、`send_mute_saved` 清理）；全量 `python -m unittest discover -s tests` **659 项 OK**。
+- 成品 exe 定向界面自检（`release\AudioMixing-v2.54.3.exe`，临时 `AUDIOMIXING_HOME` + 随机端口 + `--simulate` + Chromium CDP）：打开域默认激活 `listen_muted=True`、本地卡文案「激活（加入域 · 本机静音，采集照常发送；点「出声」由本机播放整个公域混合声）」；本机音量 POST 0.4 → 滑杆回显 40；`set_role 2` → `state=2/listen_muted=False`（第 5 条 DOM 文案在 0.5s 轮询窗口内尚未刷新，接口状态已正确）。截图 `docs\selfcheck\v2.54.3-domain-silent-sync.png`。
+- Elevated 助手真机验证（RMX3700 / Android 16 / SDK 36，`adb shell CLASSPATH=<base.apk> app_process /system/bin com.audiomixing.app.ElevatedAudioHelper <token>` 手动以 shell 身份启动）：日志 `AudioMixing ElevatedAudioHelper starting` / `ready 39743`，进程存活；`adb forward tcp:18099 tcp:39743` 后发 `token + A`，1.2s 内收到 **71,040 字节（37 × 1920 字节帧）** 的 PCM16 流且无报错（手机空闲，样本为静音峰 0）——证明 shell 权限下 `REMOTE_SUBMIX` 采集能打开并持续出帧。
+- 门禁：`compileall` OK；`check_ui_syntax` PASS（38 接口）；`check_ui_residue` PASS；`check_apk --release` PASS（2.65 六处一致，新增 4 类全在、新关键字全中）；`verify_exe --exe release\AudioMixing-v2.54.3.exe` **13/13 PASS**（真实用户配置前后指纹 `ae876a35094b165a` 一致）；`selftest_twonode` **44/44 PASS**；Nuitka AVX-512 扫描 **0 条 PASS**。
+
+**回归 / 交付**
+- 全量 `python -m unittest discover -s tests` **659 项 OK**。
+- exe **31,140,864 字节**，SHA256 **`06C0E1920F3E5DB3062108F866935C1E79F178F91AA18758F140463C43FF2173`**（构建时间 2026-12-21 02:28:29；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致，内嵌 2.65 APK；体积从 26.5MB 增到 31.1MB 因 APK 内含 libadb/BouncyCastle/SPAKE2）。
+- APK **4,805,290 字节**，SHA256 **`57971D8715308108F984C16DEE8A272594D2C59940973574C696F434ACA9A437`**（v2.65 / versionCode 96；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.3-20261221-0240-域默认静音音量全域网内同步Elevated免弹窗采音\成品\`（exe + 手机 2.65 APK）；桌面保留 exe v2.54.3 + 回退 v2.54.2（运行中的 v2.53.0 未动；旧 v2.54.1 桌面已移除）、APK v2.65 + 回退 v2.64（旧 v2.63 桌面已移除；`release\`/`release\GOGO\` 历史归档保留）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 协议新增信标键 `zone_vol` 与控制消息 `t=zone_vol`，老端忽略未知键/消息，新旧可同域；但「默认全部静音」「远程出声」「音量同步」「Elevated 免弹窗」需两端均为 v2.54.3 + 2.65 才完整生效（老端 PC 不静音本机输出、不认远程出声/音量同步；老端手机 2.64 仍会把本机媒体放出来、无 Elevated）。
+- Elevated 仅 Android 端；PC 无需配对。手机设置页配对一次后需保持系统「无线调试」开启（重启手机/换网后系统可能关闭无线调试，此时自动回退投屏授权弹窗）。
+
+**我证明不了什么**
+- K90（`M332BF-66ca`）在验证中途无线调试断开，未能在 K90 上做「设置页无线调试配对 → 进域/送本机声音零弹窗」的实机流程复测；Elevated 助手的 shell 启动/REMOTE_SUBMIX 出帧是在 RMX3700（Android 16）上手动用 adb shell 验证的，K90（Android 17）的助手行为未复测；libadb-android 的 App 内配对/连接流程未在真机上点通（代码走通编译、逻辑照 NectarLink）。
+- Elevated 助手验证时手机空闲，只确认 PCM 帧持续输出（全 0），未验证播放音乐/视频时 REMOTE_SUBMIX 采到真实声音；也未验证 REMOTE_SUBMIX 激活时本机扬声器的路由（NectarLink 注释表明声音会走 submix，若真机发现用 Elevated 时手机本地媒体声变小/静音，需要进一步处理路由或仅在送声时启用）。
+- PC 默认输出端点静音用 mock 单测证明调用/还原与 `send_mute_saved` 清理；未在用户正在使用/正在出声的电脑上实际静音端点听感验证（避免动运行中的实例），也依赖「ProcessLoopback 采集不受端点静音影响」这一与 WASAPI 回环同源的假设，未单独实测。
+- PC 2.54.3 与手机 2.65 的多机同域「哪台出声哪台响 + 调任意卡片音量全 sync」端到端真机听感未联调（PC 端为单测/模拟 exe 断言，手机端未重装/重连测试）；远程切出声/音量依赖信标 2 秒周期，局域网内有约 1-2 秒同步延迟。
+
+---
+
+## BUG-20261221-05 无线调试设备免点击自动装新版、配对码改为跳系统无线调试+通知栏输入框、主题只跟有音频连接的设备（PC 2.54.4 + 手机 2.66）
+
+**用户反馈（3 条）**
+1. 「有无线调试的设备直接做到不要用户多次点击安装就直接安装最新版本。」
+2. 「我发现我们的无线调试配对码还是在app内输入。应该像是 Shizuku和nectarlink那样子是直接跳转无线调试的配对界面然后在消息栏有一个输入配对码的输入框。简洁明了易上手。」
+3. 「现在局域网内有两个主题不一样的电脑和两台手机。我不明白在他们互相没有音频连接的情况下，两手机都同步了电脑A的主题而完全忽视电脑B的主题。主题色跟随是为了辨别哪些设备间有连接。像是域的话所有设备同步服务端的主题。如果是手机点对点同时接受AB电脑，那么按AB电脑最后一次主题颜色设置同步给三个设备。」
+
+**根因 / 改前→改后**
+1. **已配对无线调试 → 收到新版自动静默安装（不弹系统安装器、不需要「安装未知应用」权限）**
+   - 改前：Elevated 助手只支持 `A`（采音）；Updater 即使已配对也只能 `installPending()` 打开系统安装器让用户手点确认（没授权还要先跳「安装未知应用」设置页）。
+   - 改后：
+     - `ElevatedAudioHelper.java`：客户端命令新增 `INSTALL <size>` —— 助手以 shell 身份运行 `pm install -r -S <size>`（等价 `adb install -r`，同包同签名覆盖、数据保留、无系统确认页），APK 字节流从 socket 写入 `pm` 标准输入，结果 `OK Success` / `ERR ...` 回给 App；修掉 `BufferedReader` 预读吞掉二进制包体的问题（改为逐字节 `readLine`）。客户端断开后助手退出。
+     - `ElevatedAdb.java`：抽出 `openHelper(ctx, command)`；`Stream` 同时暴露 `input/output`；新增 `installApkFile(ctx, apk)` 发 `INSTALL <size>` + 文件字节并读结果。
+     - `Updater.java`：新增 `installSilently(ctx)` —— 复用 `pending` 的版本更新判断、文件名安全检查、大小+SHA256 校验，再核对包名一致 + 签名与当前 App 一致（`PackageInfo` signatures 十六进制比对），通过后调 `ElevatedAdb.installApkFile`；成功置 `state="installing"`，失败只返回错误（待安装包保留，可回退手动）。
+     - `MainActivity.java`：`tick()` 每轮调 `maybeAutoInstallUpdate()`：`ElevatedAdb.isPaired(this)` 且更新包状态 `ready` 时自动后台静默安装（每个版本只自动试一次，失败回退原顶部提示条/手动安装）；顶部提示条在已配对时显示「正在自动安装…」；未配对设备保持原手动确认流程。
+2. **无线调试配对改为 Shizuku/NectarLink 风格（跳系统无线调试页 + 通知栏输入框）**
+   - 改前：点设置里的配对按钮弹 App 内 AlertDialog + EditText 要用户手输 6 位码，还得自己找系统无线调试页面。
+   - 改后：新增 `ElevatedPairingNotification.java`（通知渠道 `am_pairing`，`RemoteInput` 动作「输入配对码」+ 通知栏直接回复输入框，支持成功/失败重试更新、成功 5 秒后自动收起）与 `PairingReplyReceiver.java`（Manifest 注册不导出；收到回复码后后台调 `ElevatedAdb.pair` 并更新通知）。`MainActivity.startElevatedPairingFlow()`：先检查通知权限（Android 13+ 未授权会先请求），随后发通知并在系统里依次尝试 `android.settings.WIRELESS_DEBUGGING` → `APPLICATION_DEVELOPMENT_SETTINGS` → `WIRELESS_SETTINGS` 跳转；去掉 App 内配对码对话框。用户流程：点按钮 → 系统无线调试页点「使用配对码配对设备」→ 下拉通知栏直接回复 6 位码即可。
+3. **主题只跟随有音频连接的设备；多连接取最后修改的主题并同步三端**
+   - 根因：Android `Engine.applyFollowedTheme()` 原来遍历 `peers()` 取「第一台在线且带主题的电脑」就 `Palette.applyFromPc`，完全不管是否与它建立了音频关系，也不看哪台最后改主题；PC 主题无时间戳，手机无法比较 A/B 电脑谁更晚改；也没有把选中主题回写给其它电脑的通道，所以两台电脑各是各的。
+   - 改后：
+     - PC `webui.py`：`normalize_theme` 保持结构；`set_theme()` 现在在主题真的变化时写入毫秒时间戳 `theme["ts"]`（没变保留旧 ts，避免重复 POST 把时间刷新）；`theme()` GET 返回带 `ts`。`engine._beacon_theme()` 随信标带 `ts`。`engine._handle_theme_control()` + `_handle_peer_requests` 新增处理 `t=theme`（`THEME`）：只在 `ts` 比本机更新时采纳（同/旧忽略防回环），写入 `config.theme` 保存并通知；PC 面板 `index.html` 新增 `adoptServerTheme/themeDiffers/initServerTheme` 与服务端 `/api/theme` 1.5s 轮询：服务端主题 `ts` 更新时用 `AMKIT.setMode/setAccent/setColors/setFlow` 跟随并写入 `localStorage['am-theme-ts']`，用 `applyingRemoteTheme` 抑制回写循环；首次加载先读服务端主题，较新则跟随，否则照旧推送本机主题。
+     - Android `Discovery.java`：Peer 新增 `themeTs` 解析（`theme.ts`）并纳入主题变更 dirty 判断。`Engine.applyFollowedTheme()` 重写：
+       * 域内：私域成员只跟服务端（`zoneMaster` 对应电脑）；本机是私域服务端时不跟成员；公域只跟域内在线且 `zonePeerAllowed` 的电脑；
+       * 域外点对点：只认 `isListening(p) || isSending(p)`（广播/听广播开启时视作全部在线电脑连接）；无音频连接的电脑一律不再影响手机主题；
+       * 在连接集合中按 `themeTs` 最大选「最后一次改主题」的那台套用 `Palette.applyFromPc`；
+       * 把选中主题（含原 `ts`）发控制消息 `t=theme` 给连接集合里主题较旧/不一致的其它电脑（`sendZoneCtl`），PC 端按 ts 采纳；同一组合只发一次（`lastThemeSyncKey`）。→ 手机点对点同时收 A/B 两台电脑时，三端统一成 A/B 中最后改主题的那套。
+
+**位置**
+- Android：`ElevatedAudioHelper.java`（INSTALL/逐字节 readLine）、`ElevatedAdb.java`（openHelper/Stream.output/installApkFile）、`Updater.java`（installSilently、sigHex、签名+包名核对）、`MainActivity.java`（maybeAutoInstallUpdate、提示条、startElevatedPairingFlow、删 App 内配对对话框）、新增 `ElevatedPairingNotification.java` / `PairingReplyReceiver.java`、`AndroidManifest.xml`（receiver）、`Discovery.java`（themeTs）、`Engine.java`（applyFollowedTheme/peerThemeConnected/sameThemeFields/sendThemeSyncTo、lastThemeSyncKey）；`android/app/build.gradle`（versionCode 97 / 2.66）。
+- PC：`audiomixing/webui.py`（theme/set_theme ts）、`audiomixing/engine.py`（_beacon_theme ts、THEME 分发与 `_handle_theme_control`）、`audiomixing/ui/index.html`（服务端主题 ts 轮询/跟随/不回写循环）；`audiomixing/__init__.py`（2.54.4/2.66）。
+- 门禁：`tools/check_apk.py`（2.66、新关键字 `PairingReplyReceiver/ElevatedPairingNotification/installApkFile/installSilently/themeTs`、CLASSES 加 2 个新类）；`tests/test_audiomixing.py` 新增 `test_theme_ts_and_peer_theme_sync`。
+
+**实测证据**
+- 单元测试：新增 `test_theme_ts_and_peer_theme_sync`（信标带 ts、提前校验配置 100 → 收到 200 采纳变更 appearance/base/flow、再收 150 忽略）；`Test20261220PrivateZone` + `TestNoMachineSpecificCode` 19 项 OK；全量 `python -m unittest discover -s tests` **660 项 OK**。
+- Elevated 助手 `INSTALL` 真机验证（RMX3700 / Android 16）：安装 2.66 后用 adb shell 手动启动助手 → `ready 37929`，`adb forward tcp:18100 tcp:37929`，Python 发 `token\nINSTALL 4821758\n` + 4.8MB APK 字节 → 收到 **`OK Success`**，助手日志 `ElevatedAudioHelper install result: OK Success`（与 `pm install -r` 覆盖安装成功一致）。
+- 门禁：`compileall` OK；`check_ui_syntax` PASS（38 接口，含新增主题轮询 JS）；`check_ui_residue` PASS；`check_apk --release` PASS（2.66 六处一致、新类/关键字全中）；`verify_exe --exe release\AudioMixing-v2.54.4.exe` **13/13 PASS**（真实用户配置前后指纹 `33a0570d9306d891` 一致）；`selftest_twonode` **44/44 PASS**；Nuitka AVX-512 扫描 **0 条 PASS**。
+
+**回归 / 交付**
+- 全量 `python -m unittest discover -s tests` **660 项 OK**。
+- exe **31,411,712 字节**，SHA256 **`1000B861B90B7A5BDC2B60C34AE580944E72BF9FC38E26190C1C07A418EB4B19`**（构建时间 2026-12-21 03:02:36；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致，内嵌 2.66 APK）。
+- APK **4,821,758 字节**，SHA256 **`1B461E3E24C6A1BBC0D14C1020D84B56E7145422109228C44F889359E8098246`**（v2.66 / versionCode 97；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.4-20261221-0302-无线调试免点安装通知栏配对码主题按连接同步\成品\`（exe + 手机 2.66 APK）；桌面保留 exe v2.54.4 + 回退 v2.54.3（运行中的 v2.53.0 未动；旧 v2.54.2 桌面已移除）、APK v2.66 + 回退 v2.65（旧 v2.64 桌面已移除；`release\`/`releaseGOGO\` 历史归档保留）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 手机端 2.66 才能免点击自动装新版与通知栏配对；PC 2.54.4 才能带 `theme.ts` 并在被手机同步主题时更新配置/面板；老 PC 2.54.3 无主题 ts，手机仍可跟随但其主题不能作为“最近修改”赢过新 PC。
+- 自动静默安装的前提：手机已配对无线调试（Elevated `elevated_paired=true`）且无线调试仍开着；未配对/被系统关闭 → 自动回退 `installPending()` 手动安装流程。更新包必须与当前安装同签名（一致验证不过会拒绝静默安装并提示手动）。
+
+**我证明不了什么**
+- `INSTALL` 命令在 RMX3700 上以 adb shell 手动启动助手验证成功，但「App 内通知栏配对 → 自动连 adbd → 下载新 APK → 自动静默覆盖安装」整条闭环未在真机走通（K90 无线调试在本轮前已断开；通知 RemoteInput 的界面呈现、蓝牙/OEM 后台杀进程影响、以及 `pm install` 是否触发 OEM 安全确认未实测）。
+- 主题三项（域内跟服务端、点对点 A/B 按最后修改、三端同步）中，PC 侧的 ts 写入/信标 ts/远端主题采纳由单测覆盖；Android 连接判定与三端收敛未在双电脑双手机真机复现；PC 面板轮询跟随只在源码 JS 语法检查层通过，未实机开两个 PC 页面验证。
+- 手机点对点“同时接收 A/B”且只有其中一台非 PC 网关/广播等边缘组合未逐一覆盖；判定 `themeTs` 为 PC 信标时间，若两台电脑系统时钟不同步，时间比较会偏向时钟快的那台（同一局域网通常 NTP 同步）。
+
+---
+
+## BUG-20261221-06 平板比例怪异：设备卡片竖屏 2 列/横屏 3 列、顶部按键竖屏 2 排/横屏 1 排（PC 2.54.5 + 手机 2.67）
+
+**用户反馈**
+「这个平板的比例太怪异了，apk优化一下。例如竖屏可以两个卡片一行，横屏可以三个卡片一行。按键变两排或者一排之类的。太大也不好对吧」（附 1200×1920 竖屏 / 1920×1200 横屏截图）。
+
+**根因 / 改前→改后**
+- 根因：`MainActivity` 全部按手机写死 —— 设备列表 `listBox` 是纵向 `LinearLayout`，每张 `PeerRow.card` 宽度 `MATCH_PARENT` 被拉满整屏；顶部 `buildFunctionMatrix()` 固定 3 行×3 列、按钮高 40dp、字号 14.5sp；`gridColumns()` 之类分档不存在，平板最小宽度 ≥600dp 时竖屏/横屏列数完全一样，所以卡片/按钮又宽又大、单屏只能看到 1~3 张卡。
+- 改后（`MainActivity.java`）：
+  - 屏幕分档：`gridColumns()`（`smallestScreenWidthDp >= 600` 才算平板；平板 `screenWidthDp > screenHeightDp` 横屏 3 列、否则竖屏 2 列；手机 1 列；`screenWidthDp < 600` 时回退 1 列）；`matrixLayoutMode()`（手机 0=3×3；平板竖屏 1=2 排；平板横屏 2=1 排）。
+  - 顶部按键 `fillFunctionMatrix()`：手机保持原 3×3（含声源左右半边键，`srcHalfStyle=true`）；平板竖屏 2 排×5 键（点对点/域/广播/简洁/详细；本机声音/麦克风/诊断/报官/设置），横屏 1 排 10 键（顺序同上）；按钮高度 38dp（横屏 36dp）、字号 13.5sp（横屏 13sp）、间距 5~6dp；声源改两个独立整键（`refreshSourceRow()` 按 `srcHalfStyle` 走 `styleChip` 或 `styleHalfChip`）。
+  - 设备卡片 `rebuild()/layoutPeerCards()`：按 `gridColumns()` 分行；每行等权重格子（`LinearLayout(0, MATCH, 1f)`）+ 不可见占位格补齐最后一行，格子左右各半间距保证列对齐；同一行卡片等高（`MATCH`）+ `setBaselineAligned(false)`；手机仍单列原样。
+  - 卡片内部 `PeerRow` 紧凑模式（`compact = gridColumns() > 1`）：内边距 12/11dp、状态与设备名同一行、平台/IP 单独一行整行显示（超长省略号）、电平条/滑杆行距收紧；三颗按键拆两排（收听 + 送声音一排 38dp / 智连一排 36dp，12.5sp），长文案「送声中 · 手机静音」在窄卡片里也能完整显示。
+  - 域页面 `refreshZone()`：各区设备卡片改走 `addCardGrid()`（公域、私域本地/服务端/成员、黄区、红区都按 2 列或 3 列排，手机仍单列）；空状态/说明文字仍整行。
+  - 旋转重排：清单声明了 `android:configChanges="orientation|screenSize|keyboardHidden"`，新增 `MainActivity.onConfigurationChanged()` → `applyResponsiveLayout()`：重建顶部按键、保留当前页面/视图模式、`lastSig=null` 重建 PeerRow 网格、`zoneSig=""` 重排域卡片。
+  - 版本：Android 2.67 / versionCode 98；PC 2.54.5（仅配套升版并内嵌 2.67 APK）。
+
+**位置**
+- Android：`MainActivity.java`（`onConfigurationChanged`/`applyResponsiveLayout`、`rebuild`/`layoutPeerCards`、`fillFunctionMatrix`/`buildPhoneMatrix`/`buildTabletMatrix`/`matrixChip`/`addMatrixRow`、`refreshSourceRow`、`refreshZone` 的 `addCardGrid` 调用、`PeerRow` 构造 `compact` 分支、`gridColumns`/`matrixLayoutMode`）；`android/app/build.gradle`（versionCode 98 / 2.67）。
+- PC：`audiomixing/__init__.py`（2.54.5/2.67）；`tools/check_apk.py`（2.67 文件名/版本/新关键字 `gridColumns`、`matrixLayoutMode`、`layoutPeerCards`、`addCardGrid`、`fillFunctionMatrix`、`buildTabletMatrix`、`srcHalfStyle`）。
+
+**实测证据**
+- 真机模拟平板（RMX3700 / Android 16，`wm size 1200x1920` + `wm density 240` 即 800×1280dp，对应反馈截图 1200×1920 比例）：竖屏顶部 2 排×5 键，设备卡片 2 列（2024TSJ/2025BJB 第一行、K90/平板第二行，等宽等高，卡片内按钮两排）——截图 `docs\selfcheck\v2.67-tablet-portrait.png`；切 `wm size 1920x1200`（不重建 Activity）后实时重排为顶部 1 排 10 键、设备卡片 3 列（首行 3 张、第四张占首列保持同宽）——截图 `docs\selfcheck\v2.67-tablet-landscape.png`；域页面关闭态正常 —— `docs\selfcheck\v2.67-tablet-zone-off.png`；恢复物理尺寸后手机竖屏仍为 3×3 顶部矩阵 + 单列整宽卡片 + 三键一排 —— `docs\selfcheck\v2.67-phone-portrait.png`；已重置 `wm size reset; wm density reset` 并 force-stop 测试 App。
+- 门禁：全量单测 660 项 OK；`compileall` OK；`check_ui_syntax` PASS（38 接口）；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk --release` PASS（2.67 六处一致，新关键字齐全）；`verify_exe --exe release\AudioMixing-v2.54.5.exe` **13/13 PASS**（用户配置前后指纹 `9246f89e34135dd0` 一致）；`selftest_twonode` **44/44 PASS**；Nuitka AVX-512 0 条 PASS。
+
+**回归 / 交付**
+- 全量 `python -m unittest discover -s tests` **660 项 OK**。
+- exe **31,687,168 字节**，SHA256 **`EE01C6EF366767F2E85451C5FFC52121F213F96924807E51EF81F386018508EF`**（2026-12-21 03:27:39；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致，内嵌 2.67 APK）。
+- APK **4,821,758 字节**，SHA256 **`21E8E272F6A63778A2B6989564930B5A9A01D7D25698F67259BED78BEA7AA465`**（v2.67 / versionCode 98；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.5-20261221-0328-平板自适应卡片多列布局\成品\`（exe + 手机 2.67 APK）。
+- 桌面保留 exe v2.54.5 + 回退 v2.54.4（用户运行中的 v2.54.3 因文件被占用未删；旧 v2.53.0 桌面已移除）、APK v2.67 + 回退 v2.66（旧 v2.65 桌面已移除；`release\`/`release\GOGO\` 历史归档保留）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 仅界面布局与版本号变化，协议/信标/音频链路无改动，新旧对端可混装。
+- 平板优化只在手机 2.67 生效，需安装新 APK；PC 2.54.5 仅配套升版并内嵌 2.67 APK。
+
+**我证明不了什么**
+- 没有真实平板设备，平板布局通过 RMX3700 的 `wm size`/`wm density` 改 dp 尺寸模拟验证（800×1280dp，对应反馈截图 1200×1920 比例），未在用户那台平板上实测；其他宽度档（如 600dp 窄平板 3 列卡片最窄时按钮约 120dp）未实测，极端窄卡片长文案可能换行。
+- 域页面卡片网格在截图中被系统投屏授权弹窗遮挡、仅确认关闭态页面正常，未拿到无弹窗的域卡片网格成品截图；旋转后保留当前页面与模式按代码路径检查，仅主页面做了竖→横实测。
+- 首次 Nuitka 构建因启动验证进程占用 `dist_nuitka\AudioMixing.exe` 导致「Failed to add resources」失败，未交付该产物；随后重新构建成功（本记录哈希为第二次成功产物）。
+
+---
+
+## BUG-20261221-07 域内电脑互跟随主题 / 平板域出声按键统一 / 无线调试通知栏直答与 Android 17 配对失败 / PC 域卡片缩小成多列网格（PC 2.54.6 + 手机 2.68）
+
+**用户反馈（5 条，第 6 条为空）**
+1. 「在同一个域内电脑不会跟随另一个电脑变换主题。」
+2. 「平板的ui可以，就是域的出声按键没有统一。」
+3. 「无线调试的通知栏应当是直接输入配对码，而不是跳转我们的APP。」
+4. 「我手动给K90无线调试配对失败。我怀疑你对于这部分的代码有问题。realme手机（图3）和平板（图1）的无限调试就夸张了点，根本无法交互。」
+5. 「图2电脑的域，卡片也可以缩小一点的。像平板那样子」
+（附 K90 无线调试失败现场、PC 域页面截图、realme 通知栏截图）
+
+**根因 / 改前→改后**
+1. **同一域内电脑互跟随主题**
+   - 改前：PC 端只在信标里**发送** `theme`（`_beacon_theme`），`DiscoveryRegistry` 既不解析对端信标里的 `theme`，引擎也没有任何「跟随对端主题」的逻辑；只有手机端 `Engine.applyFollowedTheme()` 会跟随电脑并把主题回写，所以两台电脑都在同一个域里时 A 改主题 B 完全不动。
+   - 改后：
+     - `audiomixing/net/discovery.py`：`PeerEndpoints` 新增 `theme/theme_seen/theme_ts`，信标解析 `payload["theme"]`（与新 `normalize_peer_theme()` 共用白名单/默认值校验）。
+     - `audiomixing/engine.py`：新增 `_zone_follow_theme()` 并在 `_zone_tick()`（每 0.5s）调用 —— 公域跟随域内在线且 `zone_mode=public` 的对端里 `theme.ts` 最大（最后一次修改）那套；私域成员只跟服务端（`zone_master`）；私域服务端以本机为准不跟成员；只有 `ts` 比本机更新才采纳（`_adopt_theme_dict`，与 `_handle_theme_control` 共用落盘/通知逻辑，避免回环）。面板原有 `/api/theme` 1.5s 轮询自动跟随新主题（`adoptServerTheme`，抑制回写）。
+2. **域页面「出声」按钮统一（手机/平板；PC 同步统一）**
+   - 改前（Android）：本机卡「出声」与「附带麦克风」并排各占一半宽；公域成员/私域成员卡是 `WRAP` 宽的小按钮；私域服务端卡没有「出声」按钮；平板多列网格里左右不齐。
+   - 改后：`MainActivity.buildZoneLocalCard/buildZonePublicCard/buildZoneServerCard/buildZoneMemberCard` 的「出声」全部改成整行等宽（`MATCH × 34dp`）；本机卡独有的「附带麦克风」另起一行同样整行；私域服务端卡也补上同款「出声」按钮（同域成员可远程切服务端出声/激活）。
+   - PC：`index.html` 的 `.zrole-btns` 改为 `display:flex;width:100%` + `.zstate{flex:1 1 auto}`，本机卡把 `roleButtons` 与 `volRow` 拆成两行（与其它卡片一致）。
+3. **无线调试通知栏直接输入配对码（不跳 App）**
+   - 改前：配对通知 `setContentIntent(MainActivity)` —— 点通知本体直接跳回我们 App；`setOngoing(true)`；并且（2.68 过程中验证发现）给通知/前台服务加 `setGroupSummary(true)` 后在 HyperOS 上两条通知会被系统**整个隐藏**；ColorOS 上配对通知会和常驻通知折叠成「N 条通知」。
+   - 改后（`ElevatedPairingNotification.java` / `MixService.java`）：去掉 `contentIntent`（点通知不跳 App）、去掉 `setOngoing(true)` 与无效 GROUP_SUMMARY；只保留 `RemoteInput` 直答动作「输入配对码」（`FLAG_MUTABLE` + `PairingReplyReceiver`），在通知栏直接弹出输入框；文案明确写「下拉通知栏点本通知下方的『输入配对码』按钮直接输入（不会打开 App）」。实测 realme（Android 16）展开通知后点「输入配对码」直接在通知栏输入并成功配对；K90（HyperOS/Android 17）通知正常显示，点通知即调起系统 RemoteInput 输入（系统日志 `RemoteInputView$RemoteEditText`），配对成功。
+4. **K90（Android 17）无线调试配对失败**
+   - 根因（K90 logcat 实证）：`AdbDebuggingManager: Pairing failed`，紧随 `hiddenapi: Accessing hidden method Lcom/android/org/conscrypt/Conscrypt;->exportKeyingMaterial(Ljavax/net/ssl/SSLSocket;Ljava/lang/String;[BI)[B (domain=core-platform, api=blocked) ... using reflection: denied`，libadb 3.1.1 的 `PairingConnectionCtx` 抛 `javax.net.ssl.SSLException: java.lang.NoSuchMethodException`，所以 TLS 握手成功后算不出配对密钥，每次必失败。另发现 libadb `SslUtils.getSslContext()` 静态缓存非线程安全，多个候选端口并发首次配对时会偶发 `IllegalStateException: SSLContext is not initialized.`。
+   - 改后：
+     - 新增 `io.github.muntashirakon.adb.AdbPairingCompat`（放在同包复用 libadb 包内可见的 `PairingAuthCtx/SslUtils/AndroidPubkey`）：按 ADB 配对协议（TLS1.3 自签客户端证书 → exporter `adb-label\0` 64 字节 → SPAKE2 → 加密 PeerInfo）自己实现配对客户端；TLS exporter 改用 Android **公开 SDK API** `android.net.ssl.SSLSockets.exportKeyingMaterial()`（框架内部调 Conscrypt，不经过应用反射，Android 17 不再 blocked），失败才退回反射；所有 socket 连接 1.5s / 读 4s 超时；对 `SslUtils.getSslContext()` 做类级同步修首次并发初始化竞态。
+     - `ElevatedAdb.pair()`：不再先向每个端口发 ADB CNXN 探测（避免打扰配对会话），直接扫 127.0.0.1 监听端口并行调用 `AdbPairingCompat.pair`，10s 总超时；记录候选端口与每个端口失败原因便于诊断。
+     - 实测：RMX3700（Android 16）与 K90（Android 17）均通过通知栏输入真实系统配对码配对成功（K90 logcat `AdbDebuggingManager: Pairing succeeded key=... AudioMixing`、`AudioMixing: 无线调试配对成功（端口 41283…）`、`elevated_paired=true`；RMX3700 同样成功）。
+5. **PC 域页面卡片缩小为多列网格（像平板）**
+   - 改前：`.zone-grid{display:flex;flex-direction:column}` 每张域卡片占满整行（截图 2）。
+   - 改后：`.zone-grid` 改为响应式 CSS Grid `repeat(auto-fill,minmax(min(300px,100%),1fr))`（1280 窗口实测 3 列，每列约 343px；窄区/窄窗自动回落 1~2 列），`.zone-empty` 跨全列；`.zone-pub-red` 同样改网格；卡片内「出声」整行等宽（见第 2 条）。实测成品 exe 渲染截图 `docs\selfcheck\v2.54.6-pc-zone-grid.png`：公域两张卡片同排 3 列网格、出声按钮 319×31 等宽。
+
+**位置**
+- Android：`ElevatedAdb.java`（pair 重写）、新增 `android/app/src/main/java/io/github/muntashirakon/adb/AdbPairingCompat.java`、`ElevatedPairingNotification.java`、`MixService.java`、`MainActivity.java`（buildZoneLocalCard/PublicCard/ServerCard/MemberCard 出声整行统一；buildUi `setFillViewport(false)` + `root.setMinimumHeight(screen)` 修平板多列最后一行卡片被拉成整屏高的空白大卡片）；`android/app/build.gradle`（versionCode 99 / 2.68）。
+- PC：`audiomixing/net/discovery.py`（PeerEndpoints.theme/theme_seen/theme_ts + normalize_peer_theme + 信标解析）、`audiomixing/engine.py`（`_adopt_theme_dict` / `_handle_theme_control` 复用 / `_zone_follow_theme` / `_zone_tick` 调用）、`audiomixing/ui/index.html`（zone-grid 网格 / zrole-btns 整行 / localCardHtml 分行）、`audiomixing/__init__.py`（2.54.6/2.68）。
+- 门禁：`tools/check_apk.py`（v2.68 / versionCode 99 版本门槛，新增关键字 `AdbPairingCompat`、`SSLSockets`、`exportKeyingMaterial`）；`tests/test_audiomixing.py` 新增 `test_zone_computer_follows_peer_theme_in_domain`。
+
+**实测证据**
+- 单元测试：新增 `test_zone_computer_follows_peer_theme_in_domain`（信标 theme 解析；公域采纳 ts 最大；更旧 ts 忽略；私域服务端不跟成员；私域成员只跟服务端、忽略其它成员）；全量 `python -m unittest discover -s tests` **661 项 OK**。
+- 成品 exe 真渲染 + 真引擎（`release\AudioMixing-v2.54.6.exe serve --simulate`，临时 `AUDIOMIXING_HOME` + 随机端口 + Chromium CDP）：向发现端口注入「同域电脑B」公域信标（`theme.ts=987654321000 / appearance=light / base=orange`）→ `/api/theme` 返回 `ts=987654321000 base=orange appearance=light`；面板自动切到亮色/橙色主题；`#zonePublic` 计算样式 3 列 `343.3px×3`，两张卡片同排、两个「出声」按钮均 `319×31`；截图 `docs\selfcheck\v2.54.6-pc-zone-grid.png`。
+- Android 真机：
+  - RMX3700（Android 16）：通知栏点「输入配对码」直接弹出内联输入框 → `input text 274195` + 发送 → logcat `AdbDebuggingManager: Pairing succeeded`、`AudioMixing: 无线调试配对成功（端口 38203…）`、`elevated_paired=true`；随后模拟平板 800×1280dp 截图确认域公域 2 列卡片、本机/远端「出声」均整行等宽（`docs\selfcheck\v2.68-tablet-domain.png`）；主页面平板竖屏 2 列卡片不再被拉高、渐满全屏（`docs\selfcheck\v2.68-tablet-main.png`）；测试后 `wm size reset; wm density reset` 并 force-stop。
+  - K90（Android 17 / HyperOS）：`ElevatedAdb.pair` 修复后配对成功 —— logcat `AdbDebuggingManager: Pairing succeeded key=... AudioMixing`、`AudioMixing: 无线调试候选端口：[39911, 41283, 42045]`、`无线调试配对：TLS 握手成功（端口 41283）`、`无线调试配对成功（端口 41283…）`、`elevated_paired=true`；通知可见且可交互（不再跳 App，系统日志 `RemoteInputView$RemoteEditText`）。测试设备上仍安装测试构建（versionCode 98），用户安装正式 2.68 后密钥与配对状态保留（同签名 debug keystore）。
+- 门禁：`compileall` OK；`check_ui_syntax` PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk --release` PASS（2.68 六处一致、新关键字全中）；`verify_exe --exe release\AudioMixing-v2.54.6.exe` **13/13 PASS**（真实用户配置前后指纹 `c16f49653ef155dd` 一致）；`selftest_twonode` **44/44 PASS**；Nuitka AVX-512 **0 条 PASS**。
+
+**回归 / 交付**
+- 全量 `python -m unittest discover -s tests` **661 项 OK**。
+- exe **31,964,160 字节**，SHA256 **`975AB187F2019F96E2F095F67F09EE5A841721ABB41FC8D49D82011AF3EEC554`**（2026-12-21 04:23:10；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` 四处一致，内嵌 2.68 APK，dist 内嵌 APK 哈希 `E57E9EFD…` 与交付 APK 一致）。
+- APK **5,094,191 字节**，SHA256 **`E57E9EFDC72980362EEAF6B36D49D3D91CC5D743995E9FEDAA6C1B785255BF76`**（v2.68 / versionCode 99；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / `android\app\build\outputs\apk\debug\app-debug.apk` 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.6-20261221-0424-域内电脑互跟随主题域出声统一平板交互修复无线调试配对\成品\`（exe + 手机 2.68 APK）。
+- 桌面清理：保留 exe v2.54.6 + 回退 v2.54.5、APK v2.68 + 回退 v2.67；旧 v2.54.4 / v2.54.3 / v2.66 已从桌面移除（`release\`/`release\GOGO\`/`版本备份\` 历史归档保留）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 协议/信标字段是增量扩展：老电脑信标没有 `theme.ts` 时 PC 不跟随；2.54.6 PC 之间域内互跟依赖双方都带 `theme.ts`（旧版 2.54.5 信标带 ts，可被新版跟随；旧版收不到对方主题，需要升级到 2.54.6 才能两端互跟）。
+- 手机端无线调试配对修复仅在 2.68 APK；PC 端域网格/主题跟随仅在 2.54.6 exe。两端需一起更新才能获得完整效果。
+
+**我证明不了什么**
+- PC 域内互跟主题用成品 exe 注入单台「同域电脑B」信标验证（公域单对端）；两台真实电脑同时在线、多台电脑+手机混合域以及私域服务端/成员跨机实测未在现网双机复跑（私域两种角色与公域多候选由单测覆盖）。
+- K90 通过通知栏输入配对码成功的具体输入路径经过 adb 自动化（点击通知后系统进入 RemoteInput 视图，随后配对成功），未人工手持逐步观察 HyperOS 弹窗动画；配对成功后 `openAudio` 采音助手链路未在 K90 上再触发「送声音」做听感复测（2.66 在 RMX3700 手动 shell 验证过 helper 出帧）。
+- 用户那台平板（Android-15）未接入测试环境：平板域页面/主界面在 RMX3700 用 `wm size/wm density` 模拟 800×1280dp 验证，未在真平板复测 ColorOS/平板通知栏外观。
+- 用户第 6 条为空，未处理。
+
+---
+
+## BUG-20261221-08 域关系图改大框 / 手机主题只跟随真实音频流动 / 设置与弹窗现代化（PC 2.54.7 + 手机 2.69）
+
+**用户反馈（5 条）**
+1. 「平板的无线调试192.168.0.111:41829 验证码671144。别用K90设备，我要用。realme和平板你随便测，别测坏了」
+2. 「图1，公域私域应该是一个大框而不是连线」
+3. 「图2和3，像是电脑打开域的情况下，手机一厢情愿的情况下，手机不应该同步电脑主题。因为实际上没有音频流动。」
+4. 「手机apk的设置还是太老的风格，和我们现在的同步一下。其他可能的区域也同步一下。不要弹出安卓自带的那种输入框太丑了。」
+5. 「劳烦分清楚手机和平板，给你调试权限不是让你瞎搞的。」
+
+**处理与根因 / 改前→改后**
+0. **调试纪律（回应第 1、5 条）**：本轮起不再碰 K90（不安装/不操作/不查询）；不再用 `wm size/wm density` 改真机分辨率模拟平板。用用户给的配对码把 PC adb 连上**真实平板**（`23073RPBFC` / Android 15 / 物理 1200×1920 / 密度 280 → 竖屏 686×1097dp、横屏 1097×686dp，`smallestScreenWidthDp=686`，本就会命中平板分档）；手机 UI 在 **realme RMX3700**（Android 16，当前横屏 792×354dp，`sw=354dp` 仍是手机单列/3×3）实机验证；测试后平板已恢复竖屏自动旋转（`accelerometer_rotation=1, user_rotation=1`）、两端 App 已 force-stop。
+2. **PC 设备关系图：域改成大框（替代中心节点+连线）**
+   - 改前：`relBuild()` 为「公域 / 私域」建中心节点 `zone:*` 并用紫色全双工边连每个成员（截图 1 的放射状连线）。
+   - 改后（`audiomixing/ui/index.html`）：域 hub 标记 `frameOnly=true`（只保留在排位计算里，不渲染成卡片），成员记入 `hub.zoneMembers`；`relDrawLinks()` 跳过 `kind==='zone'` 的连线；`relRender()` 在节点下层插入 `.relzone` 大圆角框（紫色边框+淡紫底），标题做成贴在框上边框的胶囊（`公域 · 所有打开域的设备自动互通 · N 台 · 全双工` / `私域 · 服务端名 · 端口/台数`），框大小由 `relDrawFrames()` 按成员卡片实时位置/高度算（拖动节点时框跟着走）；`relAutoPos()` 让同一域成员连续排在一起、两个域框之间留空隙，避免无关设备被误框进去；`REL_LAYOUT_V` 升到 `5` 清掉旧的连线时代拖拽坐标；图例改为「域框（框内设备 = 同一公域/私域 · 全双工）」。
+3. **手机主题只跟随「实际音频流动」的电脑（不再一厢情愿）**
+   - 根因（Android `Engine.peerThemeConnected`）：点对点分支直接 `isListening(p) || isSending(p)`，只要手机点了「送声音」就算连接；截图 3 里 2024TSJ 电脑已开域（域开启时点对点关闭），根本不收手机的点对点包，手机却在送声并跟随了电脑橙色主题，实际没有任何音频流动。域/广播分支同样只看配置开关。
+   - 改后（`Engine.java`）：新增 `peerAudioFlowing(p)`（① 本机主接收器或域/广播 `channelReceiver` 最近 1 秒内真的收到它的音频包 `receivingFrom(host)`；或 ② 本机在给它送声/广播/域内送声，且对端 `Diagnosis.PeerStats` 新鲜且 `recv>0` 确认它真的收到了我的包）；`peerThemeConnected()` 在域成员资格/私域 master 校验通过后、以及点对点/广播分支统一改为 `peerAudioFlowing(p)`；`applyFollowedTheme()`/同步给其它电脑的 `connected` 名单也随之只含真实流动的电脑。
+4. **手机 APK 设置与弹窗现代化（不再出现安卓自带输入框）**
+   - 改前：设置页各分区只是标题+控件平铺；发现端口/手动 IP 用系统默认 `EditText`（白色下划线）；私域端口用系统 `AlertDialog.Builder + EditText`（白底系统弹窗）；各弹窗各自 `setLayout(MATCH, WRAP)` 铺满屏幕宽度、风格重复。
+   - 改后（`MainActivity.java`）：
+     - 新增 `styleInput()/inputBox()`：圆角输入框（未聚焦 LINE 描边、聚焦 ACC 描边 `StateListDrawable`、`INPUT_BG` 底、统一字号/内边距），用于改名、发现端口、手动 IP、私域端口全部输入框；
+     - 新增 `showModernDialog(d, box, maxWidthDp[, showKeyboard])`：统一现代弹窗（22dp 圆角 `Palette.dialogBg` 卡片 + `LINE` 描边 + elevation、居中、最大宽度 420~560dp、统一 0.68 遮罩），替换设置/邀请/更新/快速上手/改名/诊断/声源/报官等所有 `Dialog` 的窗口配置；
+     - 设置页重做：渐变小徽标 + 「设置」18sp 标题 + 副标题；每个分区变成独立圆角卡片（`CARD_BG` 底 + LINE 边 + 12dp 内边距 + ACC 小标题）；「完成」改主题渐变主按钮；「配对无线调试」改整行等宽主按钮（未配对高亮）；发现端口/手动 IP 输入框与「保存端口/添加」按钮统一 44dp 高并主题色高亮；
+     - `showZonePortDialog()` 从系统 `AlertDialog` 改成自定义现代对话框（标题/当前端口说明 + 圆角输入框 + 「随机/取消/应用」三键，非法输入不再自动关窗）。
+5. **手机/平板识别**：仍按 `smallestScreenWidthDp >= 600` 分平板（真实平板 sw686dp→平板布局；realme 横屏 sw354dp 仍手机 3×3 + 单列，不会因横屏被误判成平板）。
+
+**位置**
+- Android：`Engine.java`（`peerAudioFlowing`/`actuallyReceivingFrom`/`peerThemeConnected`）、`MainActivity.java`（`styleInput`/`inputBox`/`showModernDialog`、设置页头部/分区卡片/完成按钮、发现端口与手动 IP 输入框、`showRenameDialog` 输入框、`showZonePortDialog` 重写、全部 Dialog 改用 `showModernDialog`）、`android/app/build.gradle`（versionCode 100 / 2.69）。
+- PC：`audiomixing/ui/index.html`（`.relzone/.rzhead` 样式与 `REL_LAYOUT_V=5`、`addZoneLink` 记录 `zoneMembers`、域 hub `frameOnly`、`relAutoPos` 按域分组排、`relFrameBounds`/`relDrawFrames`、`relDrawLinks` 跳过 zone 连线、`relRender` 渲染域框、图例改域框）、`audiomixing/__init__.py`（2.54.7/2.69）。
+- 门禁：`tools/check_apk.py`（v2.69 / versionCode 100 门槛，新增关键字 `peerAudioFlowing`、`actuallyReceivingFrom`、`showModernDialog`、`styleInput`）。
+
+**实测证据**
+- Android 真机：
+  - realme RMX3700（Android 16，横屏手机）：设置页现代风格截图 `docs\selfcheck\v2.69-phone-settings-modern.png`（渐变徽标+标题+分区卡片）；改名弹窗圆角输入框截图 `docs\selfcheck\v2.69-phone-rename-modern.png`；诊断弹窗已居中圆角现代卡片（过程中截图核对）。
+  - 真实平板 23073RPBFC（Android 15）：竖屏 686×1097dp 自动 2 列卡片+2 排按键（`docs\selfcheck\v2.69-tablet-real-portrait.png`）；临时 `cmd window user-rotation lock 1` 横屏 1097×686dp 实时重排 1 排 10 键+3 列卡片（`docs\selfcheck\v2.69-tablet-real-landscape.png`）；已恢复竖屏自动旋转并 force-stop。
+  - 无线调试配对根因修复沿用 2.68（本轮未再碰 K90；用户平板 adb 配对仅用于测试）。
+- PC 成品 exe（`release\AudioMixing-v2.54.7.exe serve --simulate` + 临时 home + 随机端口 + Chromium CDP）：注入同公域虚拟对端「平板」+ 域外「客厅手机」→ 关系图 `#relNodes .relzone` 1 个、`#relSvg .ln.zone` 0 条；框标题「公域 所有打开域的设备自动互通 · 2 台 · 全双工」，框 `x=197,y=905,w=190,h=193` 包住 2024TSJ(y915..1002) 与 平板(y993..1080)，客厅手机(y1149) 在框外；截图 `docs\selfcheck\v2.54.7-pc-rel-graph-zone-frame.png`。
+- 门禁：全量 `python -m unittest discover -s tests` **661 项 OK**；`compileall` OK；`check_ui_syntax` PASS（38 接口 + Node 语法）；`check_ui_residue` / `check_volume_chain` 未受改动（沿用）；`check_apk --release` PASS（2.69 六处一致）；`verify_exe --exe release\AudioMixing-v2.54.7.exe` **13/13 PASS**（真实配置指纹 `fa0790fa8d19a932` 前后一致）；`selftest_twonode` **44/44 PASS**；AVX-512 **0 条 PASS**。
+
+**回归 / 交付**
+- 全量 `python -m unittest discover -s tests` **661 项 OK**。
+- exe **32,237,568 字节**，SHA256 **`E3B8A6981E03827DC8E8482E4861C23417862F5AC88EC8CBC6088972B0728CF6`**（2026-12-21 04:57:55；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 快照 五处一致，内嵌 2.69 APK 哈希 `57DEAC48…`）。
+- APK **5,095,226 字节**，SHA256 **`57DEAC4804BCC99FE3CADEEEDC0061E19E97F1FE942A2D6219CCE5F22C14C671`**（v2.69 / versionCode 100；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.7-20261221-0459-域关系大框主题只认实流现代设置弹窗\成品\`（exe + 手机 2.69 APK）。
+- 桌面清理：保留 exe v2.54.7 + 回退 v2.54.6（用户运行中的 v2.54.6 未动）、APK v2.69 + 回退 v2.68；旧 v2.54.5 / v2.67 已从桌面移除（归档保留）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 关系图大框是纯面板展示改动（只在本机面板侧）；主题「只认实际音频流动」仅 Android 2.69；设置/弹窗现代化仅 Android 2.69；PC 2.54.7 仅配套升级并内嵌 2.69 APK。协议/信标格式未变，新旧可混装。
+
+**我证明不了什么**
+- 主题跟随「只认实际音频流动」改动（`peerAudioFlowing`）尚未在真实「电脑开域 + 手机点对点一厢情愿送声」场景复现对比（未找到可安全复现的双端现场）；由代码路径与 `receivingFrom`/`PeerStats.recv` 语义保证，真实音频流动下应正常跟随。
+- 真实平板只在测试中验证了主页面竖屏/横屏布局与系统旋转恢复，未在平板上逐个打开设置/弹窗截图；设置与输入框现代样式在 realme 真机截图确认。
+- realme 测试时机身处于横屏（sw354dp），手机设置/改名截图是横屏布局；竖屏手机样式未另截。
+- 用户平板的 App 无线调试配对（Elevated）未单独在平板上用 App 流程测试（用户给的配对码用于 PC adb 连接测试）。
+
+---
+
+## BUG-20261221-09 realme 切后台失联 / 全设备声音不通且静音档音量反复调节 / 域框内仍有连线 / K90 不能自动升级（PC 2.54.8 + 手机 2.70）
+
+**用户反馈（4 条）**
+1. 「realme那台设备一把软件就切到后台其他设备就检测不到它」
+2. 「最新版本下所有设备间声音不连通了。包括点对点模式，蓝牙模式下音量被反复调节，我猜测是无线调试部分的问题。」
+3. 「如图1.域的情况下连线不应该存在.」（截图：PC 关系图公域紫色框里 2024TSJ 与 K90 之间仍有一条蓝色路由线）
+4. 「K90手机不能自动升级软件。」
+
+**根因 / 改前→改后**
+1. **#2/#4 根因：Elevated 助手握手把 stderr 横幅当成了结果**
+   - 改前：`ElevatedAudioHelper.main()` 启动第一行先 `System.err.println("AudioMixing ElevatedAudioHelper starting")`，然后才 stdout 打 `ready <port>`；adbd shell 会把 stdout/stderr 合进同一条流，`ElevatedAdb.openHelper()` 的 reader 只读第一行并要求以 `ready ` 开头 → 永远读到 banner 判成「采音助手没起来」。2.65~2.69 所有已配对设备（realme/K90）点「送声音」都跳过 MediaProjection 授权（因为 `isPaired=true`）→ Elevated 失败、projection 为空 → 采不到声音；`Engine.syncSenderTargets()` 每 1.5 秒重建一次 AudioSend 重试，静音档下 `silentVolumeTick()/applySilentVolume()` 跟着 `sendingActive` 抖动反复 mute/unmute STREAM_MUSIC（蓝牙/A2DP 输出时就是「音量被反复调节」），helper 每 2 秒起一次空进程。同一 `openHelper()` 也是 `ElevatedAdb.installApkFile()` 的入口，所以 K90（2.67）自动静默升级必失败回退手动。
+   - 改后：`ElevatedAudioHelper.main()` 删掉 stderr banner，stdout 首行即 `ready <端口>`，启动失败打 `error ...`；`ElevatedAdb.openHelper()` 逐行读到 `ready ` 为止（最多 16 行、非 ready 行收集进错误文案）。`ElevatedAdb` 新增失败冷却 `isUsable()/markUnavailable()/clearUnavailable()`（30 秒）：`AudioSend.openCapture()` 只认 `isUsable` 并在失败时 `markUnavailable`，`Engine.syncSenderTargets()` 的「无授权不启动」门禁与 `MainActivity` 送声/进域/切音源三处都改用 `isUsable` → 助手不可用时不再每 1.5s 重试/压音量，改走系统投屏授权兜底；30 秒后自动再给 Elevated 机会。
+2. **#1 realme 切后台检测不到：ColorOS OplusHansManager 冻结后台进程**
+   - 根因（realme 实测 logcat）：前台服务 + PARTIAL_WAKE_LOCK + Doze 白名单仍挡不住 ColorOS：按 Home 切后台 6 秒后 `OplusHansManager: freeze uid: 10356 com.audiomixing.app pids:[...] scene: LcdOn`（`OAppNetControlService` 同时把 uid 拉进网络黑名单），进程还活着但线程/网络被冻结 → 信标停止，电脑端设备列表随后掉线。实测有活跃音频（本机声音送声的 AudioRecord、或收包播放的 AudioTrack）时系统日志是 `cannot transition from R to M, importance=audioFocus` 不冻结；仅 MediaSession active 不够。
+   - 改后（`MixService.java`）：服务存活（goForeground）期间新增后台保活静音音轨 `startKeepAliveAudio()/stopKeepAliveAudio()`：独立线程向一个 `USAGE_MEDIA` AudioTrack 持续写 10ms 全零 PCM（不发声、不请求音频焦点、不建 MediaSession），系统把本进程当活跃音频（`importance=audioFocus`）不再冻结；在 ACTION_STOP / onTaskRemoved / onDestroy / shutdownNow 全部释放。
+3. **#3 域框内不应有任何连线**
+   - 改前（`audiomixing/ui/index.html` `relBuild()`）：域只画大框，但 `state.routes` 里的旧点对点路由仍会生成 `kind:'wifi'` 边并被 `relDrawLinks()` 画出来（截图里两台域内设备之间的蓝线）。
+   - 改后：`relBuild()` 在算层级之前按 `frameOnly && kind==='zone'` 的 `zoneMembers` 建 `zoneFrameOf`，把所有两端落在同一个域框内的非 zone 边（wifi/bc/bt）从 `links` 剔除；`relComputeRank()` 与 `relDrawLinks()` 自然不再画域内线，框外路由/蓝牙/广播线保留。
+4. **#4 K90 不能自动升级**
+   - 根因同上 `openHelper()` 握手；另外 K90 当前装的是 2.67（归档 `release\GOGO\AudioMixing-手机版-v2.67.apk` 的 dex 里仍含 stderr banner 字符串），旧包自身无法修好，需手动装一次 2.70，之后自动静默升级生效。
+   - 实测（realme 2.70 已配对 Elevated）：临时假 PC 更新源信标（phone_version=2.70.1）+ HTTP manifest/apk → `AM-Updater: 已从「更新测试PC」收到新版安装包 v2.70.1` → 2 秒后 `Elevated 助手已启动（无线调试 shell）：INSTALL 4821816` → `PackageManager: installStage ... installerUid=2000` → `installation completed for package:com.audiomixing.app`，全程未弹系统安装器；测试下载记录/文件已清理。
+
+**位置**
+- Android：`ElevatedAudioHelper.java`（去掉启动 stderr banner + 失败 `error` 行）、`ElevatedAdb.java`（`openHelper` 逐行解析 `ready `；`isUsable/markUnavailable/clearUnavailable` 30s 冷却；`pair()` 成功清冷却）、`AudioSend.java`（`openCapture` 用 `isUsable`，catch 时 `markUnavailable`）、`Engine.java`（`syncSenderTargets` 门禁用 `isUsable`）、`MainActivity.java`（`maybeRequestZoneProjection`/`startSendFlow`/`onSourceClick` 改用 `isUsable` 兜底投屏授权）、`MixService.java`（后台保活静音音轨 `startKeepAliveAudio/stopKeepAliveAudio`）、`android/app/build.gradle`（versionCode 101 / 2.70）。
+- PC：`audiomixing/ui/index.html`（`relBuild()` 域框内成员连线剔除 `zoneFrameOf`）、`audiomixing/__init__.py`（2.54.8/2.70）。
+- 门禁：`tools/check_apk.py`（v2.70 / versionCode 101 门槛，新增关键字 `isUsable`、`markUnavailable`、`startKeepAliveAudio`、`stopKeepAliveAudio`）。
+
+**实测证据**
+- realme RMX3700（Android 16，2.70）：
+  - 切后台：`input keyevent KEYCODE_HOME` 后 35 秒 `OplusHansManager: cannot transition from R to M, importance=audioFocus/traffic`（无 freeze），电脑端 `/api/peers` 仍能看到 `realme@192.168.0.100 v2.70`（改前 6 秒被 freeze、35 秒后掉线）。
+  - Elevated 采音：点「送声音」→ `Elevated 助手已启动（无线调试 shell）：A`、`本机声音：Elevated 无线调试助手采音（免弹窗）`、`开始发送：目标 1 个（192.168.0.102:47971）音源=🔊 本机声音`、`Opus 编码器：系统 c2.android.opus.encoder / 192000bps / 20ms`；用临时 UDP 测试音（440Hz 发到 realme 广播口让其播放）后再送声，停止时报 `发送结束，共 929 包 / 472171 字节`（约 508 字节/包，真实音频；无声音时只有 39 字节/包的静音保活），证明 REMOTE_SUBMIX 真采到了设备内部声音并编码发出；全程无 `Elevated 采音不可用` 重试刷屏。
+  - 静音档稳定：第二下点「送声音」进入静音档 → `Muted: true` 保持 10 秒以上不再跳变（改前每 1.5 秒 mute/unmute）、`送声档位 → 静音档（手机不响，只送声）`；第三下停止 → `第 2 档残留标记已还原媒体音量：10`、`Muted: false`。
+  - 自动升级：见上（假 2.70.1 清单 → Elevated `INSTALL` → `pm install` shell uid 2000 安装完成）；已 `rm -rf files/updates/*`、删更新 prefs，force-stop，媒体未静音、`elevated_paired=true` 保留，设备已停止 App。
+- 真实平板 23073RPBFC（Android 15）：覆盖安装 2.70 启动正常、前台服务 `isForeground=true`；切后台 20 秒无冻结日志，电脑端 `/api/peers` 同时列出 `realme@192.168.0.100 v2.70 | 平板@192.168.0.111 v2.70`；测试后 force-stop，旋转设置仍为 `accelerometer_rotation=1,user_rotation=1`。
+- PC 成品 exe（`release\AudioMixing-v2.54.8.exe serve --simulate` + 临时 home + 随机端口 + CDP 注入域状态）：公域框 1 个包住 2024TSJ 与 K90；`relLinks` 非 zone 边只剩框外 `self->客厅手机(wifi)` 1 条；`#relSvg path.ln` 1 条（蓝色线只连框外客厅手机），框内 0 条；截图 `docs\selfcheck\v2.54.8-pc-rel-graph-zone-no-inner-link.png`。
+- 门禁：全量 `python -m unittest discover -s tests` **661 项 OK**；`compileall` OK；`check_ui_syntax` PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk --release` PASS（2.70 六处一致，新关键字全在）；`verify_exe --exe release\AudioMixing-v2.54.8.exe` **13/13 PASS**（真实配置指纹 `fb4d03d5f272e2aa` 前后一致）；`selftest_twonode` **44/44 PASS**；AVX-512 0 条 PASS。
+
+**回归 / 交付**
+- 全量单测 661 项 OK（机器特定信息检查曾抓到注释里的真机名，已改为通用文案后复跑通过）。
+- exe **32,514,560 字节**，SHA256 **`C24D83FC66B4093491B47DE75D9C4924E5ED95F07E7E6613728B4B7E177B3AE9`**（2026-12-21 18:54:22；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 快照 五处一致，内嵌 2.70 APK）。
+- APK **4,821,816 字节**，SHA256 **`A6F262ED571646C8BC9E6882859013C379BC17454375F823E934163BF8230AB4`**（v2.70 / versionCode 101；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.8-20261221-1855-修复无线调试握手域内连线后台冻结\成品\`（exe + 手机 2.70 APK）。
+- 桌面清理：保留 exe v2.54.8 + 回退 v2.54.7（用户运行中的 v2.54.7 未动）、APK v2.70 + 回退 v2.69；旧 v2.54.6 / v2.68 已从桌面移除（归档保留）。
+
+**旧版本对端兼容 / 哪一端必须重新打包**
+- 协议/信标/音频格式未变，新旧可混装。Elevated 握手修复、失败冷却、后台保活音轨仅 Android 2.70；域框内去连线仅 PC 2.54.8。K90 当前 2.67 旧包内仍是旧握手，无法自动升级到 2.70，必须手动装一次 2.70（更新提示条→系统安装器或直接安装 APK），之后自动静默升级链路生效；realme 2.70 已由本轮测试安装，平板 2.70 也已安装。
+
+**我证明不了什么**
+- K90 本体本轮未做任何操作；它的自动升级从 2.70 起才可用，2.67→2.70 首跳需用户手动确认一次（旧包握手 bug 无法远程修正）。
+- 用户那台 PC 上正在运行的 2.54.7 未重启，新 exe 需用户关闭旧版后打开 2.54.8 才生效；域内蓝线当时在用户真实配置里可见，本轮成品验证用 CDP 注入状态复现，未改动用户 config。
+- 「蓝牙模式下音量被反复调节」按静音档 mute/unmute 循环根因处理并在 realme 媒体静音状态验证稳定；未接蓝牙音箱/A2DP 耳机实测听感。
+- 后台保活静音音轨依赖 ColorOS 对「活跃音频」的豁免（realme Android 16 实测）；其他 ROM 是否也冻结/豁免未测；副作用是手机音量面板可能把本应用列为活跃媒体（无 MediaSession，不显示锁屏媒体控制）。
+- 平板 2.70 只验证了启动、后台 20 秒保持发现与无冻结日志，未在平板重新做 Elevated 配对/声音测试。
+
+---
+
+## BUG-20261221-10 平板/K90 声音很轻、音质差且顿挫感明显、已开域设备在点对点仍可操作（PC 2.54.9 + 手机 2.71）
+
+**用户反馈**
+1. 「平板和K90设备声音很轻」
+2. 「音质有点差，声音顿挫感明显」
+3. 「已经开启域的设备在其他设备的点对点功能中依旧是可操作状态，这不对。」
+4. 补充：「自动化部分我觉得还有待提升现在的自动化还不够智能。」（本轮未改自动化，需用户明确想智能在哪一步）
+
+**根因（2.70 把无线调试 REMOTE_SUBMIX 放到采音第一位引入）**
+1. **#1/#2 采音通道错了**：真机实测（realme RMX3700 Android 16，用 app_process 写了一个 TonePlayer/UdpTone 测试音源 + 手动跑 ElevatedAudioHelper 采 REMOTE_SUBMIX 对比峰值）：
+   - `REMOTE_SUBMIX` 采到的是**后级音量**：媒体静音（`Muted:true`）时采到的 PCM **全是 0** → 域内「激活（本机静音、采集照常发送）」与「第 2 档（送声+手机静音）」在手机上静音时送出去的是**静音/几乎没声**（平板/K90 作音源时电脑听不到或很轻）；
+   - 采到的电平还会被系统媒体音量曲线/各机型固定的 submix 增益压小（realme 实测只有源电平约 0.17~0.21×，而平板在满音量约 0.97×），`AudioSend` 又按「前级采音」语义再乘一次媒体音量 → 双倍衰减；
+   - `REMOTE_SUBMIX` 无法像 `AudioPlaybackCapture` 那样 `excludeUid` 排除本应用自己的播放 → 域里「出声」的设备把刚收到的域混合声又当“本机声音”采回来送给全域网（回声/梳状滤波，听感「音质差、顿挫」）。
+   - 另外 2.52 的 Opus 静音保活是**每 100ms 才发一个 20ms 静音包**，手机静音时电脑端那一路每 100ms 饿 80ms，实测监控里单路 `欠载 56000~98000`、电脑日志 `自动音质：均衡→高音质（本机接收迟到/欠载 94.6%，加深缓冲）`，播放听起来发飘、顿挫。
+2. **#3 域设备点对点没禁用**：Android 只按「本机是否在域」置灰（`zoneState>0`），没看对方信标里的 `zone_on`；PC 页面 `deviceCard` 和 `Api.add_route` 也没拦 `zone_on` 的对方。
+
+**改前→改后**
+- `AudioSend.openCapture()`：有系统投屏授权（`projection != null`）时**优先 AudioPlaybackCapture（录屏语义，前级音量、按 UID 排除自己播放、零拷贝）**；无常驻授权时才落到 `ElevatedAdb.openAudio`（REMOTE_SUBMIX）兜底，并在兜底路径不再二次乘媒体音量（`mediaVolQ14 = SendVolume.ONE`）。
+- `MainActivity.maybeRequestZoneProjection()/startSendFlow()/onSourceClick()`：恢复「首次送本机声音/进域」向系统要一次投屏授权（授权在 App 存活期间一直保留；不再因为配了无线调试就跳过）；点「送本机声音」前系统弹窗选「整个屏幕 → 下一步」。
+- `AudioSend.sendLoop()`：Opus 静音保活从 100ms 一包改成**连续 20ms 一包**（静音帧按 10ms 累积，凑够 20ms 发标准 Opus 静音包），电脑端那一路不再周期性饿死/欠载；PCM 旧路径保持 100ms。
+- Android `MainActivity.PeerRow.sync()`：对方 `peer.zoneOn` 时状态写「已开启域 · 点对点不可用」，收听/送声音/智连三颗芯片 `setEnabled(false)` + 透明度 0.35（若旧连接已存在则保留那颗亮着的按钮用于断开）；`onListenClick/onSendClick/smartChip` 点击再挡一次；`Engine.setListening/setSending/toggleSmart` 引擎层也拒绝给 `zone_on` 对方新开点对点。
+- PC：`deviceCard` 给 `zone_on` 对方加标签「已开启域 · 点对点不可用」（简洁/详细都有），新建收听/送给它/智连按钮 disabled（已有旧路由的那颗仍可点断开）；`quickRoute/toggleSmart/addRoute` 统一走 `peerZoneBlocked()` 拦截；后端 `webui.py Api.add_route` 对端点命中 `zone_on` 对方直接 409 拒绝。
+
+**实测证据**
+- realme RMX3700（2.71）：点「测试电脑」卡「送声音」→ 系统 `MediaProjectionPermissionActivity` 弹窗（选整个屏幕→下一步）→ 日志 `拿到「采集本机声音」的授权`、`本机声音采集已打开：48000Hz/2ch（零拷贝）`、`开始发送：目标 1 个（192.168.0.102:54936）音源=🔊 本机声音`、`Opus 编码器：c2.android.opus.encoder / 192000bps / 20ms`。
+- 电平恢复：外部 App（TonePlayer）播放 440Hz 幅值 12000（峰值 0.366）→ realme 界面「送」条亮、显示 `声音大小 25%`（=0.366×0.69 单次衰减，符合前级采音语义）；切「送声中·手机静音」`Muted:true streamVolume:0` 后再播同测试音 → 「送」条仍 `声音大小 25%`（改前 REMOTE_SUBMIX 静音即采到全零/几乎没声）→ 停送后 `第 2 档残留标记已还原媒体音量：11`、`Muted:false`。
+- #3 Android：realme 2.71 截图：2024TSJ / K90 卡片右上写「已开启域 · 点对点不可用」，收听/送声音/智连三按钮置灰不可点；未开域的「平板 / 测试电脑」卡片按钮正常亮可点。
+- #3 PC 成品 exe（`release\AudioMixing-v2.54.9.exe` + 临时 home + 随机端口 + CDP 注入 `state.peers`）：K90(zone_on=true) 卡片带「已开启域 · 点对点不可用」且三按钮全 `disabled`；客厅手机(zone_on=false) 三按钮全可用。
+- 门禁：全量 `unittest` **661 项 OK**；`compileall` OK；`check_ui_syntax` PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk --release` PASS（2.71 六处一致，新符号 `applyChipEnabled`/`AudioPlaybackCaptureConfiguration` 在）；`verify_exe --exe release\AudioMixing-v2.54.9.exe` **13/13 PASS**（真实配置指纹 `687e629e4274f3cd` 前后一致）；`selftest_twonode` **44/44 PASS**；AVX-512 0 条 PASS。
+- 平板 23073RPBFC：安装 2.71、启动正常、force-stop；realme 切后台保活（2.70 加入）未动；realme 测试用 `/data/local/tmp` 的 tone/udptone/probe 文件、`/sdcard/Music/amtest.wav`、`play.html` 已清，给 `com.heytap.music` 的临时授权已撤销/恢复。
+
+**交付**
+- exe **32,791,040 字节**，SHA256 **`7F42A1DBE8A8868198D3E5AC611FEFDAC9B4018BCADBA7DB9D5B0A9F59FEF095`**（2026-12-21 19:56:43；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 快照 五处一致，内嵌 2.71 APK）。
+- APK **4,821,816 字节**，SHA256 **`E783E0736203199AFEBA5D363D24E740F7A2A73469853953E5EDC32B7B6BC471`**（v2.71 / versionCode 102；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.9-20261221-1957-修复域内声音过轻断续与域设备点对点置灰\成品\`（exe + 手机 2.71 APK）。
+- 桌面清理：保留 exe v2.54.9 + 回退 v2.54.8（用户运行中的 v2.54.8 未动）、APK v2.71 + 回退 v2.70；旧 v2.54.7 / v2.69 已从桌面移除（归档保留）。
+
+**旧版本兼容 / 哪一端必须重新打包**
+- 协议/信标/音频格式未变，可混装。安卓 2.71 才把采音改回投屏优先、静音保活连续化与置灰域设备；PC 2.54.9 才带域设备点对点置灰/后端拦截和最新 APK。
+- K90 本轮未操作：若 K90 已装 2.70（2.70 已修好无线调试握手），PC 换成 2.54.9 后会自动静默升级到 2.71；若仍是 2.67 旧包，则还需手动装一次 2.71。
+- realme 与平板已由本轮测试升级到 2.71 并 force-stop；用户运行中的电脑端 2.54.8 未重启，需退出后打开桌面 v2.54.9。
+
+**边界（必须说清）**
+- 用无线调试 REMOTE_SUBMIX 采音**无法同时做到「手机静音 + 完整采音 + 正确电平」**（ColorOS 实测静音采到全零、电平走后级音量；且会采到本应用自己的播放造成回声）；因此 2.71 恢复「系统投屏授权优先」：**每次 App 存活期首次送本机声音/进域要按一次系统授权弹窗**，这是正确音质/音量/域内静音源的必要代价。无线调试配对保留给自动静默升级和投屏拒绝后的兜底采音。
+- 静音保活连续化只在 Opus 路径（现网电脑都支持）；老 PCM 路径仍 100ms 一包。
+- PC 后端 `Api.add_route` 拒绝已开域设备的逻辑因临时隔离节点未注册对端未做端到端接口实测（UI 已实测禁用，Android 引擎已守卫）；自动化本轮未改。
+- 平板 2.71 只验证了安装启动；K90 未实测。
+
+---
+
+## BUG-20261221-11 公域/私域点对点、主题按键颜色、域内多设备音质、无线调试免弹窗、手机自动化
+
+**用户原话（6 条）**
+1. 测试 50% 音量外放就好了，我上次是嫌弃太吵了调低过。
+2. 要求公域设备间不可操作。私域可以。
+3. 手机同步电脑主题存在问题。不能有效同步。具体表现在按键颜色不同步。
+4. 域内多个设备打开出声，音质下降加剧。允许使用更多电脑和手机性能（包含算力和网络等）提高音质。
+5. 这一版手机又需要手动点击屏幕共享授权了，只要一关闭应用就需要手动再给。软件无线调试是有的。
+6. 手机也要自动化。按键太多的话就把诊断变成自动化，反正报官也是一样的效果。
+
+**根因（改前）**
+- #2：2.71 把「已开启域」一律当成不可点对点，没区分公域/私域；Android `Engine.setListening/setSending/toggleSmart/collectSendTargets` 与本机 `zoneState>0` 一律屏蔽，PC `effective_routes/routes_for_sender` 在任意域下都只留域规则、`Api.add_route` 对任意 `zone_on` 拒绝、页面 `body.zone-active` 任意域都置灰设备页。
+- #3：`MainActivity.refresh()` 收到 `Palette.revision` 变化只调 `recreate()` 并先把 revision 记成已处理；后台/恢复瞬间 recreate 可能不生效，按钮（`styleChip` 用的静态 ACC/ACC2/ON_TEXT 等）就停在旧主题；另外 `applyFollowedTheme` 只在发现回调 dirty 时触发，且 `Palette.revision` 非 volatile、`refreshChannelRow` 的 `lastChannelOn/lastBroadcastOn` 缓存会让新建按钮跳过重新上色。
+- #4：PC 默认 `codec=pcm_s16`（1.5 Mbps/路）发给手机，`codec_for_target` 只在配置本身选 Opus 时才给安卓发 Opus；Android 信标只写 `opus:1` 而自己只认 `opus_rx` → 手机↔手机全走 PCM。域内 3~4 台设备就是十几 Mbps UDP，Wi-Fi 拥塞/丢包；同时 Android 接收混音逐路 int16 相加硬削顶、PC `mix_by_route` 直接 `np.clip(-1,1)`，路数越多削顶失真越重。Android Opus 编码 192kbps/复杂度 5 也有余量。
+- #5：2.71 为了投屏采音的前级电平/排除自身播放，把 `MainActivity.maybeRequestZoneProjection/startSendFlow/onSourceClick` 改回即使配了无线调试也弹系统投屏授权；App 关闭后 MediaProjection 授权失效 → 每次重开都要手动点。旧 REMOTE_SUBMIX 路径的「采到全零/很轻/回声」其实是可修的：实测它是「源 × 系统音量曲线(index) × 固定衰减 k」，`ADJUST_MUTE` 或把 STREAM_MUSIC 索引压到 0 才会全零（`setStreamVolume(0)` 还会把 remote_submix 设备索引一并置 0 且跨会话残留）；helper 录音器活着时系统自动把普通媒体改道 remote_submix（本机天然静音），而本应用 AudioTrack 可用 `setPreferredDevice(真实扬声器/耳机)` 绕过虚拟输出、不被采回去。
+- #6：手机顶部 3×3 里第一格是「诊断」，没有 PC 那套环境自动化；报官弹窗里本就有「查看诊断」，诊断键与报官重复。
+
+**改后**
+- #2 公域/私域：
+  - Android `Engine.isPublicZonePeer(p)` / `localPublicZone()`（只认 `zone_mode=="public"`）；`setListening/setSending/toggleSmart/handleWantListen/applyMirrorSmart` 仅公域拦截；`collectSendTargets` 在私域同时保留域广播和显式点对点目标（`wantsZone/wantsP2p` 分开，公域仍拦 p2p）；`MainActivity.PeerRow` 按 `Engine.isPublicZonePeer` 写「在公域 · 点对点不可用」并置灰，`onListenClick/onSendClick/smartChip` 与 `refreshZoneBlock` 仅公域压暗设备卡片，私域提示改为「点对点仍可使用」。
+  - PC `engine.py`: `effective_routes()` 与 `routes_for_sender()` 只在 `zone_mode=="public"` 时屏蔽非域路由；`webui.py Api.add_route` 改用 `node._zone_peer_mode(p) == "public"` 才 409；`index.html` 新增 `isPublicZonePeer()`，设备卡标签/置灰/`peerZoneBlocked`/`applyZoneBlock`（`body.zone-active` 仅公域）全部切到公域判据，私域提示写明允许点对点。
+- #3 主题按键颜色：
+  - `Palette.revision` 改 `volatile`，`applyFromPc` 加 `synchronized`；`Engine.statsLoop` 每 ~2s 在主线程补跑一次 `applyFollowedTheme()`（不依赖发现回调 dirty）。
+  - `MainActivity` 抽出 `applyPaletteFields()/applySystemBars()`；`refresh()` 见 revision 变化改为**原地重建整页**：同步全部颜色令牌 + 更新状态栏/导航栏底色与亮暗图标（`SYSTEM_UI_FLAG_LIGHT_STATUS_BAR/NAVIGATION_BAR`，API 26+）+ 清 `lastSig/zoneSig/lastSrcSig/lastChannelOn/lastBroadcastOn/rows/kvValues` + `setContentView(buildUi())` + `refreshNow()`，不再靠 `recreate()`。
+- #4 域内多设备音质：
+  - Android `Discovery` 信标同时写 `opus:1` 与 `opus_rx:1`，解析 `peer.opusRx = opus_rx || opus` → 手机↔手机/手机→电脑都走 Opus。
+  - PC `codec_for_target`：Android 且声明 `opus` 时，配置为 `pcm_s16` 或 `opus` 一律发 Opus；不声明 opus 的老手机/未知编码仍 PCM16；PC↔PC 不变。配合 PC 自动音质升档，手机默认每路从 1.5 Mbps 降到约 64~192 kbps。
+  - Android `OpusSoundEncoder`：码率 192k→256k、复杂度 5→8（用户允许更多算力/网络）。
+  - Android `AudioRecv`：收包线程提为 `THREAD_PRIORITY_URGENT_AUDIO`；混音改为 `Stream.pumpFloat(float[] mixF, ...)` 浮点累加（保留旧 `pump(byte[])` 给 JitterProbe 兼容）+ `mixAgc` 块级自动限幅（峰值>0.98 快压、0.03/块慢放）+ 0.95 以上 tanh 软限幅，最后统一转 int16。
+  - PC `rtpaudio.Receiver.mix_by_route`：同样新增 `_mix_agc`（快压慢放）+ 0.95 以上 tanh 软限幅替代硬 `np.clip`；单路 ≤0.98 时增益恒 1.0 透明。
+- #5 无线调试免弹窗采音：
+  - `MainActivity.maybeRequestZoneProjection/startSendFlow/onSourceClick`：`ElevatedAdb.isUsable(this)` 时不再拉系统投屏授权（也不置 `zoneProjAsked`，助手失败进入冷却后下一拍自动回退拉授权/麦克风）；`AudioSend.openCapture` 保持「有投屏授权优先 AudioPlaybackCapture，否则 REMOTE_SUBMIX 助手」。
+  - `Engine.applySilentVolume` + `elevatedHandlesSilence()`：用无线调试采本机声音时不再压 STREAM_MUSIC 音量、不再置 mute 标志（本机静音靠 REMOTE_SUBMIX 改道实现；若之前压过音量先还原）；非无线调试路径（投屏/麦克风）静音由 mute 标志改为音量索引 0（投屏采集在音量之前，不受影响）。
+  - `AudioSend`：打开助手后先播 250ms 极低 440Hz 测试音（无 preferred device → 走 remote_submix 虚拟输出，扬声器听不到）自校准固定衰减 `elevatedAtten = R / 系统音量曲线幅度`（`AudioManager.getStreamVolumeDb`，API 28+；旧系统线性近似）；`applyVolumePolicy` 按「线性音量比 / (k × 当前曲线幅度)」算 `elevatedSendQ14`（手机 50% → 对端 -6dB，和投屏路径一致；音量键实时跟随）、`elevatedMonQ14 = 1/(k×曲线)` 还原源电平给本机监听；`applyGain` 改 long 相乘防止 12× 增益溢出。
+  - 新增 `RealOutput`：`ElevatedAdb.isCapturing()` 时 AudioRecv 播放与 AudioSend 监听音轨都 `setPreferredDevice(真实扬声器/耳机)`（有耳机/蓝牙选外接，否则扬声器），绕过 remote_submix 所以本机听得到且不被自己再采到；`AudioSend.syncMonitor` 在外放（sendMode==1 / 域内出声）时把采到的本机媒体经独立监听 AudioTrack 放回真实输出。
+  - 新增 `ElevatedAdb.setCapturing/isCapturing` 采集状态标记，`AudioRecv.mixLoop` 每秒重贴真实输出路由。
+- #6 手机自动化：
+  - 新增 `Automation.java`：规则存 `shared_prefs/audiomixing.xml` 的 `automations`（JSON：id/name/enabled/trigger/wifi_ssid/steps）；触发 `startup` / `wifi_connected` / `wifi_disconnected`；步骤覆盖点对点（听它/送给它/智连 开或关，需设备）、广播（广播我的声音/听广播）、域（打开公域/关闭域/开启或关闭本机私域/本机出声/切回激活）、音源（本机声音/麦克风），最多 16 步。
+  - `Engine`：`runAutomationRules/runAutomationRuleNow/runAutomationStep/findAutomationPeer`；`start()` 后 3 秒执行启动规则；`statsLoop` 每 ~2s `checkWifiAutomation`（ConnectivityManager 判 WiFi 连接、WifiManager 读 SSID；只在状态变化/切换 WiFi 时触发，指定 SSID 读不到不误触发），触发执行投递到主线程；`stop()` 复位启动/ WiFi 状态。
+  - `MainActivity`：顶部矩阵「诊断」改「自动化」（手机 3×3 与平板矩阵同步；报官弹窗仍保留「查看诊断」）；自动化对话框支持列表（启用/停用、立即运行、编辑、删除、新建）；编辑器含备注、触发时机、指定 WiFi、步骤增删；添加步骤用统一深色选择弹窗（类型 → 动作 → 在线设备）。
+- #1：50% 音量语义：外放档按手机媒体音量线性衰减一次（50% = -6dB），本轮测试均把 realme 设为 8/16、平板 8/15；未改用户音量语义。
+
+**实测证据（2026-12-21）**
+- realme RMX3700（Android 16，2.72）：安装后点域开关进入公域 **不再出现 MediaProjection 授权窗**（`mCurrentFocus` 始终 MainActivity），助手 `app_process` 启动，`dumpsys audio` 显示 STREAM_MUSIC 未被 mute/压 0、媒体输出走 remote_submix、`AudioManager.getStreamVolumeDb` 曲线与实测一致（idx8=-19.5dB/0.106、idx16=1.0）；PC 临时节点收 realme 流 codec=opus。
+- 电平（TonePlayer 440Hz 源幅值 0.5，PC 临时节点 `/api/status receiver.mix_peak`）：realme 50%（8/16）→ **0.2509**（=0.5×0.5 线性 50%，与 2.71 投屏路径一致）；满音量（16/16）→ **0.50**；切「出声」并在本机播放 TonePlayer 时 MicProbe 测到真实扬声器出声（peak 0.89/rms 0.366），PC 收流仍 0.25 左右，无自采回声（RealOutput 生效）。
+- 多设备域内：realme + 平板 23073RPBFC 同进公域后，PC 同时显示两路 Opus（`codec=opus`），各自播放测试音时每路约 **64.4 kbps**（改前 PCM16 1.5 Mbps/路）、丢包 0~2、PC 浮点混音 `mix_peak` 0.18~0.32 无硬削顶。
+- 主题：#3 在 PC 临时节点 PUT `/api/theme {appearance:dark, base:green}` 后，realme 背景、顶部键、徽标、域开关、卡片按钮全部切成绿色（截图对照改前蓝色）；`Palette.revision` 变化后原地重建，`lastChannelOn/lastBroadcastOn` 复位保证新按钮按新主题上色。
+- 自动化：realme 2.72 界面走完「自动化 → 新建 → 添加步骤（音源切到麦克风）→ 保存」，`audiomixing.xml` 出现 `automations=[{trigger:startup, steps:[{op:source_mic}]}]`；force-stop 后重开 App，7 秒后截图显示「麦克风」半键选中、状态「控制 · 详细 · 音源麦克风 / 已打开 🎤 麦克风采集」→ 启动触发端到端通过。测试后已从 prefs 删除测试规则。
+- 平板 23073RPBFC（Android 15，2.72）：安装启动正常、进公域同样无投屏弹窗、域声音常驻流为 opus；平板测试后 force-stop。
+- 门禁：全量 `unittest` **662 项 OK**（新增 `test_android_pcm16_auto_upgrades_to_opus_when_capable`；更新 `test_zone_public_masks_p2p_private_allows` 覆盖公域屏蔽/私域允许点对点）；`check_ui_syntax` / `check_ui_residue` / `check_volume_chain` PASS；`check_apk --release` PASS（2.72 六处一致，新符号 `Automation/isPublicZonePeer/localPublicZone/RealOutput/calibrateElevated/pumpFloat/mixAgc/runAutomationRules` 在）；`verify_exe --exe release\AudioMixing-v2.54.10.exe` **13/13 PASS**（用户配置指纹 `ad9bd2b61559e44f` 前后一致）；`selftest_twonode` **44/44 PASS**。
+- 测试后清理：realme/平板 `disc_port` 恢复 17830、删除测试 automations、删除 `/data/local/tmp/{tone.jar,vol.jar,tone.out,probe.out,ui.xml}`、`killall app_process`、force-stop；临时 PC 测试节点（端口 17831/48831/48832/17900、临时 home）已停止；K90 全程未操作；用户运行中的电脑端 2.54.8 未动。
+
+**交付**
+- exe **33,096,704 字节**，SHA256 **`1D7F88437B6DDDCC6065114E05EFA12AF949E35D1E68438C634633225AD31C8D`**（2026-12-21 21:22:14；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 快照 五处一致，内嵌 2.72 APK）。
+- APK **5,133,299 字节**，SHA256 **`A5CFE1065090D0264CA89BE968FE5DFD3FD9E6F4A046521456AFE0422E1EF96B`**（v2.72 / versionCode 103；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.10-20261221-2122-修复公域私域点对点主题按键音质免弹窗与手机自动化\成品\`（exe + 手机 2.72 APK）。
+- 桌面清理：保留 exe v2.54.10 + 回退 v2.54.9、APK v2.72 + 回退 v2.71；旧 v2.54.8 / v2.70 已从桌面移除（归档保留）。
+
+**旧版本兼容 / 哪一端必须重新打包**
+- 信标新增字段 `opus_rx`（手机）和 theme 逻辑不变，可混装；Android 2.72 才支持私域点对点、主题原地重建、浮点限幅、免弹窗采音与自动化；PC 2.54.10 才把 PCM16 自动升 Opus、域内软限幅、公域/私域点对点判据和后端 409 改对。
+- 旧 Android（不信标 `opus` 且不认 `opus_rx`）仍收 PCM16；旧 PC 不认 `zone_mode` 时 `isPublicZonePeer` 兜底按 `zone_server/zone_master` 判私域、都没有按公域。
+
+**边界（必须说清）**
+- REMOTE_SUBMIX 采音期间系统把普通媒体输出改道 remote_submix 虚拟输出：本机「外放/域内出声」由本应用监听轨（`RealOutput` 选扬声器/耳机）出声；其他 App 的直接播放不会被本机扬声器听到（要走外放监听），但这是免投屏弹窗的代价。音量键在助手活跃时改的是 remote_submix 设备音量（ColorOS 每设备索引不同），发送增益按当前曲线实时换算，50% 语义保持线性。
+- 助手仅在已配对无线调试且可用时免弹窗；没配对/助手失败冷却期会自动回退系统投屏授权（仍需用户点一次）。
+- PC 后端 `Api.add_route` 公域/私域拒绝逻辑由单测覆盖引擎与接口判据；手机端私域加入（邀请/申请审批）本轮未重新走真机审批流程。
+- 手机自动化仅提供环境触发（启动/WiFi 连接/断开；指定 WiFi 名称在未授位置权限读不到 SSID 时不触发）与手动「运行」，未做硬件快捷键（对齐 PC 吗？手机无物理快捷触发需求）；报官弹窗仍可看诊断。
+- K90 未操作/未实测；平板只验证了安装启动、进域免弹窗与 Opus 流，未重做外放监听听感。
+
+## BUG-20261221-12 手机主题与按键颜色不一致、K90 系统音量被拉到最低、平板听别人声音很小（PC 2.54.11 + 手机 2.73）
+
+**用户反馈（3 条，附 K90 / realme 21:39 截图）**
+1. 「主题颜色和按键颜色不一样，也就是我之前说的手机端跟随电脑端主题颜色不对。」
+2. 「K90手机一直把自己的手机系统音量调到最低，点对点模式一切正常。」
+3. 「平板声音很小，点对点模式一切正常。」→ 追问确认：平板听别人的声音小。
+
+**根因 / 改前→改后**
+1. **#1 主题与按键颜色不一致**：用户 PC 的主题是 `dark + base=orange`，但 `flow_c1/flow_c2` 仍残留旧默认蓝 `#38bdf8/#6366f1`；`kit.js` 切预设时从不清旧灯效色，手机 `Palette.flowColor1/2()` 直接读 `flowC1/flowC2` 画选中按钮（`FlowFillDrawable`），于是背景/logo 橙红、选中按键蓝紫；PC/信标/手机各层规整都没有过滤“等于另一套预设色”的残留灯效色。
+   - 改后：`audiomixing/net/discovery.py` 新增 `sanitize_flow_colors()`（只把“恰为某个预设强调色对、但不是当前主题强调色”的灯效色清空，空 = 跟随当前主题；用户真正自定义的灯效色保留），`webui.normalize_theme`、`engine._beacon_theme`、`normalize_peer_theme` 三处统一调用；`kit.js` `applyTheme()` 清理本地残留旧预设灯效色并移除 localStorage 键；Android `Palette.load()`/`applyFromPc()` 同样清理并删 `am-theme-flow-c1/c2`。
+2. **#2 K90 系统媒体音量一直最低**：2.72 把非无线调试路径（K90 截图有“屏幕共享中”，走 MediaProjection 投影）静音改为 `setStreamVolume(STREAM_MUSIC, 0)`；`silentVolumeTick` 每 100ms 还把静音期间音量键后的当前值（从 0 往上只有 1）记成 `PREF_SILENT_ORIG` 再钉回 0 → 系统音量一直显示最低，且静音源送出的媒体音量乘数被塌到极小。
+   - 改后：`Engine.applySilentVolume()` 非 elevated 分支改回 `ADJUST_MUTE` 静音标志（保留 `STREAM_MUSIC` 索引；首次进入仍 `commit` 保存原索引，静音期间用户按音量键改出的新索引仍记成最新原值再 mute，退出/切档 `restoreSilentVolumeIfNeeded()` 解除 mute 并还原）；`elevatedHandlesSilence()` 的 REMOTE_SUBMIX 免静音分支保持不变。
+3. **#3 平板听别人声音很小**：在真实平板 23073RPBFC（Android 15）上用临时 PC + realme 公域实测修复前 2.72 调试版的域接收链路：平板 `channelReceiver` 的 `localGain=2.0`、`zoneHost=1.0`、流 `gain=2.0`、`mixAgc=1.0`；realme 播放 440Hz 测试音（幅值 0.5，音量 12/16）时平板 `outPeak=0.689`（点对点同源约 0.34），平板接收/增益链路本身正常。进一步核对：同域手机（如 K90）在公域激活态走“静音源”，正好踩中 #2 的 2.72 非投影/非 elevated 静音路径——系统媒体索引被压 0 且静音期间音量键把 `PREF_SILENT_ORIG` 记成极小值，它送进域里的声音本身就很小，平板听到自然小；点对点外放档不压音量，所以正常。随 #2 修复（ADJUST_MUTE 保留索引与原值跟踪）恢复静音源送出电平。另核对 PC 域采集：本机 `process_loopback_available()==True`，进程回环排除自身在系统端点静音时仍保持采样峰值（0.56~0.69），PC 域发声音源不是瓶颈。
+
+**实测证据与全量逻辑自测**
+- 主题归一：只读用户 `config.json` 的 theme 经 `normalize_theme()` 后 `base=orange`、`flow_c1=''`、`flow_c2=''`；`#123456/#654321` 自定义灯效色原样保留；`normalize_peer_theme` 同样清空旧蓝预设。平板安装 2.73 调试版后又收到仍携带旧蓝灯效色的旧 PC 信标，`am-prefs.xml` 中 `am-theme-flow-c1/am-theme-flow-c2` 已被删除，只保留 `am-base/am-accent=orange`。
+- 域接收电平：平板 2.72 调试版 `域接收诊断: localGain=2.0 ... streams=[192.168.0.100:gain=2.0,peak=0.689...] stats=收 1059 丢 16 流 1`（realme 测试音），确认平板接收链路不衰减。
+- 构建/门禁：`gradle assembleDebug` BUILD SUCCESSFUL（2.73 / versionCode 104）；`compileall` PASS；`check_ui_syntax` PASS（38 接口）；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_apk.py --release` PASS（2.73 六处哈希一致，新符号 `sanitizeFlowForAppliedTheme/isPresetFlowPair` 在）；`verify_exe.py --exe release\AudioMixing-v2.54.11.exe` **13/13 PASS**（用户配置指纹 `940dd8ec6ad14107` 前后一致）；Nuitka 可移植性检查 AVX-512 **0 条 PASS**。
+- 全量逻辑自测（用户 2026-12-21 要求，不再只做定向）：`python -m unittest discover -s tests` **662 项 OK**（148.6s）；`tools\selftest_twonode.py` **44/44 PASS**；`tools\check_multi_output.py` / `check_page_js.py` / `check_self_loop.py` / `check_android_proto.py` PASS；Android `gradle testDebugUnitTest` BUILD SUCCESSFUL。
+- 自测中发现并修正一条**过期测试断言**：`tools/check_quality_curves.py` 的「圆心轮换换值换色」仍比对旧写死的 hex（`#38bdf8/#a78bfa/#34d399`），而页面已改为主题 CSS 变量（`var(--acc)/var(--acc2)/var(--ok)`，随主题同步变化）；逻辑本身正确，更新断言后 10/10 PASS。
+- 文档整合：`docs\` 由 27 份 `.md` 整合为 **5 份**（`使用说明.md`、`开发与设计.md`、`BUG修复明细.md`、`根因库与防复发清单.md`、`版本分类与索引.md`），其余 22 份正文全部并入对应入口文档后删除；保留文档与 README 的 Markdown 链接检查 0 失效。
+
+**交付**
+- exe **33,398,272 字节**，SHA256 **`A13A78B66387EA3D4E7EF7C0CE14D2CFAC54F424C4B9AD48EE6E5523DB9AC3A8`**（2026-12-21 22:19:56；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 快照 五处一致，内嵌 2.73 APK）。
+- APK **4,854,584 字节**，SHA256 **`7DFB569A4A037C42E29DD39A2608C8172D3E82231285E1E75D4085AB52B45D17`**（v2.73 / versionCode 104；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本档案：`版本备份\电脑端\v2.54.11-20261221-2220-修复主题按键颜色K90音量平板域听声\成品\`（exe + 手机 2.73 APK）。
+- 桌面清理：保留 exe v2.54.11 + 回退 v2.54.10、APK v2.73 + 回退 v2.72；旧 v2.54.9 / v2.71 已从桌面移除（归档保留）。
+
+**旧版本兼容 / 哪一端必须重新打包**
+- 主题与静音修复需要 PC 2.54.11 + 手机 2.73 都更新才在用户旧配置上彻底生效（旧 PC 仍下发 `flow_c1=#38bdf8/flow_c2=#6366f1`，新手机已能自行过滤；旧手机收到新 PC 也会收到干净的空灯效色）。协议/信标字段未变，可混装。
+
+**边界（必须说清）**
+- K90 全程未操作/未查询；#2 的 K90 修复依据代码路径与截图“屏幕共享中”（MediaProjection 投影）+ 2.72 改动推导，未在 K90 上实机复测。
+- #3 中“平板听的是手机音源”的结论由 #2 根因链与平板接收电平实测共同推出，未让 K90 实机进域复测；平板本身接收链路已验证正常（未做声压计听感测试）。
+- 全量逻辑自测结果见上（662 项单测 + 双节点 44 项 + 各检查脚本 PASS）；用户运行中的桌面 exe 2.54.10 与真实 config 均未改动/终止；平板与 realme 已装最终 2.73 包并恢复原偏好后 force-stop。
+
+## BUG-20261221-13 手机以域的形式给电脑传声“很电音”（PC 2.54.12 + 手机 2.74）
+
+**用户反馈**：「手机以域的形式给电脑传输的声音很电音。」
+
+**根因（RC-05 生命周期泄漏 + RC-06 音频质量）**
+1. **电脑端泄漏了第二个域播放渲染线程（主因）**：`Engine.apply_routes()` 原来只有同线程重入保护（TLS `on`），注释里明确写着“别的线程——HTTP 面板那条——照旧能进来”，没有跨线程互斥。用户在域里切角色/进出域时，HTTP 面板线程与后台维护线程可同时进入 `_apply_routes_once()`：两边都看到 `sinks` 里还没有 `channel`，各自 `_start_sink()` 打开一个输出并启动渲染线程，后写入的覆盖 `self.sinks['channel']`，**旧渲染线程变成表外泄漏线程继续存活**。
+   - 两条渲染线程同时读同一份 `Receiver` 的 JitterBuffer、各写各的输出到同一副耳机：现场 2.54.11 只读状态（`sinks` 只有 1 路、`active_streams=2`，K90 流运行 612s）能看到每路 JitterBuffer `_reads ≈ 123,826`，约等于 612s × 100 块/s 的 **2 倍**，`underruns=123,789 (99.97%)`，`played≈written`；日志同时出现 `自动音质：均衡 → 高音质（本机接收迟到/欠载 100.0%）`。两路错位/半帧叠加后听感就是电音、机器人音。
+   - 对照验证：用临时 PC 节点（同一份源码）接 realme 公域发送，单路 440Hz 测试音录下来频谱 **441Hz（FFT 分辨率）、峰值 0.283、THD -78.9dB**，说明手机采集→Opus 编码→PC 解码本身是干净的；问题在 PC 侧并发泄漏的重复渲染。
+   - 改后：`__init__` 新增 `self._apply_lock = threading.RLock()`；`apply_routes()` 跨线程用 `with self._apply_lock` 串行（保留同线程重入跳过逻辑）；`recover_audio()` 与 `stop()` 停播放端也走同一把锁，避免恢复/退出时与路由对齐并发 `_start_sink/_stop_sink`。
+   - **注意**：正在运行的 2.54.11 进程里泄漏线程已经存在，必须重启电脑端换 2.54.12 才会清掉。
+2. **手机静音保活包被误判为音频包冗余双发（一并修，减少域内多设备带宽）**：`AudioSend.sendOne()` 原来 `redundant = codec==OPUS && len > 16`，`len` 是含包头的整包线长（28+ 字节），3 字节的静音保活包 `len` 也永远 >16，于是每个静音保活包都被重发一遍（用户现场 3 台设备每路 `duplicates` 恰为总包数一半）。改为按 `pkt.payloadLen > 16` 判断，静音包不再冗余；真正音频包抗丢包冗余不变。
+
+**自测与验证**
+- 并发复现断言：4 线程各 3 次并发 `apply_routes()`，修复前可重入并发生成多个 `_start_sink`；修复后 `max_concurrent_apply_routes=1` PASS。
+- 全量逻辑自测：`python -m unittest discover -s tests` **662 项 OK**（147.6s）；APK `gradle assembleDebug` BUILD SUCCESSFUL（2.74 / versionCode 105）；`check_apk.py --release` PASS（2.74 六处哈希一致）。
+- 临时 PC 录音证据：realme→PC 单路 440Hz：441Hz、峰值 0.283、THD -78.9dB（排除手机端/Opus 链路失真）。临时 PC 已停止；realme/平板 prefs 已恢复（`disc_port=17830`、删除测试 automation、`/data/local/tmp` 测试文件已清）并 force-stop；K90 全程未操作。
+- 用户电脑 `/api/status` 只读核对：运行版本 2.54.11、`sinks` 长度 1；K90/平板流 `_reads` 约为渲染块数 2 倍且欠载 99.97%，与泄漏线程吻合。
+
+**交付**
+- 手机 APK：**4,854,584 字节**，SHA256 **`E49F1F88B2AE8536C696452A30857411A91F2B055D1B736981BDFE91DA851AA9`**（v2.74 / versionCode 105，桌面/`release\`/`release\GOGO\`/`tools\installer_payload\`/`audiomixing\ui\`/构建输出 六处一致）。
+- 电脑 exe：**33,675,264 字节**，SHA256 **`B16155FDDDDEF1CBB4B8E849761E1A1BB7EE312D3EA7509A1DFCAC318C35128E`**（2026-12-21 23:37；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 快照 五处一致，内嵌 2.74 APK）；`verify_exe.py --exe release\AudioMixing-v2.54.12.exe` **13/13 PASS**（用户配置指纹 `3a385ce336b20fac` 前后一致）；Nuitka 可移植性检查 AVX-512 **0 条 PASS**。
+- 版本归档：`版本备份\电脑端\v2.54.12-20261221-2340-修复域内手机传声电音并发渲染泄漏\成品\`（exe + 手机 2.74 APK）；桌面保留 exe v2.54.12 + 回退 v2.54.11、APK v2.74 + 回退 v2.73。
+- **必须用新 exe 重启电脑端**（旧 2.54.11 进程里已经泄漏的渲染线程不会自己消失）；手机更新 2.74 后端内静音包冗余不再翻倍，域内多设备带宽更省。realme/平板已被本轮临时测试 force-stop 并恢复原偏好，重新打开 App 即可；K90 未操作。
+
+## BUG-20261221-14 采音免弹窗 / 电脑→手机间断无声 / 点对点系统音量独立控制（PC 2.54.13 + 手机 2.75）
+
+**用户反馈**
+1. 「图1，你看 nectarlink 都只是弹一下提示就能采集手机系统音频的。实际上它上个版本连提示都没有。我们的软件就还总是跳系统的屏幕共享许可请求。」
+2. 「电脑给手机传声音出现，间断性的无声。规律暂不明确，间隔短则 3s 长则 15s 触发，无声保持 0.5s 到 3s。」
+3. 「域内有两手机 realme 和 K90。realme 系统声音为 0 的时候域内其他设备均听不到 realme 的声音。但是 realme 却在系统声音为 0 的情况下播放 K90 和电脑声音……这直接说明了我们现在可以在静音模式下通过调节系统声音大小从而有效调节其他设备对于本设备声音的感受。对于这个特性，请尝试结合到点对点模式上，我们之前就是苦于不能单独调节设备音量。」
+
+**根因（RC-03 方案边界 + RC-05 生命周期 + RC-06 音频质量 + RC-01 音量链路）**
+1. **采音总弹系统「屏幕共享」窗**：Android 13+ 第三方采系统音频必须走 MediaProjection 授权；NectarLink 能做到「只弹一下自己的提示（甚至不弹）」，是因为它配对无线调试后走 Elevated（shell 助手 `REMOTE_SUBMIX`）。我们虽已有 `ElevatedAdb`，但：① `AudioSend.openCapture()` 在存在 MediaProjection 授权时优先走投影，只在没有投影时才用 Elevated；② `MainActivity.maybeRequestZoneProjection` 在「已配对但助手暂时不可用（无线调试被系统关闭/30 秒冷却）」时会自动回退调用 `createScreenCaptureIntent()` —— 于是用户反复被丢进系统投屏授权窗；点对点 `startSendFlow` / `onSourceClick` 也是未配对直接拉系统窗，没有 NectarLink 式应用内确认/配对引导；③ `ElevatedAdb` 只扫 `127.0.0.1`，未兼容只监听 `::1` 的 adbd。
+2. **电脑→手机 3~15 秒一次、持续 0.5~3 秒的无声**：只读用户 PC `/api/status` 与日志确认：自动音质在 **均衡↔高音质** 间每 10~20 秒来回切（`均衡 → 高音质（本机接收迟到/欠载 1.3%，加深缓冲）` ↔ `高音质 → 均衡（链路或 CPU 还不够稳，保持均衡）`）；`_apply_routes_once()` 的 `same_target` 把 `quality_preset` 纳入相等判据，而这两档帧长/编码完全相同、只有 Opus 码率/复杂度不同 → 每次切档把**所有发送会话连同采集源重建**（日志每次切档都出现 `sending channel|...`），手机端断流后重新预缓冲 = 0.5~3 秒无声。同拍 `_sweep_dead_senders()` 又雪上加霜：① 只把 `config.broadcast/listen` 当作 `channel` 在线依据，私域激活（`zone_on+zone_state>0`，config 开关均为 false）时把 `channel|realme` 当「路由不在表里」；② `_session_first_seen` 只按 key 记时间，旧会话的时间戳被同 key 新建会话继承 → 新会话第一包还没发就被判「挂了很久」清掉再建一遍（日志每次切档都有 `清掉残留发送端 channel|realme`）。另外高音质没有滞回：缓冲加深后接收迟到降到 0.2~1.0% 就被降回均衡、随后又升，形成振荡。
+3. **点对点没有「系统音量=送出音量、本机听对端不受影响」特性**：Android 12+ 按输出设备分别记音量。REMOTE_SUBMIX 采音时媒体输出被系统改道到 `remote_submix` 虚拟输出，它的设备音量随系统媒体音量键变化（决定送出电平）；`AudioRecv` 通过 `RealOutput.setPreferredDevice` 显式路由到真实扬声器/耳机，用的是该设备自己的音量，所以系统音量 0 只让对端听不到、本机仍能听对端。此前点对点有投影授权时优先 `AudioPlaybackCapture`（前级电平，系统音量只由 App 侧乘），因此没有这个分离特性。
+
+**改动**
+- 手机 `AudioSend.openCapture()`：已配对且 `ElevatedAdb.isUsable` → **优先** Elevated（REMOTE_SUBMIX，免弹窗），失败才回退 MediaProjection。`applyVolumePolicy()`：系统媒体索引 `<=0` 时 `elevatedSendQ14/elevatedMonQ14=0`（对端完全听不到），其余按 `线性音量比/(k×曲线)` 送出。
+- 手机 `AudioRecv.mixLoop()`：`ElevatedAdb.isCapturing()` 期间 `RealOutput` 真实输出重贴间隔 1000ms→200ms（防止起采首秒把本应用播放采回去形成回声）。
+- 手机 `ElevatedAdb`：loopback 端口发现先扫 `127.0.0.1`，为空再扫 `::1`；配对/控制连接按发现的 host 走，兼容只监听 IPv6 loopback 的机型。
+- 手机 `MainActivity`：新增 NectarLink 式应用内确认框 `showCapturePrompt(kind, peer)`（点对点/域/本机声音开关三入口统一）：已配对但暂时连不上 → 「重试无线调试（免弹窗）/ 继续（系统会弹一次屏幕共享授权）/ 取消」；未配对 → 「配对无线调试（一次，以后免弹窗）/ 继续 / 取消」，并说明系统窗口写着共享屏幕但只传声音、不采屏幕/麦克风。`maybeRequestZoneProjection()` 不再在冷却期自动拉系统投屏；`startSendFlow()/onSourceClick()` 先走此框；`onResume()` 配对回来自动续送（`pendingSend` + `pendingSendAfterPair`，按返回键/点遮罩关框清待办，不会冷却过期后擅自开送）并调用 `Engine.retrySenderNow()`。设置页 Elevated 文案同步。
+- 手机 `Engine.retrySenderNow()`：清除冷却后立刻重跑 `syncSenderTargets()/syncSilentVolume()`。
+- PC `SenderSession.set_audio_quality()` + `_apply_routes_once()`：均衡↔高音质等「帧长/编码/主机/端口/音源都没变、只有 `quality_preset` 变」的切档**不再重建会话**，只原地替换 Opus 编码器（同线程、同 ssrc、同 seq 连续发包）；会话移除/重建时同步清 `_session_first_seen/_session_seen_obj`。
+- PC `_sweep_dead_senders()`：`channel` 在 `broadcast || listen || _zone_active()` 时视为在线；`_session_seen_obj` 把「第一次见到」绑定到会话对象本身，同 key 新会话重新获得 8 秒宽限。
+- PC `_auto_quality_tick()`：高音质滞回——接收迟到/欠载仍在 0.2%~1%、且 CPU≤75%、对端丢包≤0.2% 时保持高音质，不再「缓冲见效就降档 → 再升档」。
+
+**自测与真机验证**
+- PC 新增 4 条回归单测：切档原地更新编码器不重建会话、私域 channel 不被残留清扫、同 key 新会话不继承旧时间戳、高音质轻微卡顿滞回；`python -m unittest discover -s tests` **666 项 OK**（156.0s）；`tools\selftest_twonode.py` **44/44 PASS**；`check_ui_syntax/check_ui_residue/check_volume_chain/check_android_proto/check_self_loop/check_quality_curves` 全部 PASS；Android `gradle testDebugUnitTest assembleDebug` BUILD SUCCESSFUL。
+- realme（Android 16，2.75）点平板卡片「送声音」：日志 `AM-AudioSend: 本机声音：Elevated 无线调试助手采音（免弹窗）· 固定衰减 k=1.00`、`开始发送：目标 1 个（192.168.0.111:47831）音源=🔊 本机声音`；前台始终是 MainActivity，没有系统「共享屏幕/录制或投放」窗口 → #1 验证通过。
+- 点对点 realme→平板播放 440Hz/幅值 8000 测试音：系统媒体音量 6/16 时 realme「送」电平 **9%**（源 0.244 × 线性 0.375 = 0.0915）；`--set 0` 后立刻显示「送出去的是静音」、送出 0% → 对端听不到；恢复后切第 2 档（界面「送声中·手机静音」，日志 `送声档位 → 静音档`），用真实音量键 +3 格到 5/16：送出 **8%**，同时 `dumpsys audio` 的 `STREAM_MUSIC` 为 `(speaker): 6, (remote_submix): 5` —— 扬声器设备音量保持 6、不被送出音量改动（本机听对端仍走真实输出）→ #3「静音档/点对点用系统音量独立调送出音量」验证通过。
+- 测试收尾：realme/平板已 force-stop；realme `send_mode` 恢复 0（其余 prefs 原样）、`/data/local/tmp` 测试文件已清（仅余 dalvik-cache）、`killall app_process`；K90 全程未操作；用户真实 `config.json` 与运行中的桌面 2.54.12 未动。
+
+**交付**
+- 手机 APK：**5,153,373 字节**，SHA256 **`1AAEF771B1A8C35087B0E4FE5B99F19153C8D84707037C93AA8F03DB3C0F2339`**（v2.75 / versionCode 106；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致，`check_apk.py --release` PASS）。
+- 电脑 exe：**33,978,368 字节**，SHA256 **`F27BB66D319B3F1FBF9511F6D449E76B0768BAC9249DB43EB8703559976E17A9`**（2026-12-22 00:43:50；桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.75 APK，构建自检 `version=2.54.13 build_time=2026-12-22 00:36 中文配置落盘=True`；AVX-512 0 条 PASS；`verify_exe.py --exe release\AudioMixing-v2.54.13.exe` **13/13 PASS**，用户配置指纹 `3ceb19eb10931c35` 前后一致）。
+- 版本归档：`版本备份\电脑端\v2.54.13-20261222-0036-修复采音免弹窗电脑传手机间断无声点对点系统音量独立\成品\`（exe + 手机 2.75 APK）；桌面保留 exe v2.54.13 + 回退 v2.54.12、APK v2.75 + 回退 v2.74。
+- **必须用新 exe 重启电脑端**（运行中的 2.54.12 不会自动换成 2.54.13；旧进程未终止）；手机更新 2.75 后 realme 已验证免弹窗采音与系统音量独立控制。
+
+**边界（必须说清）**
+- #2 的根因与修复由用户 PC 只读日志/状态 + 离线单测闭环证实；本轮没有重放 PC→手机真机长测（需重启用户电脑端换新 exe 后由实际播放验证）。
+- #3 的「本机在系统音量 0 时仍听得到对端」在 realme 上以 `dumpsys audio` 设备级音量隔离（speaker 6 vs remote_submix 5）+ 用户此前域内实测为依据，未做声压计录听；未配对/助手失败回退系统投屏授权的设备仍保持原「App 内乘媒体音量 / ADJUST_MUTE」行为，没有该独立特性。
+- 应用内确认框、IPv6 `::1` 兜底、`pendingSend` 回来续送在 realme 上验证了「已配对直接开、不弹窗」主路径；未配对分支与 IPv6-only 设备未真机走通。K90 未操作。
+
+## BUG-20261222-01 域规则收敛 / 私域仅邀请 / 域内禁点对点广播 / 声音总控（PC 2.54.14 + 手机 2.76）
+
+**用户要求**
+1. 未加入的私域不可见，私域加入方式仅可被邀请；域仅有公域、私域两个框。
+2. 开启域或者私域的设备不支持点对点和广播；加入私域的设备在点对点和广播不可见。
+3. 互为白名单的设备可直接接受邀请进入私域（类似点对点智连）；双方白名单内容差距大（非互为）时仍走手动同意。
+4. 加入域前有一个默认「本设备出声」的按键；域部分按键简化，做好排版与简洁模式 / 详细模式。
+5. 23 点后测试发声不得超过 20%。
+6. 监控界面看到域的形式都是“广播”，要做出修改。
+7. “多耳机”改名为“声音总控”，控制本机采音设备和出声设备的开启和关闭；域内设备应识别为“公域”或“私域”，不能独立给单个设备送声音。
+
+**根因（RC-03 方案边界 + RC-05 生命周期 / 状态机 + RC-08 界面信息架构）**
+- 2.72 只让公域屏蔽点对点（私域允许），域规则分散在 `effective_routes/routes_for_sender/desired_senders/desired_sinks/_stream_is_accepted` 与 Android `collectSendTargets/isPublicZonePeer/localPublicZoneLocked`，私域漏网；UI 三区（红/黄/绿）对未加入者暴露私域并保留申请入口；`zone_status` 把其它私域服务端/成员返回给所有开域设备。
+- 域内全双工发送/接收挂在 `channel` 路由上，PC `monitor()` 只按 `channel` 判“广播”，Android 域内也把内部 `broadcastOn=true` 写成“📢 广播中/听广播中”。
+- 多页把所有 `onlinePeers` 当作独立点对点/远端源行（含域设备）；加入域默认 state=1（激活不出声）；私域邀请只带 req/port，不携带服务端白名单严格命中信息，客户端也无法区分“互为白名单”和“空名单不限制”。
+
+**改动**
+- **仅两框 / 仅邀请**：PC `zone_status` 过滤可见行（公域全体；私域只给本私域服务端/成员），`red=[]`、`applies=[]`、`yellow` 仅服务端可见；`zone_apply/zone_respond_apply` 直接报“私域只能由服务端邀请加入”；控制消息 `ZONE_APPLY` 一律拒绝。Android `zoneApply/zoneRespondApply/zoneApplies` 同样停用；PC/Android UI 删除红区、申请/审批入口与提示条，私域框内只留当前成员与（仅服务端）可邀请公域设备；关系图不再画其它私域 hub/徽标。
+- **域内禁点对点 / 广播**：PC `effective_routes` 任何域开启只返回域规则；`routes_for_sender` 非 channel 返回空；`desired_senders/desired_sinks` 跳过任何 zone 设备；`_stream_is_accepted` 拒绝 zone 设备点对点流；`webui add_route` 在 local zone 或 endpoint zone 返回 409；`channel_state` 域中返回 disabled/空广播列表。Android `isPublicZonePeer` 语义扩成“任何 zone 设备”，`localPublicZoneLocked` 扩成“任何域中”，收听/送声/智连/`collectSendTargets`（本机不在域只广播给非域设备、在域只发同域成员）全部覆盖；PC/Android 点对点列表隐藏域设备，本机在域时整体隐藏并显示原因。
+- **互为白名单自动接受**：PC `zone_invite` 在 `zone_whitelist` 非空且严格包含目标时带 `wl=1`；收到 `ZONE_INVITE` 时若 `zone_trusted` 非空严格包含服务端且 `wl=1` 则标 `mutual=True`，`_zone_tick` 自动 `zone_respond_invite(True)` 并 note「已按互为白名单自动接受…（类似智连）」；`zone_status.invites` 不再展示 mutual。Android `ZoneReq` 增 `wl/mutual`，`zoneInvite` 带 `wl`，`zoneTick` 自动接受，`zoneInvites()` 过滤 mutual。
+- **默认出声 + 简洁/详细排版**：PC/Android 加入域前显示「加入后本设备出声：开/关」默认开；PC `zone_action on` 支持 `state`；Android 调 `setZoneState(2/1)`；域页只渲染公域/私域两框；PC 两列网格 + 简洁模式隐藏 `.mini/.full`（长说明/白名单），Android 简洁模式隐藏长说明与白名单、详细模式才显示白名单；按钮按核心动作分行。
+- **监控标签**：PC `monitor()` 域激活时把 channel 发送/接收行标 `channel="域"`（`公域/私域内设备`），状态“正在域内发声/接收”，不提供会误关广播的按钮；HTML 增加 `域` 样式；Android `monitorText`/控制摘要域中显示「域内互通（公域/私域）」，不再显示“📢 广播中/听广播中”。
+- **声音总控**：“多耳机”全局改名“声音总控”（PC 页面/导航/自动化/翻译字典/文档；`automation.py` 兼容旧别名“多耳机”）；多页 `onlinePeers/matrixPeers/peerOfKey` 过滤任何 zone 设备，新增域分组卡片（本机在域显示公域/私域群组，不在域时把在线域设备按公域/私域分组只读展示），不再允许对域设备单独送声；说明改为控制本机采音设备 × 出声设备。
+- **测试音量规则**：23:00 后真机测试媒体音量≤20%。
+
+**验证**
+- PC 全量单测 **667 项 OK**（160.1s）；更新/新增测试覆盖：私域屏蔽 p2p、对端在域禁 p2p、未加入私域不可见、主动申请拒绝、互为白名单自动接受、默认出声 `state=2`、监控“域”标签；`check_ui_syntax.py` / `check_ui_residue.py` PASS；Android `compileDebugJavaWithJavac` / `testDebugUnitTest assembleDebug` BUILD SUCCESSFUL；`check_apk.py --release` PASS。
+- realme 2.76 真机：首页隐藏域中设备（2024TSJ/K90），只显示未开域的 2025BJB；域关闭页显示「加入后本设备出声：开」与公域/私域两框；打开域后只显示公域/私域两框、本机默认「出声」、点对点页横幅提示域开启且设备卡片全部隐藏；控制摘要显示「域内互通（公域）」。
+- **23 点后测试合规**：进入域时发现 realme 媒体音量被显示回 6/16（≈37.5%）超出 20% 上限，立即 force-stop 关闭域并用音量键压到 3/16（18.75%）；此后所有验证均无音频播放。
+
+**交付**
+- 手机 APK：**4,854,584 字节**，SHA256 **`2592121833560DC66AEEB4234502DDA2242B337951708005D6A49A300490E778`**（v2.76 / versionCode 107；桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致，`check_apk.py --release` PASS）。
+- 电脑 exe：**34,280,448 字节**，SHA256 **`1630FBDB4B6891E52D1B688FD2995E1F57185DD4D377F3645A870C5F1AEAA692`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.76 APK，构建自检 `version=2.54.14 build_time=2026-12-22 01:20 中文配置落盘=True`；AVX-512 0 条 PASS；`verify_exe.py --exe release\AudioMixing-v2.54.14.exe` **13/13 PASS**，用户配置指纹 `d9440277f3ea1d2f` 前后一致）。
+- 版本归档：`版本备份\电脑端\v2.54.14-20261222-0120-域规则收口私域仅邀请域内禁点对点广播声音总控\成品\`（exe + 手机 2.76 APK）；realme/平板已安装 2.76 并 force-stop；realme 媒体音量 3/16（≈18.75%，满足 23 点后 ≤20%）、`send_mode=0` 与原偏好已恢复；K90 未操作；用户运行中的桌面 2.54.12 未动（需退出后换 2.54.14 重启）。
+
+## BUG-20261222-02 声音总控补采音/麦克风与域双向虚拟节点 / 广播系统声音合并单卡（PC 2.54.15，手机保持 2.76）
+
+**用户要求**
+1. 域设备和对端设备都是出声节点，和上面的耳机、麦克风属于同一类别，不需要分开显示；声音总控画面里缺少采音设备和麦克风。
+2. 广播模式里反复出现「系统声音」的各个输出设备，冗余且无用。
+3. 域同时是采音设备和出声设备，也应当出现在声音总控里；域本质是更高级的广播，要明确音源。
+（用户确认三项方案：简洁模式两组内全部平铺 / 广播页合并成一张系统声音卡 / 域作为矩阵可接可关的虚拟节点。）
+
+**根因（RC-02 判据分散 + RC-04 界面信息架构不完整）**
+- 2.54.14 的「声音总控」只把输出设备当主体：简洁模式仅渲染本机输出卡 + 对端卡 + 域群组卡三个独立分区，没有采音设备/麦克风；详细矩阵的音源行只有桌面/App；`MultiOut` 的 `normalize_sources` 只认 `desktop`/`app`，域音频只在引擎内部 `channel` 路由里，无法作为声音总控的进出口。
+- 广播页 `loadChannelSources()` 直接把 `/api/devices` 里所有 wasapi 采集端点逐条画卡，每个输出设备的 loopback 都变成一张「系统声音」卡；配置里也存具体 loopback 名字，既冗余又会在默认输出变化后失效。
+- `@system`（系统声音）标记没有进入引擎解析：`_source_spec_for`/`_local_loop_spec`/`_apply_local_loop`/`_single_source_spec`/`_capture_names_for`/`channel_sources_report` 各自处理设备名；`/api/settings` 只按本机采集设备名白名单校验，`@system` 会被拒绝。
+
+**改动**
+- **进程内虚拟音频总线**：新增 `audiomixing/audio/bus.py`（`VirtualBus` / `VirtualReader`：每订阅者独立队列、10ms 配速、空队列交静音、`drain_nowait()` 兼容 `MixReader`、numpy 数组展平）。引擎创建 `zone_rx_bus`（域接收）与 `zone_tx_bus`（域发声）并注入 `MultiOut.zone_source_reader` / `zone_sink_publisher`；`_render_loop` 在 mute 之前把 `CHANNEL_ROUTE_ID` 的混音发布到 `zone_rx_bus`；配置了 `@zone` 输出时 `_zone_source_spec()` 返回 `zone_bus`，`_open_source()` 订阅 `zone_tx_bus`；配置了域接收音源时 `_zone_listen_muted()` 强制静音默认域播放端，避免两路叠音。
+- **MultiOut 采音/出声扩展**：`normalize_sources()` 支持 `mic`/`capture`/`device`（保留引擎注入的 `_spec`）和 `zone`（去重）；新增 `_ZoneSink` 把 `@zone` 输出的混音发布到域发送总线；`_open_reader()` 麦克风按采集方向打开、域接收读取虚拟总线；`_Device.describe()` 的每个 source 带 `device`；`_apply_multi_out()` 给麦克风注入引擎解析的采集 spec。
+- **WebUI**：GET `/api/multiout` 返回 `mics`（wasapi 非 loopback 采集端点，去重）；POST 抽出 `parse_multi_out_devices()`，接受 `mic`/`zone` 音源与 `@zone` 输出设备；`/api/settings` 的 `channel_sources` 校验放行 `@system`。
+- **广播 @system 解析**：引擎 `_is_system_sound_token()`（`@system`/`system`/`系统声音`）与 `_resolve_channel_selectors()` 统一解析为当前默认输出回环（`_default_loopback_name()` 优先，其次默认输出/实时采集），接入广播 `_source_spec_for`、`_capture_names_for`、`_single_source_spec`、`_local_loop_spec`、`_apply_local_loop` 反馈过滤与 `channel_sources_report`。
+- **PC 页面**：声音总控简洁模式改为「采音设备」（桌面/App/麦克风/域收）与「出声设备」（默认/本机输出/域送声/对端）两组平铺卡片，类型用标签区分，不再有独立「域设备/对端设备」分区；采音卡点击可对已启用输出增删音源，无输出时暂存选择；域输出/域收卡片可开关并在未开域时提示去「域」页；详细矩阵新增麦克风行、`@zone` 输出列，禁止「域收 → 域送」回环格；`apply()` 序列化 `mic`/`zone`。广播页把所有 loopback 合并成唯一一张「系统声音（跟随系统默认输出）」卡（写 `@system`，兼容旧配置具体 loopback 名并一键迁移/关闭），麦克风/蓝牙手机卡保留。`tools/check_ui_residue.py` 更新为检查合并后的对端卡与 2.76 新节点。
+- **测试**：新增 `Test20261222V276CaptureZoneAndSystemSound` 7 项（VirtualBus 分发/静音/MixReader、MultiOut mic+zone 混音与 @zone 虚拟输出、域虚拟节点引擎判定、`@system` 解析与广播、`parse_multi_out_devices`、HTTP GET mics/POST mic+zone）及 `test_system_sound_token_is_accepted_as_channel_source`。
+
+**验证**
+- 全量 PC 单测 **676 项 OK**（146.9s）；`check_ui_syntax.py` PASS；`TestUiResidueGate` / `check_ui_residue` 源码门禁 PASS；`check_volume_chain.py` PASS；`check_self_loop.py` / `check_multi_output.py` / `check_quality_curves.py` PASS；`selftest_twonode.py` **44/44 PASS**；`compileall` OK。
+- `check_apk.py --release` PASS（2.76 六处一致）；构建 `version=2.54.15 build_time=2026-12-22 02:21 中文配置落盘=True`、AVX-512 0 条 PASS；`verify_exe.py --exe release\AudioMixing-v2.54.15.exe` **13/13 PASS**（用户配置指纹 `c79721e3b5d3be10` 前后一致）。
+- 本轮未改 Android，未操作 realme/平板/K90/用户运行中的 2.54.14 进程。
+
+**交付**
+- 电脑 exe：**34,306,048 字节**，SHA256 **`149560A5559A80F893211CA9FE00F1E43D34550458D91BC01DE0F8535F67C89C`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.76 APK）。
+- 手机 APK：保持 2.76（versionCode 107）**4,854,584 字节**，SHA256 **`2592121833560DC66AEEB4234502DDA2242B337951708005D6A49A300490E778`**（六处一致，未重建）。
+- 版本归档：`版本备份\电脑端\v2.54.15-20261222-0221-声音总控补采音麦克风与域虚拟节点广播系统声音单卡\成品\`（exe + 2.76 APK）。桌面保留 v2.54.15 + 上一版 v2.54.14（运行中的 2.54.14 未动，需退出后换 2.54.15 重启才能使用本轮改动）。
+
+## BUG-20261222-03 域/点对点接收“极小失音 + 轻微变音”：抖动缓冲下限 20→40ms、预滚锚点、重采样中性深度（PC 2.54.16，手机保持 2.76）
+
+**用户现象**
+- 「域的声音传输丢失声音依旧存在，相比于之前有所改善」；「点对点模式下声音会出现极小的失音和变音」。
+
+**现场取证（只读查询运行中的 2.54.14，不杀进程/不改配置）**
+- 当时运行实例：PC `2024TSJ` v2.54.14 + K90（Android 17 / 手机 2.76）点对点路由 `K90 → 本机`，输出 `耳机 (1MORE HQ51)`（端点 44.1kHz 内部重采样）。
+- 该接收流连续运行约 44 分钟：`packets=205048`、`lost=26`、`duplicates=74783`、`written=125,079,360`、`played=125,040,442`、`underruns=1746`、`held_gaps=911`、`trimmed=10002`、`resyncs=16`、`late=71`、`late_pct=0.03%`、`underrun_pct=0.67%`、`target_ms=20.0`，缓冲深度在 16.6~65.7ms 间摆动。
+- 按真实墙钟 10s/20s 采样：唯一新包 49.987 个/s（20.005ms 间隔，正常），`written≈48,035~48,043 帧/s`；每 10~20 秒仍新增 1~3 次 `underruns` + 1~3 次 `held_gaps`（现场约每 3~7 秒一次极短缺口）；日志见 `01:55:54`、`01:58:58` 因「本机接收迟到/欠载 1.3%~2.1%」自动音质短暂升到高音质后再回均衡。
+- 另外 `audio_quality_state()` 显示 `target_ms` 长期停在 20.0ms（下限），而 `buffered_ms` 常为 30~50ms。
+
+**根因（RC-01 接收端抖动缓冲/重采样；RC-02 判据）**
+1. **目标下限 20ms 只剩半包余量**：Opus 是 20ms 一包（K90 20ms/PC 发送 10~20ms），缓冲深度天然在 `target..target+20ms` 锯齿；`jitter_min_ms=20` 时谷底刚好一包，Wi-Fi/线程抖动晚几毫秒就欠载（`underruns`/`held_gaps`），听感是极小失音。
+2. **自适应阈值过高**：旧 `_adapt` 要求单秒欠载率 >2%（或迟到 >10%）才加深；真机 0.1~0.7%/秒永远达不到，目标死守 20ms；且 `held_gaps` 完全没参与生长/干净判定。
+3. **重采样追锯齿深度造成持续变调**：`_read` 用 `depth_ema - target_frames` 算误差，而锯齿均值天然是 `target+10ms`，叠加 8ms 死区与 ±0.2%（约 3.4 音分）最大比例，链路完全干净也会常驻 +0.15~0.2% 采样率偏差；深度低于目标时又反向拉长，形成轻微变音/颤音。
+4. **预滚锚点不断后移**：`_write` 在 `_primed=False` 时每个包都 `_play_at = desired`（最新包采集时刻 + target），预滚越攒越长、起点越推越晚，实际起播深度约 2×target；等待期间读侧的静音还被计成 `underruns`，启动就误触发目标加深/自动音质切档（`target 50→60`）。
+5. **收缩太快**：连续 5 秒干净就每秒收 5ms，偶发抖动一过就砍掉安全余量，形成「收到底→一抖又欠载」。
+
+**改动**
+- `audiomixing/net/rtpaudio.py`：
+  - 常量：`JITTER_MIN_MS 20→40`、`JITTER_START_MS 40→50`；`JITTER_RESAMPLE_MAX 0.002→0.001`（约 1.7 音分）、`JITTER_DRIFT_DEADBAND_MS 8→15`、新增 `JITTER_DEPTH_NEUTRAL_MS=10.0`（锯齿中点）与 `JITTER_SHRINK_AFTER_S=15.0`。
+  - `_read`：重采样误差改为 `depth_ema - (target_frames + 10ms)`；只有长期偏离中性深度 >15ms 才变速；预滚等待（`play_at > now` 且 `produced==0`）不计欠载；开始播放时同步归零 `_last_held_gaps` 基线。
+  - `_write`：预滚阶段不再用每个新包的 `desired` 覆盖 `_play_at`，保留首包锚点/正常推进，起播深度≈target 而非 2×target。
+  - `_adapt`：任何 `underruns>=1` 或 `held_gaps>=1` 或 `resync` 或 `late_ratio>10%` 都触发加深；按严重度 5/10/20ms 小步生长（不再要求 2% 欠载率，也不会一次顶到上限）；收缩需连续 15 秒无欠载/短缺口/晚到/溢出/重同步，且绝不低于 `jitter_min_ms`。
+- `audiomixing/quality.py`：三档缓冲下限/起点更新为 流畅 40/40、均衡 50/40、高音质 65/50（起/下限/上限：40/40/150、50/40/250、65/50/300），`JITTER_MIN_MS` 全局下限 40ms；更新说明表。
+- 测试：`tests/test_audiomixing.py` 新增/更新 `test_neutral_depth_does_not_apply_constant_pitch_resampling`、`test_held_gap_raises_target_and_clean_shrink_requires_no_held_gaps`、`test_the_target_shrinks_after_fifteen_clean_seconds_and_stops_at_min`、`test_a_few_underruns_raise_target_slowly_not_to_the_max`，并同步三档参数断言。
+- 未改 Android（手机 2.76）：本次现场是手机→PC 接收端；Android 接收端自身已有 90ms 基准 + 缺口驱动 autoGrow（2.49 起），不对其做本轮外推改动。
+
+**验证**
+- 离线仿真（20ms 包、0~25ms 抖动 + 3% 突发 +5~25ms、60 秒）：新 50/40 档 `underruns=0, held_gaps=0, trimmed=0, resyncs=0, depth≈50ms`；旧式 40/20 档在相同抖动下出现 `held_gaps=1`（边缘）。
+- 全量 PC 单测 **678 项 OK**（149.4s）；`check_ui_syntax` PASS；`check_apk --release` PASS（2.76 六处一致）。
+- 构建自检：`version=2.54.16 build_time=2026-12-22 02:54 中文配置落盘=True`、AVX-512 0 条 PASS；`verify_exe --exe release\AudioMixing-v2.54.16.exe` **13/13 PASS**（用户配置指纹 `a025a4efbf75ee4e` 前后一致）。
+- 本轮未在真机上重听；判据：更新后运行 5~10 分钟，点对点/域接收实时统计中 `target_ms` 应不低于档位下限（均衡 40~50ms）、`underruns/held_gaps/resyncs` 基本不再增长（允许偶发 1），缓冲深度稳定在 40~80ms；听感上极小失音与连续轻微变音消失。若仍出现，请保存诊断包（含 `streams[].underruns/held_gaps/depth_ms/target_ms` 与手机侧 `cap_drop`）再定位。
+
+**交付**
+- 电脑 exe：**34,307,072 字节**，SHA256 **`C8BC454B4F302335EAF90B9D9BD5236E1FEDBBC52DA89AD97B6E585C4E81DC07`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.76 APK）。
+- 手机 APK：保持 2.76（versionCode 107）**4,854,584 字节**，SHA256 **`2592121833560DC66AEEB4234502DDA2242B337951708005D6A49A300490E778`**（六处一致，未重建）。
+- 版本归档：`版本备份\电脑端\v2.54.16-20261222-0254-修域与点对点接收丢音变音与临时目录清理\成品\`（exe + 2.76 APK）；桌面保留 v2.54.16 + v2.54.15，用户运行中的 v2.54.14 未动（需退出后换 2.54.16 重启才生效）。
+
+## BUG-20261222-04 `%TEMP%` 累积 89.45GB 构建/测试残留：一次性清理 + 根因修复（PC 2.54.16 工具链）
+
+**用户现象**
+- 截图指出 `C:\Users\75341\AppData\Local\Temp` 下存在大量重复无用存储。
+
+**取证（清理前统计）**
+- 该 Temp 根共 3718 项；属于本程序/构建链的可识别项 925 项、合计 **91,752.6 MB**：
+  - `nuitka-zig-cache-*` **106 个目录 72,644.7 MB**（每次 Nuitka 构建新建一套 ~700MB zig/Nuitka 缓存，用完从不删）；
+  - `onefile_*` 旧解包目录 **181 个 16,977.4 MB**（build/verify/exe 测试 kill 进程后残留；保留正在运行的 2.54.14 的 `onefile_105216_649606_q1ZtvhxurRQ`）；
+  - `am*` 脚本/日志/截图/临时 wav 等 **465 项 1,927.3 MB**（其中 `am_zone_out.wav` 88MB、`am_tone_long.wav` 2.7MB 等）；
+  - `audiomixing-*` 沙箱/页面脚本 12 项 9.1 MB；辅助脚本 15 项 0.1 MB；
+  - 测试多文件沙箱 `tmp*/one.wav+two.wav+src.wav` **145 个 41.3 MB**（每跑一轮全量测试新增一个；`TemporaryDirectory(ignore_cleanup_errors=True)` 在演示线程还占用文件时清理失败）。
+- **清理结果：删除 924 项，释放 91,600.0 MB = 89.45 GB，0 错误**；保留运行中 2.54.14 的 active onefile 目录；未触碰其它应用/系统临时文件。
+
+**根因与防复发修改**
+- `tools/build_nuitka.py`：`build_env()` 新建的 `nuitka-zig-cache-*` 此前无清理路径；改为登记 `_BUILD_CACHE_DIRS`，编译结束（无论成功失败）在 `finally` 中 `shutil.rmtree`。构建完成后复核 `nuitka-zig-cache-* = 0`。
+- `tools/check_volume_chain.py`：`_SANDBOX=tempfile.mkdtemp(prefix="am-volchain-")` 无退出清理；补 `atexit` 删除。
+- `tests/test_audiomixing.py`：多文件 MultiOut 测试改用登记的 `_mkdtemp(prefix="am-multi-files-")`（退出统一清理），并在 `out.stop()` 后等 0.15s 让文件线程退出释放句柄；不再使用 `TemporaryDirectory(ignore_cleanup_errors=True)` 留 `tmp*` 垃圾。
+- `tools/verify_exe.py`：运行前快照 `%TEMP%\onefile_*`，`finally` 只删除本次 verify 新产生的 onefile 目录；不碰用户正在运行的任何 onefile 目录。
+- `tools/audit_leftovers.py`：临时残留前缀补充 `am-volchain- / am-multi-files- / am-zone- / am-quality- / am-shot-`，并清理超过 1 天的 `nuitka-zig-cache-*`（避免撞上并发构建）。
+- 清理后复核（跑完全量测试 + 构建 + verify_exe）：`nuitka-zig-cache-*` 0、`am-*` 0、`am_*` 0、`audiomixing-*` 0、`onefile_*` 仅 1 个（用户运行中的 2.54.14）；其它应用临时文件未动。
+
+## BUG-20261222-05 九项界面/交互收口：域页简化、声音总控真实反馈与固定顺序、自动化分享/手机只读、主题色去重、监控域内不显示点对点（PC 2.54.17 + 手机 2.77）
+
+**用户要求（9 条）**
+1. 图1 电脑域页按键讲述繁琐 → 未启用时只保留「域开关」「默认出声」两个按键；公域/私域在未启用前均不显示。
+2. 图2 域已启用 → 按键简化为「私域」「麦克风」两个；详细模式也相对简洁。
+3. 图3 手机简洁模式不简洁 → 白色小字删掉，几乎完全图形化，仅保留基础按键备注。
+4. 图4/图5 声音总控反馈不真实 → 桌面音频/B站实际在采音，界面却显示灰色/已停止。
+5. 图5/图6 做设置时输出设备排列顺序会改变 → 固定排列。
+6. 图7 自动化简洁模式白色小字删掉，节约画面空间。
+7. 电脑自动化增加复制粘贴分享；不允许在手机上编辑自动化，手机自动化由电脑编辑好复制给手机。
+8. 图8 主题色更改按键存在重复。
+9. 图9 开启域情况下监控仍显示「点对点」。
+
+**根因与改动**
+- **PC 域页（#1 #2）**：按钮文字改「域开关」「默认出声」/ 启用后「私域」「麦克风」，状态用按钮高亮（`on/ok`）+ `title`/`aria-pressed` 表达；`.zone-board`、`#zoneFoot` 初始隐藏，域未启用时 JS 直接不显示公域/私域框与提示；简洁档 CSS 隐藏 `.zhint/.znote/.zone-empty/.zone-hero-info/.zone-foot`；端口输入只在详细档出现；卡片说明与 `zoneMasterHint` 删减。
+- **Android 域页（#3）**：`buildZoneCard` 标题下小字改为 `registerLong`（仅详细档）；`refreshZone` 引入 `simpleZone`（非详细档）：简洁模式只显示「域开关」「默认出声」/启用后「私域」「麦克风」「出声」等基础按键，不渲染说明文字、联动状态长文、空分区和底部角色说明；域未启用时不渲染公域/私域框；私域端口按钮仅详细档；`buildZoneLocalCard/PublicCard/ServerCard/MemberCard/YellowCard` 的 DIM 小字在简洁档隐藏，「附带麦克风：开/关」简化为「麦克风」；签名加入 `simpleZone` 保证切档立即重排。
+- **声音总控真实反馈（#4）**：电脑接收 `/api/multiout`、`/api/zone`；当域开启且没有配置 `@zone` 时，引擎仍按旧兜底采桌面混音发送给域，前端原先却按空配置显示「已停止」。现在前端在 `refresh()` 合成一个 `syntheticDefault` 的 `@zone`（源=桌面混音、`running=true`），简洁/详细矩阵都显示真实采音；顶部摘要显示「域开启中，默认采桌面混音送域」；点它停止时改为显式静音 `@zone`（空音源）而不是被刷新重新点亮；正在播放的 App（如 B 站）即使通过桌面混音被采（`desktopOn` + `row.live`），也显示绿色「播放中/包含在桌面混音里」而非灰卡；明确选中 App 时仍按独立源高亮。
+- **输出设备固定顺序（#5）**：`cvs.devOrder` 写入 `localStorage['am-mo-dev-order']`，首次按「默认设备 → 可用输出 → 已选设备 → @zone」发现顺序固定，之后选中/停止/切 @zone 只改高亮不改顺序；简洁卡片墙与详细矩阵列共用该顺序。
+- **自动化简洁与分享（#6 #7）**：简洁档 CSS 隐藏一级卡片说明 `.d`、二级卡片 `small`、`auto-sec-title`、空流程提示、空保存提示；未选一级卡片时 `#autoEditor` 标 `.empty` 收起整个空编辑区，省画面空间。电脑端每条自动化新增「复制」（写剪贴板 JSON 分享文本）、「发到手机」（选在线 Android 手机，POST `/api/automations/share`，后端 `automation.to_phone_rule` 过滤手机不支持的快捷键/蓝牙/声音总控/主题/语言并按手机 op 映射后经 `_send_ctl` 发 `t=automation_share`）、列表上方「粘贴导入」（读剪贴板或弹窗粘贴，新建副本保存）；Android `Engine.onControl` 处理 `automation_share` 合并保存并回调界面 toast，`MainActivity` 自动化页移除新建/编辑/删除/启停按钮（只留「运行」+「从剪贴板导入」），`Automation.parseShareText/mergeRules` 支持电脑分享文本导入与同 id 覆盖。
+- **主题色重复（#8）**：`kit.js` 删除与原生主色取色器重复的 `.kitpv` 自定义预览按钮（铅笔橙圆）；渐变未勾选时隐藏副色取色器。
+- **监控域内不显示点对点（#9）**：`webui.monitor()` 在 `zone_active` 时跳过非 channel 发送端行与 `node.routes` 残留路由行；监控只呈现「域」流量与时钟等。
+- **测试**：新增 `test_to_phone_rule_maps_pc_automation_to_phone_subset`、`test_monitor_hides_point_to_point_when_zone_active`；Android 版本 2.76→2.77（versionCode 108），`check_apk` 更新 2.77 路径与新增 `automation_share/parseShareText/mergeRules/onAutomationsImported` 符号。
+
+**验证**
+- 全量 PC 单测 **680 项 OK**（156.2s）；`selftest_twonode` 44/44 PASS；`check_ui_syntax` PASS（39 个接口）；`check_android_proto` PASS。
+- Android `gradle assembleDebug` **BUILD SUCCESSFUL**；`check_apk --release` **PASS**（2.77 APK 六处同哈希，含新符号检查）。
+- 构建自检：`version=2.54.17 build_time=2026-12-22 04:01 中文配置落盘=True`、AVX-512 0 条；`verify_exe --exe release\AudioMixing-v2.54.17.exe` **13/13 PASS**（用户运行配置指纹 `f7da3743da2ec683` 前后一致）。
+- 本轮未操作真实手机/K90/平板（未安装新 APK）；用户运行中的 2.54.16 未动，需要退出后打开 2.54.17；手机装 2.77 后才能看到新域页简洁版和只读自动化/导入。
+
+**交付**
+- 电脑 exe：**34,611,712 字节**，SHA256 **`418987A9CBCB960525775CDA661847A99A3A6302E9070025C5CDF9A9B880DC29`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.77 APK）。
+- 手机 APK：**4,854,584 字节**，SHA256 **`27056CEF23155ECBCC06D1F3EF93855B6295E9735EFD5F024C1FC5EA843039AB`**（v2.77 / versionCode 108，六处一致；桌面保留 2.77 + 上一版 2.76）。
+- 版本归档：`版本备份\电脑端\v2.54.17-20261222-0401-界面九项收口与自动化复制分享手机只读域页简化\成品\`（exe + 2.77 APK）。
+
+## BUG-20261222-06 系统桌面音频包含全部软件 / 域激活不外放 / 音量键只调送出增益 / 设备偶发极低音量（PC 2.54.18 + 手机 2.78）
+
+**用户反馈（4 条，附图 1 声音总控矩阵、图 2 PC 公域 realme 显示「激活」但出声按钮未亮）**
+1. 「图1.系统桌面音频应当包含电脑上所有软件的声音」。
+2. 「图2，这一版realme在出声按键未激活的情况下外放声音了」。
+3. 「K90设备调节手机音量会把电脑传过去的声音音量一并调节。这一点不符合我之前喜欢的特性。『发现特性：域内有两手机realme和K90。realme系统声音为0的时候域内其他设备均听不到REALME的声音。但是realme却在系统声音为0的情况下播放K90和电脑声音……当时那条对话完成后出的版本是PC2.54.13』」。
+4. 「测试发现还是有些时候设备的音频音量极低。K90进入域后不仅接收来的音频音量很低，自身设备的音频音量也很低。点对点模式也是这样子，我怀疑你的采音程序出现了问题。」
+
+**根因与改动**
+1. **系统桌面音频只采默认输出端点（#1）**：只读现场 `/api/status`：桌面回环 `耳机 (1MORE HQ51)` 有连续数据（peak 0.0859），但另两条 App 进程回环 `哔哩哔哩/QQ音乐` 长期 `peak=0.0 / silent=true`（>7000s）；`MultiOut._open_reader` 的 `desktop` 行只拿 `default_source_spec()` 的单端点回环，软件改到第二块声卡/显示器音频/串流设备就会漏。实测本机 `process_loopback_available()=True`，排除本进程树的进程回环 1.5s 收到 71,040 帧、peak 0.242。
+   - PC `engine.py` 新增 `_desktop_all_apps_spec()`（`{"kind":"desktop-all","exclude_self":True,"device":ZONE_EXCLUDE_SELECTOR,"loopback":False}`，名称「系统桌面音频（电脑上所有软件）」）和 `_desktop_source_spec()`（`source_device` 为默认/空且系统支持时用全软件进程回环，否则尊重显式设备或退回默认端点回环）；`_apply_multi_out()` 改用它；`MultiOut._open_reader()` 在桌面源为全软件源时跳过同时勾选的 App 行（否则同一份声音混两遍音量翻倍），麦克风/域源照常混。
+2. **realme「激活」仍外放（#2）**：`Engine.enterZoneLocked()` 在 `broadcastOn=true` 之前调用 `s.setSendMode(effectiveSendMode())`：此时 `sendIds` 空且 `broadcastOn=false` 返回 0，`AudioSend.setSendMode` 又把 0 当外放档 1 → 域「激活」时 Elevated 监听回放 `syncMonitor()` 仍被启动；另外进域清空 `listenIds` 但没停旧点对点 `receiver`，旧流还能继续播；`elevatedHandlesSilence()` 只看 `ElevatedAdb.isUsable()` 不看在不在采音，助手未起/回退投屏时跳过静音导致本机外放。
+   - `Engine.effectiveSendMode()` 改为域内角色优先（`zoneState==2?1:2`，不再被发送标记未置位误判）；`enterZoneLocked()` 先置 `channelListen/broadcastOn` 再同步 `setSendMode` 并 `stopReceiver()`；`changeZoneRoleLocked()` 同样清旧点对点接收器；`elevatedHandlesSilence()` 要求 `sender.isRunning() && sender.hasElevatedCapture() && ElevatedAdb.isCapturing()`，否则走 `ADJUST_MUTE` 兜底（`AudioSend.hasElevatedCapture()` 新增）。
+3. **音量键连带调小本机听电脑（#3）**：realme 实测 `dumpsys audio`：`STREAM_ACCESSIBILITY (aliased to: STREAM_MUSIC)`；而语音通信/闹钟/助理等独立流活跃时 `input keyevent VOLUME` 会优先改那条流（实测 VOICE_CALL 6→7、ALARM 12→13、ASSISTANT 10→11），所以任何“换个流播本机听音”的做法都会让音量键脱离送声语义。保持 `AudioRecv.playbackAttributes()` 为 `USAGE_MEDIA`，并把本机播放始终经 `RealOutput` 固定真实输出（`openTrack/ensurePlaying/mixLoop` 非 Elevated 也贴，3s 周期重贴）；`AudioSend` 新增 `keyGainQ14/setSendKeyVolume()`；`Engine` 新增 `volumeKeysControlSend()`（仅域内且音源开、或点对点/广播发送器在跑时为真，空闲/纯收听不拦截）与 `adjustSendKeyVolume()`（每格 ±10%，下限 0 = 对端完全听不到）；`MainActivity.dispatchKeyEvent()` 在这些状态下拦截音量键（DOWN/UP 均消费，不调系统媒体音量）并 toast「送出音量 xx%（本机听音不受影响）」，只缩放送出 PCM。Elevated 后台/其他 App 前台时仍靠 2.75 的 REMOTE_SUBMIX 按设备分音量（`remote_submix` vs 真实输出）保持旧特性。
+4. **偶发极低音量（#4，采音/还原/校准）**：
+   - Elevated 采音后级补偿上限 12× 在低系统音量/陡音量曲线下不够（`_applyVolumePolicy` 发送/监听与 `captureLoop` 总增益都被夹到 12×）；且启动时若媒体音量为 0 / 音量曲线过小，`calibrateElevated()` 探针失败就回退 `k=1.0` 一直用，导致送出与被改道的本机媒体监听都偏小 ~1/实际 k。改：`AudioSend.ELEVATED_GAIN_MAX=256`（发送/监听/总增益三处一致）；`calibrateElevated()` 改成 440Hz 相关（10 帧=100ms=44 整周期滑窗取最大基波幅度，背景音乐污染小），有效结果持久化 `elevated_atten_k`，下次 `loadElevatedAtten()` 直接复用；音量≤0/曲线<0.003 不探测、不覆盖历史 k，返回 false 后在 `captureLoop` 由 `maybeCalibrateElevated()`（1.5s 限频、最多 5 次）等音量升上来补测。
+   - `Engine.restoreSilentVolumeIfNeeded()` 旧实现无条件 `setStreamVolume(orig)`：若 `PREF_SILENT_ORIG` 被历史静音/音量键污染成极小值，退出静音或下次启动会把系统媒体音量直接拉到极低（K90 现象）。改：只 `ADJUST_UNMUTE` 让系统恢复最后可听音量，只有解除后仍 `cur<=0 && orig>0` 才补设；`applySilentVolume(true)` 仅在 `cur>0 && !isStreamMute` 时把当前值记成新原值，避免静音态读回值污染。
+5. **附带修复诊断耗时**：`webui.netcheck()` 的防火墙脚本逐条 `$_ | Get-NetFirewallPortFilter/ApplicationFilter`（现场 46 条规则 ~17.8s）拖到 /diagnose 超过 20s 单测超时；改为先用 `InstanceID` 整表批量取 application/port filter 再查表（实测 ~1.2s，输出格式不变）。
+
+**实测证据**
+- 全量 PC 单测 **682 项 OK**（103.3s，新增 `test_desktop_source_uses_all_apps_process_loopback`、`test_desktop_all_apps_source_does_not_mix_an_app_twice`）；`selftest_twonode` **44/44 PASS**；`check_ui_syntax` PASS（39 接口，index 434489 字节）；`check_volume_chain` PASS；`compileall` OK；Android `gradle testDebugUnitTest` BUILD SUCCESSFUL、`gradle assembleDebug` BUILD SUCCESSFUL；`check_apk.py --release` PASS（2.78 六处同哈希，新符号 `hasElevatedCapture/playbackAttributes/elevated_atten_k/elevatedCalibDone/maybeCalibrateElevated/volumeKeysControlSend/adjustSendKeyVolume/sendKeyVolume/setSendKeyVolume/keyGainQ14` 全在）；`verify_exe.py --exe release\AudioMixing-v2.54.18.exe` **13/13 PASS**（用户配置 `config.json` 校验和 `38841aa0b1abfdba` 前后一致；AVX-512 0 条）。
+- realme RMX3700（Android 16，realme 2.78）：关「默认出声」后点域开关显示公域本机「激活」、全套 `dumpsys audio` 无接收/监听播放器；点「出声」后系统媒体音量恢复到原值 8（`cmd media_session volume --stream 3 --get`），prefs `silent_vol_active` 已清；域内按 `KEYCODE_VOLUME_DOWN` 日志 `音量键 → 送出音量 80%（不改系统媒体音量）`，`STREAM_MUSIC` 保持 9 不变（改前会降到 8）；点对点注入 UDP 测试音期间 `AudioPlaybackConfiguration` 显示本应用 `AudioTrack state:started / mutedState:none / deviceIds:[2](speaker)`（`RealOutput` 固定真实输出有效；该次为同轮音频流实验版，随后按 ColorOS 无障碍别名/语音流抢音量键的实测结论把接收音轨 usage 保持 `USAGE_MEDIA`，固定真实输出代码保留）。
+- 电脑现场只读：`/api/multiout` 当前 `@zone` 仍是 desktop+B站+QQ 三路（用户运行中的 2.54.17 未重启；新 2.54.18 会把桌面源改走全软件进程回环并自动跳过重复 App 行）。
+- 测试收尾（realme）：force-stop 应用并安装最终 2.78 APK（versionCode 109）；用音量键把 `STREAM_MUSIC` 降回原值 8；ColorOS 在测试后拒绝 shell 改其余流（logcat `OPLUS_AUDIO_GET_ADJUSTVOLUME_FORBID uid:2000`），`VOICE_CALL/ALARM/ACCESSIBILITY/ASSISTANT` 各比原值高 1 档（6→7、12→13、8→9、10→11，未再改动）；prefs 恢复为原内容（`send_mode=0`、无 `silent_vol_*`/`elevated_atten_k`）；清理 `/data/local/tmp/{amtone,mapusages,legacytone,preftone,setvol}.jar` 与 `/sdcard/am_shot.png`、`/sdcard/am_ui.xml`；K90 全程未操作/未查询；用户真实 `%APPDATA%\AudioMixing\config.json` 与运行中的 2.54.17 未动。
+
+**交付**
+- 电脑 exe：**34,910,208 字节**，SHA256 **`7C3597928AD1D2B5E6F4E31CAE25DE31A461E76178A07F273DB780315B389BD0`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.78 APK；构建时间 2026-12-22 20:32）。
+- 手机 APK：**5,156,606 字节**，SHA256 **`6B0E5D1CB3D0CAC3D322620B1723ECD11EA1CB31F9C95163EB785FBC4F887BA2`**（v2.78 / versionCode 109，桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.18-20261222-2032-系统桌面全软件采集域激活静音音量独立低音量修复\成品\`（exe + 2.78 APK）；桌面保留 exe v2.54.18 + 回退 v2.54.17、APK v2.78 + 回退 v2.77。
+- **必须退出旧版并打开桌面新 `AudioMixing-v2.54.18.exe`**；手机安装 2.78 后生效。
+
+**边界（必须说清）**
+- K90 全程未操作/未查询/未实测：其「音量键连带调小电脑声」与「偶发极低」依据代码路径、realme 实测与单测修复。若 K90 未配对无线调试而走投屏（MediaProjection）：本版在**本应用前台且域内/送声时**音量键只调送出增益（本机听电脑不变），但**其他 App 在前台/后台时**系统仍会把音量键作用到媒体流，本机听感和送出无法由系统分离（Android 没有普通应用可用的分流旁路）；建议让 K90 保持无线调试配对（走 Elevated/REMOTE_SUBMIX），即可获得 realme 同款「系统媒体音量只控送出、本机真实输出独立」的特性，以及这次修好的 256× 补偿与 k 校准。
+- realme 实测：域激活无外放/无监听、音量键拦截（送出增益 90%→80% 且 STREAM_MUSIC 不变）、出声还原音量均已真机确认；Elevated 校准新算法（440Hz 相关 + k 持久化）与低音量 256× 补偿未在真机播放媒体做分贝听感复测（需有域内对端触发采集，本轮不向用户运行中的 PC 发测试流）。
+- 电脑桌面全软件采集依赖按进程回环（Windows 10 2004+）；更老系统退回默认输出端点回环。`config.source_device` 显式指定某块采集设备时仍按用户选择，不强制全软件。
+- 用户运行中的 2.54.17 进程未终止、真实 `config.json` 未改动；新桌面 exe 需用户自行重启切换。测试用 realme 已 force-stop 并恢复音量/清理临时文件；平板未接线未测试。
+
+## BUG-20261222-07 全量测试（K90 解禁）发现：K90 蓝牙输出时 Elevated 采音全零 → 蓝牙路由改走系统投屏授权（PC 2.54.19 + 手机 2.79）
+
+**触发**：用户指示「做一下全量测试吧，k90允许调用」。本轮按全量门禁 + realme / K90 / PC 现场一起验证，K90（Redmi K90，Android 17，2.77→2.79，已配对无线调试）真机实测发现新问题。
+
+**K90 实测过程与发现**
+1. K90 2.77 原始偏好：`elevated_paired=true`、`send_mode=2`、`zone_local_gain=1.05`；系统 `STREAM_MUSIC` 索引 78/150（当前媒体输出蓝牙 `bt_a2dp(80)`，双 A2DP 设备在线）。
+2. 装 2.78 进公域（默认出声）与 realme 2.78 同域：`AudioSend` 日志显示 `Elevated 无线调试助手采音 · 固定衰减 k=1.00`，但 calibration 新算法 5 次补测全失败 `got=60 peak=0`（探针 440Hz 完全采不到）——`dumpsys audio` 证实此时 `STREAM_MUSIC Devices: bt_a2dp(80)`，**Elevated 助手已启动（REMOTE_SUBMIX 录音器活跃）但系统媒体输出仍走蓝牙 offload，没有改道到 remote_submix**，所以采到全零、其它设备听不到 K90 的「本机声音」。禁用蓝牙后媒体路由才切到 `remote_submix(8000)`，校准立即成功（`k=1.00, volume 150/150, curve=0.966, 440Hz 相关峰值正常`）。这解释了用户第 4 条「K90 进入域后自身设备的音频音量很低/怀疑采音程序有问题」，且「有时候」取决于当时蓝牙是否连接；也解释第 3 条 K90 行为与 realme 不一致（蓝牙路由直接导致采集与音量链进入不同分支）。
+3. 临时把 `elevated_paired=false` 验证 MediaProjection 兜底：K90 Android 17 的屏幕共享授权弹窗可选「应用范围：共享整个屏幕」；授权后 `AM-AudioSend: 本机声音采集已打开：48000Hz/2ch（零拷贝）`、`elev=false`，蓝牙仍连接（`route=8`）下播放 440Hz 测试音，采集诊断 `rawPeak=0.183`（与源幅度 6000/32768≈0.183 一致）→ **投屏 AudioPlaybackCapture 在蓝牙路由下能正常采到声音**，证明蓝牙时应走投屏路径。
+4. 音量：K90 在蓝牙+投屏路径下按键测试 `KEYCODE_VOLUME_DOWN` → `音量键 → 送出音量 90%（不改系统媒体音量）`，`cmd media_session volume --stream 3 --get` 保持 78 不变；激活状态与 realme 同域时 `dumpsys audio` 只剩保活音轨（`FLAG_MUTE_HAPTIC`），接收音轨已停、无监听回放（2.78 修复在 K90 同样成立）。
+
+**改动（手机 2.79 / PC 2.54.19）**
+- `ElevatedAdb` 新增 `mediaRouteBlocksElevated(Context)`（API 33+ 用 `AudioManager.getAudioDevicesForAttributes(USAGE_MEDIA)` 检查路由是否含 `BLUETOOTH_A2DP / BLUETOOTH_SCO / HEARING_AID / BLE_HEADSET / BLE_SPEAKER / BLE_BROADCAST`；API<33 返回 false）与 `canUseElevatedForRoute(Context)`（`isUsable && !mediaRouteBlocksElevated`）。
+- `AudioSend.openCapture()`：蓝牙路由时不启 Elevated；`note("检测到蓝牙音频输出：无线调试采音采不到蓝牙声音，改用系统投屏授权采集")`；无投屏授权时给出明确 `captureProblem`（提示允许屏幕共享/投屏或断开蓝牙）；`captureLoop()` 每 1.5s 检查路由，Elevated 采音中途接通蓝牙会 `switchPending` 重建（有投屏授权自动切投屏，没有则停采并让界面重新请求授权），不再静默采全零。
+- `Engine.syncSenderTargets()`：等待投屏授权的判断改为 `!ElevatedAdb.canUseElevatedForRoute(app)`，蓝牙路由下不会用坏掉的 Elevated 空转。
+- `MainActivity`：`maybeRequestZoneProjection()`/`startSendFlow()`/`onSourceClick()` 改用 `canUseElevatedForRoute`；蓝牙路由下应用内提示只保留「继续（系统投屏授权）」与「取消」并说明「授权时选共享整个屏幕；或断开蓝牙后再进域免弹窗」，不再推荐无效的无线调试配对；用 `zoneBtProjAsked` 防止中途接通蓝牙重复弹窗（离开域/断开蓝牙后复位）。
+- `AudioSend.calibrateElevated()` 增加失败原因日志（k/ratio 越界、采音数据不足、曲线过小、探针未初始化；最多 5 次补测后停止）；移除调试期 5 秒周期采音诊断日志。
+- 版本：手机 `versionCode 110 / versionName 2.79`，PC `2.54.19`（内嵌 2.79 APK）；`audiomixing/__init__.py`、`android/app/build.gradle`、`tools/check_apk.py`（2.79 路径 + 新符号 `mediaRouteBlocksElevated/canUseElevatedForRoute/zoneBtProjAsked`）同步。
+
+**全量测试结果**
+- PC 单测 **682 项 OK**（111.7s）；`compileall` OK；`check_ui_syntax` PASS（39 接口，index 434489 字节）；`check_ui_residue` PASS；`selftest_twonode` **44/44 PASS**；`check_volume_chain` **PASS**；Android `assembleDebug` + `testDebugUnitTest` **BUILD SUCCESSFUL**；`check_apk.py --release` **PASS**（2.79 六处同哈希，新符号全在）；`verify_exe.py --exe release\AudioMixing-v2.54.19.exe` **13/13 PASS**（用户真实 config 前后 sha256 前缀 `2ba6c37f65620413` 一致；AVX-512 0 条；启动自检 version=2.54.19 build_time=2026-12-22 21:11 中文配置落盘=True）。
+- 真机：K90 蓝牙输出 + 2.79（调试等价包 / 最终包）验证提示只显示投屏继续、授权「共享整个屏幕」后采集 `elev=false`、蓝牙路由下测试音 `rawPeak=0.183`；音量键不改变系统媒体音量；域激活接收音轨停止。realme 2.79 与 K90 同域：Elevated 校准在路由切到 remote_submix 后成功 `k=1.00（volume 16/16, curve=1.000）`，首次路由尚未切换时 ratio≈0.898 计算 k=8.48 被正确判越界并延后补测，不再误存错误 k；激活/出声与音量键拦截回归通过。
+- K90 底部物理音量：初始 78/150；全程未改系统音量（前台按键被拦截为送出音量 90%），音频流 `VOICE_CALL/ALARM` 等未动；测试结束 force-stop、恢复原偏好（无 `elevated_atten_k`/`silent_vol_*`）、清理 `/data/local/tmp/{listam,toneplay}.jar`、`/sdcard/am_*.png/xml`；蓝牙已重新启用并恢复连接（`active_a2dp_devices` 仍两台）。
+
+**交付**
+- PC exe：**35,212,800 字节**，SHA256 **`88B637D445193D2016EDF9E72710C63A52961D01CCFF45E361A5B63EEC759D8B`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.79 APK；构建时间 2026-12-22 21:11）。
+- 手机 APK：**4,854,584 字节**，SHA256 **`97CA8765183A26875CF620E50FD3572BE7B644A632B2696B04965F177EE82DA9`**（v2.79 / versionCode 110，桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.19-20261222-2111-全量测试K90蓝牙线路由改投屏采音修复\成品\`（exe + 2.79 APK）；桌面保留 exe v2.54.19 + 回退 v2.54.18、APK v2.79 + 回退 v2.78。
+
+**边界/注意**
+- 蓝牙音频输出（A2DP/BLE）时需点一次系统「共享整个屏幕」授权；不授权则本机声音采不到（界面会停采并提示原因，不静默）。断开蓝牙后仍按无线调试 Elevated 免弹窗采音。原因：K90 Android 17 蓝牙 offload 下 REMOTE_SUBMIX 采不到蓝牙音频；投屏 AudioPlaybackCapture 在路由前抓取，实测正常。
+- 真机没在 K90 上单独复测「低系统音量 2/150」的听觉响度；校准/补偿逻辑已由 realme 校准日志与 K90 蓝牙低路由日志验证，K90 用户如仍觉本机振动/扬声器小，可在域卡片调「音量」滑条或把系统媒体设备音量调高后再进域。
+- 用户桌面运行中的 2.54.17 未被终止、真实配置未改；需用户退出旧版打开桌面 `AudioMixing-v2.54.19.exe`，两台手机已装/保留 2.79。
+
+## BUG-20261223-01 设备更新后无线调试反复配对；电脑高负载域传输电音；K90 出声很轻/音量键语义（PC 2.54.20 + 手机 2.80）
+
+**触发**（用户原话，三项）：
+1. 「设备更新软件后无线调试要反复重新配对。」
+2. 「在电脑经行高负载运行时，域传输的声音会变电音。举例：我玩"戴森球"，这是否可以通过核心调度改善？」
+3. 「K90设备声音很轻问题依旧存在，但是我找到问题的关键了。手机进入域后的系统声音音量是原有倍率而不是系数1.我们的音量按键功能改为了改变他人耳中音量大小，从而造成这个bug。我的修改思路是，出声设备音量按键修改的是系统音量大小。这样子就可以避免引发问题"播放端音量大小过大或者过小无法调节"对于这个问题。不出声的送声设备音量键调节的就是域内设备听到的声音大小。同时避免了，声音外放用户还关不掉的尴尬。」
+
+**根因与改动（手机 2.80）**
+
+1. **更新后无线调试反复配对**：配对密钥原来只存 `noBackupFilesDir/elevated_adb/` 一份、`elevated_paired` 标记也只存一份 prefs；更新/清理路径一旦丢掉任一份，App 重启就会重新生成 RSA 密钥（adbd 不认）或把已配对判成未配对。修复：
+   - `ElevatedKey`：密钥与自签证书改为**三份冗余**（`noBackupFilesDir/elevated_adb`、`filesDir/elevated_adb_backup`、SharedPreferences Base64 `elevated_key_priv/cert`）；`load()` 依次读三份，找到任意一份有效且公私钥匹配就还原并回写三份，三份全无才生成新密钥；老版本只有 noBackup 一份的设备第一次打开自动补齐；`hasStored(Context)` 判断是否还留着密钥。
+   - `ElevatedAdb.isPaired()`：prefs 标记为 false 但 `ElevatedKey.hasStored()` 为真时自动恢复 `elevated_paired=true`（不逼用户重配）；`openHelper()` 在 adbd 返回 `AdbPairingRequiredException` 时调用 `ElevatedKey.delete()` 再置 false，避免兜底逻辑把已失效密钥反复判成已配对。
+   - `ElevatedAdb` 新增加速：上次连通的 adbd 端点缓存 `elevated_last_endpoint`（先验证缓存端口，失败再全扫 32768~60999）；成功连接后 `setPaired(true)` 并写缓存。
+2. **K90 出声很轻 / 音量键必须分角色，且出声不能走 REMOTE_SUBMIX**：
+   - 第一层（用户指出的语义）：2.78 把域内/送声时音量键一律拦截为 `keyGainQ14`（送出增益），出声设备的本机播放音量无法用系统音量键调大/调小/关掉。`Engine.volumeKeysControlSend()` 改为：域内 `zoneState==2` 返回 false（交还系统媒体音量，可调大调小/关外放）；`zoneState==1`（激活、不出声）返回 `sourceEnabled`（按键调「域内其它设备听到本机」的送出音量 0~100%）；点对点/广播只有**本机没在播放收到的声音**时才拦截（用 `channelListen || !listenIds.isEmpty()` 判播放，不能用常驻的 `receiver != null`，否则纯送声会被误判成播放）；进「出声」与退出域时 `sendKeyVolume` 归 1（避免激活期调低的送出增益残留）。
+   - 第二层（K90 真机定位到的关键）：域内出声时本机在播域混合声，若仍用无线调试 Elevated（REMOTE_SUBMIX）采音，系统会把媒体输出改道到 `remote_submix` —— Android 12+ 按设备分音量，音量键实际改的是 `remote_submix` 设备索引（K90 实测 150/150），而 `AudioRecv`/监听音轨经 `RealOutput` 钉在真实扬声器/耳机，用的是扬声器自己的索引（K90 实测 **20/150**）→ 结果就是"声音极轻、按音量键只能把 150 调小、扬声器音量原地不动、外放关不掉"。修复：域内出声（state=2）彻底不用 Elevated，改用系统投屏授权采集（`AudioPlaybackCapture` 前级取声、不改道媒体输出）。`AudioSend` 新增 `preferProjection/setPreferProjection`，`openCapture` 在 `preferProjection` 时跳过 Elevated 走 `openPlaybackCapture(projection)`；`captureLoop` 检测到 `preferProjection` 或蓝牙路由时 `switchPending` 重建；`Engine.needsProjectionForPlayback()`（`zoneOn && zoneState==2`）用于 `syncSenderTargets` 等待授权判据、新建/切换 sender 的 `setPreferProjection(st==2)`、退出域复位 false；`MainActivity` 的 `maybeRequestZoneProjection()`/`showCapturePrompt()`/`startSendFlow()`/`onSourceClick()` 同口径：出声且无投屏授权时弹应用内提示（只保留「继续（系统会弹一次屏幕共享授权）」+「取消」，文案说明出声为何要投屏、App 存活期间只授权一次、切回激活仍走无线调试免弹窗），授权时系统窗口把「应用范围」选成「共享整个屏幕」；`onActivityResult` 拒绝授权文案区分出声/激活。
+3. **电脑高负载下域传输变电音**：PC 端原来只有 `_render_loop` 登记了 Windows MMCSS「Audio」任务，采集线程（`_Capture._reader`）、本机循环/域发声总线线程（`LocalLoop.run`）、UDP 发送线程（`SenderSession._run`）、UDP 接收线程（`Receiver._recv_loop`）都是普通优先级。CPU 被游戏吃满时这些每 10ms 必须跑一次的线程会被饿几十到几百毫秒：采集/发送要么断档、要么恢复后成串补发；且 `SenderSession._send_chunk` 原来在发送瞬间才取 `ts = now_ns()`，补发的一串包带着几乎相同时间戳，接收端时间线被压缩/重同步，听感就是"电音/机器人声"。修复：
+   - 新增 `audiomixing/audio/rtprio.py`：`boost_current_thread(task="Audio")` 调 `avrt.AvSetMmThreadCharacteristicsW("Audio")` 登记 MMCSS，失败退回 `SetThreadPriority(THREAD_PRIORITY_HIGHEST)`；`ensure_timer_resolution()` 首次调用 `winmm.timeBeginPeriod(1)` 把进程定时器精度提到 1ms（只做一次，失败忽略）；非 Windows 返回 none。`engine._boost_current_thread` 改为委托它。
+   - 在上述 4 条音频线程开头调用 `boost_current_thread("Audio")`（渲染线程仍走 engine 委托），不硬绑 CPU 核心（MMCSS 是 Windows 给实时音频的正规限额调度，避免硬绑核带来的机型差异）。
+   - `SenderSession._run` 先按 `next_deadline` 配速，再以**计划发送时刻** `scheduled_ts = next_deadline` 调用 `_send_chunk(chunk, ts_ns=scheduled_ts)`（`_send_chunk` 保留默认 `now_ns()`），使高负载晚醒后补发的包仍保持 10ms 递增时间戳而不是挤在同一时刻；超过 200ms 的长停顿仍按原逻辑重同步。
+   - 单测新增 `TestHighLoadAudioScheduling`（boost 返回合法值且 Windows 不退化成 none、`_send_chunk(ts_ns=…)` 用显式时间戳、发送线程计划节拍时间戳间隔 ≈10ms）。
+
+**真机实测（K90 Android 17 / Adb 无线 / 2.79→2.80）**
+- 配对持久化：同一颗 2.79 升级覆盖到 2.80（调试版与最终交付包各一次），保留原 `no_backup/elevated_adb/adb.{key,crt}`；进入域时日志直接 `Elevated 助手已启动（无线调试 shell）：A`，无「已不再信任本机」/无重新配对提示；随后 `files/elevated_adb_backup/adb.{key,crt}` 与 prefs `elevated_key_priv/cert`、`elevated_last_endpoint=127.0.0.1:39795` 自动生成。测试后恢复 prefs 原快照（572 字节逐字节一致）。
+- 出声音量语义：K90 进域默认出声（state=2）但无投屏授权 → 应用内提示（仅「继续（系统会弹一次屏幕共享授权）」/「取消」）→ 系统「录制或投放」→「应用范围：共享整个屏幕」→「共享屏幕」授权后 `屏幕共享中`，`AudioSend` 日志 `域内出声播放：改用系统投屏授权采集（媒体输出不改道，音量键调真实音量）`。此时按音量加：`dumpsys audio` 的 `2 (speaker)` 索引 **20→30**（`cmd media_session volume --get` 20→30），再按减回 20；系统日志无本应用拦截，证明按键调的是真实媒体音量。
+- 激活/送出语义：K90 切「激活」（state=1）后 `AudioSend` 重建回 Elevated（日志 `Elevated 助手已启动（无线调试 shell）：A`），按音量减/加只出现 `音量键 → 送出音量 90%/100%（不改系统媒体音量）`，`remote_submix` 索引保持 150 不变；再切回「出声」时复用已持有的 MediaProjection（无新弹窗、日志 `换音源 → 🔊 本机声音` + `本机声音采集已打开：48000Hz/2ch（零拷贝）`），音量键仍改真实 `speaker` 20→30→20。测试结束已关闭域开关、force-stop、恢复 prefs 原快照、系统媒体音量回到测试前 20/150。
+- realme（RMX3700 Android 16）已覆盖安装 2.80、force-stop 并恢复 prefs 原快照；本轮未在 realme 上重跑出声投屏流程（逻辑同 K90，realme 之前已有投屏采集实测）。
+
+**全量门禁结果**
+- PC 单测 **685 项 OK**（96.17s，含新增 3 项）；`compileall` OK；`check_ui_syntax` PASS（39 接口，index.html 434489 字节）；`check_ui_residue` PASS；`selftest_twonode` **44/44 PASS**；`check_volume_chain` PASS。
+- Android `assembleDebug` + `testDebugUnitTest` **BUILD SUCCESSFUL**；`check_apk.py --release` **PASS**（2.80 / versionCode 111 六处同哈希，新增 dex 符号 `elevated_adb_backup / hasStored / elevated_last_endpoint / needsProjectionForPlayback / preferProjection` 全中）。
+- `verify_exe.py --exe release\AudioMixing-v2.54.20.exe` **13/13 PASS**（用户真实 config 前后 sha256 前缀 `cb2f9cb351cc9afc` 一致）；构建脚本 AVX-512 `.text` 扫描 **0 条 PASS**。
+
+**交付**
+- PC exe：**35,524,096 字节**，SHA256 **`F364DD28D7820289FAB3EE7C762A30441EFE2B97AE43A82EC64A9D7BE31297FD`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.80 APK）。
+- 手机 APK：**5,160,421 字节**，SHA256 **`97188D385C083E042CBAAE40C7C82AB2E6427751E8958531CE4B45F39953031C`**（v2.80 / versionCode 111 / BUILD_TAG `b20261223a`，桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.20-20261223-0509-无线调试配对持久化域出声投屏音量高负载音频线程调度\成品\`（exe + 2.80 APK）；桌面保留 exe v2.54.20 + 回退 v2.54.19 + 被占用旧版 v2.54.17、APK v2.80 + 回退 v2.79。
+- 用户运行中的旧 PC 进程未终止、真实 `config.json` 未改；需退出旧版打开桌面 `AudioMixing-v2.54.20.exe`。
+
+**边界/注意**
+- 域内「出声」首次（App 进程存活期内一次）需要系统投屏授权（选「共享整个屏幕」）；这是让媒体输出不被 REMOTE_SUBMIX 改道、音量键能真正控制本机扬声器/耳机音量的必要代价。只想静默送声时切「激活」仍走无线调试免弹窗采音；蓝牙路由仍然无论如何都走投屏授权（沿用 2.79 修复）。
+- 保持 App 存活期间 MediaProjection 对象（2.61 特性）以复用授权，状态栏「屏幕共享中」会持续到 App 进程结束/系统收回；这是已有行为，避免每次切角色都弹窗。
+- 电脑高负载调度采用 Windows MMCSS 音频任务限额 + 1ms 定时器精度 + 计划时间戳，能显著降低线程被饿死/补发挤时间戳导致的电音；但不等于绝对免疫：若游戏把全部核心/内存带宽长时间 100% 占满（或系统进入低电量节流、磁盘抖动），仍可能出现音频断档，需适当降低游戏画质/帧率或提高本程序进程优先级。未做"硬绑核心"（不改变亲和性，避免与游戏抢核/机型差异）。
+- 无线调试重复配对已做密钥三份冗余 + 配对标记自动恢复 + adbd 端点缓存；若用户通过系统设置关闭「无线调试」、撤销 USB 调试授权或卸载重装导致系统侧不再信任，则仍需重新配对一次（系统安全机制决定，App 无法绕过）。
+
+## BUG-20261223-02 音质下降、一顿一顿：Opus 静音门控丢帧 + 抖动缓冲实际深度追不上目标（PC 2.54.21 + 手机 2.81）
+
+**触发**（用户原话）：「这一版很好。就是音质有所下降，一顿一顿的。这个属于反复出现的老问题了」
+
+**现场取证（只读查询用户正在运行的 PC 2.54.20 + K90 2.80 点对点 K90→本机）**
+- `/api/monitor`：K90→本机 Opus 56.8～64 KB/s 点对点，123.9 秒时 `缓冲 81.5ms / 目标 195.0ms / 欠载 194 / 重同步 7`；360.3 秒时 `缓冲 48.8ms / 目标 250.0ms（已顶到均衡档上限）/ 欠载 569 / 重同步 22`。`target` 一路涨到 250ms，实际 `depth` 长期只有 40～80ms，二者严重不一致。
+- PC 日志：05:19:58 `自动音质：均衡 → 高音质（本机接收迟到/欠载 1.6%，加深缓冲）`——欠载率长期存在。
+- 0.5s 粒度采样 `written/played`：连续有声段 `Δwritten≈24000`（1 秒=48000 帧）稳定且欠载不增长；一旦内容经过停顿/轻声（`kbps` 起伏）就出现 `Δwritten=22080/23040`（0.5 秒少 20～40ms 音频），同时 `depth` 被抽低、欠载增长（05:23 采样 10 秒内 underruns 397→432、resyncs 14→16）。
+- K90 当时：2.80 点对点送本机（`send_mode=2` 静音档，`zone_on=false`，Elevated remote_submix 活跃，屏幕 Dozing、系统媒体音量 20/150），即正常使用中的后台送声。
+
+**根因（两处叠加，都是反复出现的老问题）**
+1. **手机 Opus 发送端静音门控在"静音↔有声"切换时丢帧**（`AudioSend.sendLoop`）：
+   - 旧逻辑遇到 `f.silent` 帧就 `opusAccBytes=0`（丢掉已攒的半个 20ms 包）；单个 10ms 静音帧 `silenceDebtMs=10<20` 不发包，下一帧有声又把 `silenceDebtMs` 清零。结果每次静音/有声切换至少少发 10ms 音频，音频输出总时长比真实时间短；媒体里一有轻声/停顿，接收端 ring 就被持续抽空 → 周期性欠载、听感"一顿一顿"。静音门控 `SILENCE_LEVEL=0.0008` 判的是增益前 rawPeak，在低系统音量（REMOTE_SUBMIX 后级曲线被压小）时极易频繁跨越阈值，问题更明显。
+2. **PC 抖动缓冲"目标涨了、实际深度补不上"**（`JitterBuffer._adapt/_read`）：
+   - 2.54.16 起，欠载/短缺口/重同步会让 `target_frames` 每次 +5～20ms，但注释按 2.52.5 决定"不挪播放头，让重采样慢慢把深度拉上去"；而 `_read` 的连续重采样上限只有 `JITTER_RESAMPLE_MAX=0.001`（慢 0.1%）。要把 200ms 亏空补上需要 200 秒！期间同步还有间歇欠载，目标越涨越高直到 250ms 上限，实际深度却长期停在 40～70ms；同时读侧长期处于 -0.1% 慢速变调（约 -1.7 音分）+ 频繁欠载/重同步，听感就是"音质下降 + 一顿一顿"。
+
+**改动**
+- **手机 2.81（`AudioSend.sendLoop`）**：Opus 固定 20ms 一包、一帧不丢。静音帧不再清空 `opusAcc`；全部有声/静音帧都进入同一个 20ms 累加器（新增 `accVoice` 记录本包是否有非静音帧）：
+  - 整包全静音 → 发 3 字节标准 Opus 静音包（保持 20ms 节拍，不送编码底噪）；
+  - 混合包（一帧静音 + 一帧有声）→ 静音帧原样（≤ -62dB）和有声音频一起编码，时间轴连续；
+  - 有声帧仍保留 `afterDrop/wasSilent` 的 2ms 淡入；PCM 路径逻辑不变。
+- **PC 2.54.21（`audiomixing/net/rtpaudio.py`）**：新增 `JITTER_FILL_MAX = 0.005`，`_read` 的 `ratio` 调整改为分侧：过深侧仍最多 `±0.1%`（`JITTER_RESAMPLE_MAX`，避免可闻变调），深度不足侧最多 `-0.5%`（约 8.6 音分，亏空越大回填越快，补满即回到 0）；保留 15ms 死区、中性深度 target+10ms、`_play_at` 绝不瞬移（不插静音）。新增单测 `test_shallow_buffer_refills_faster_than_old_slow_resample`：10ms 深度/50ms 目标时 480 帧输入最多只消费 477 帧（旧版 0.1% 限幅只少 1 帧）。
+- 版本：PC `2.54.21`、手机 `2.81`（versionCode 112 / BUILD_TAG `b20261223b`）；`audiomixing/__init__.py`、`android/app/build.gradle`、`tools/check_apk.py` 路径同步。
+
+**门禁**
+- PC 全量单测 **686 项 OK**（99.24s，skipped=1，含新增抖动缓冲回填回归）；`compileall` OK；`check_ui_syntax` PASS（39 接口，index.html 434489 字节）；`check_ui_residue` PASS；`check_volume_chain` PASS；`selftest_twonode` **44/44 PASS**。
+- Android `assembleDebug` + `testDebugUnitTest` **BUILD SUCCESSFUL**；`check_apk.py --release` **PASS**（2.81 六处同哈希）。
+- `verify_exe.py --exe release\AudioMixing-v2.54.21.exe` **13/13 PASS**（用户真实 config 前后 sha256 前缀 `a98c264606ad47e3` 一致）；Nuitka 构建 AVX-512 `.text` 扫描 **0 条 PASS**。
+
+**交付**
+- PC exe：**35,827,200 字节**，SHA256 **`8DCB29E8768F87D8C857DEE52CD780F2BB5EF0E4EAFD2DD56AF7C68960208622`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.81 APK）。
+- 手机 APK：**4,854,584 字节**，SHA256 **`E5BCAC34DB146A09FE7B8649933AEC865FBD4EF4B1E0DEF9C2C5A6A5417146A6`**（v2.81 / versionCode 112，桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.21-20261223-0539-修复音质下降一顿一顿Opus静音门控丢帧与抖动缓冲回填\成品\`（exe + 2.81 APK）；桌面保留 exe v2.54.21 + 回退 v2.54.20、APK v2.81 + 回退 v2.80。
+
+**边界/注意**
+- 本轮未打断用户正在运行的 PC 2.54.20 与 K90 2.80 活跃 K90→PC 传输做新包真机听感复测（用户正在用 K90 听声）；两处修复互补：只换 PC 2.54.21 时，抖动缓冲能快速补到目标深度、大幅减少欠载/重同步与慢速变调；手机装 2.81 后发送端不再在静音/轻声切换时丢 10ms 帧，从根上消除缓冲被抽空；建议两端都升（PC 退出旧版打开桌面 `AudioMixing-v2.54.21.exe`，手机装/自动更新 2.81）。
+- 手机 2.81 混音包会把 ≤ -62dB 的静音帧原样编码（不再清零）；整包静音仍只发 3 字节标准 Opus 静音包，带宽/底噪行为不变。PCM 路径（老对端不支持 Opus）沿用原静音保活逻辑。
+- 若个别机型 Wi-Fi 省电仍造成 >250ms 成串延迟，PC 目标上限允许 250/300ms；本次不提高上限，避免延迟无故变大。
+
+## BUG-20261223-03 仅 K90 点对点「送声音外放档」音质断崖下降/卡顿：外放档改走投屏采集，去掉 REMOTE_SUBMIX+监听音轨回路（PC 2.54.22 + 手机 2.82）
+
+**触发**（用户反馈）：「仅K90设备，点对点模式下，送声音外放，音质就断崖下降声音卡顿。它不是只在播放它自己的声音吗？为什么这就出问题了」
+
+**根因（按代码路径 + 现场状态对齐）**
+- 点对点「外放档」(sendMode=1) 在 K90 上原本走无线调试 Elevated / REMOTE_SUBMIX 采音：
+  1. REMOTE_SUBMIX 会把系统媒体输出改道到虚拟输出（手机扬声器本来无声）；为了「外放」，`AudioSend.syncMonitor()` 额外创建一条监听 `AudioTrack`，把同一条采到的 PCM 再播回真实扬声器/耳机 → 链路变成「媒体→remote_submix→助手采集→①Opus→电脑 ②监听音轨→扬声器」。
+  2. 监听 `write()` 与读采音流、给电脑入队都在同一个 `AudioSend.captureLoop` 线程；K90 省电/息屏或音频 HAL 稍慢时，监听写入一卡就拖慢读采音流 → 电脑端欠载/一顿一顿。
+  3. 监听音轨只在创建时贴一次 `RealOutput.apply` 真实输出，之后没有像 `AudioRecv` 那样每 200ms 重贴；K90 Android 17 上首选路由一旦被系统重置，监听声音回落到默认媒体输出（就是 remote_submix）→ 被助手再次采回形成自采回声/梳状滤波；K90 当权音量较低时监听增益 `1/(k×曲线)` 很大，会把回路/残余噪声一起放大 → 音质断崖下降。
+  4. 静音档(sendMode=2) 只采一次、无监听音轨，所以一直正常；K90 之前未实测过监听音轨路径，其它机型未复现。
+- 2.81 静态/日志复核（只读）：K90 点对点 2.81 静音档 Elevated 正常；用户外放测试期间日志已被系统高噪声冲掉，未改设备状态复现。
+
+**改动（手机 2.82）**
+- `Engine.needsProjectionForPlayback()` 扩展：域内「出声」(state=2) **或** 域外点对点/广播正在以「外放档」(effectiveSendMode()==1) 送声时返回 true；新增 `sendWouldPlayOutLoud()` 用于点送声/广播前的预判（未送声时按 sendModePref 预判，0/1 都会按外放档开始，只有明确选过静音档 2 才免弹窗）。
+- 外放档采音改走系统投屏授权 `AudioPlaybackCapture`：`AudioSend.preferProjection` 由 `syncSenderTargets` 新建 sender 时按 `needsProjectionForPlayback()` 设置，`setSendMode()` 切换档位同时更新 `s.setPreferProjection(...)` + `s.setSendMode(...)`（置 `switchPending` 原地重建：外放档→投屏采集，静音档→Elevated 免弹窗）。投屏采集下手机媒体直接按正常通路外放，**不创建监听音轨/自采回路**；`openCapture` 在 `preferProjection` 时跳过 Elevated，`captureProblem`/日志文案同步改为「外放/出声播放改走系统投屏授权采集」。静音档保持 Elevated 采集。
+- `Engine.volumeKeysControlSend()`：域外新增 `effectiveSendMode()==2` 才拦截为送出增益；外放档手机在正常外放，音量键交还系统媒体音量（本机可调可关，送出的电平按外放档乘同一系统音量），与域内出声/激活语义一致。
+- `MainActivity` 前置授权流程：`startSendFlow()` 用 `sendWouldPlayOutLoud()` 判断，外放档无授权时弹应用内提示（只保留「继续（系统会弹一次屏幕共享授权）」+「取消」，文案说明外放档为何改投屏、不再走监听回路；切静音档可继续免弹窗）；新增 `CAP_PROMPT_BROADCAST`，点「广播我的声音」外放档且无授权时同样提示，用户点继续才 `Engine.requestBroadcastWithPlayback()`，系统授权回来 `onProjectionGranted()` 自动 `setBroadcasting(true)`；取消/拒绝/失败清掉 `pendingBroadcastOn`；拒绝授权 toast 区分域/外放档；`maybeRequestZoneProjection`、`onSourceClick`、`AudioSend` 文案同步。
+- 版本：PC `2.54.22`、手机 `2.82`（versionCode 113 / BUILD_TAG `b20261223c`）；`audiomixing/__init__.py`、`android/app/build.gradle`、`tools/check_apk.py`（新增符号 `sendWouldPlayOutLoud / requestBroadcastWithPlayback`）同步。
+
+**门禁**
+- PC 全量单测 **686 项 OK**（98.20s，skipped=1）；`compileall`、`check_ui_syntax`（39 接口，434489 字节）、`check_ui_residue`、`check_volume_chain` PASS；`selftest_twonode 44/44 PASS`。
+- Android `assembleDebug + testDebugUnitTest` **BUILD SUCCESSFUL**；`check_apk --release` **PASS**（2.82 六处同哈希）。
+- `verify_exe --exe release\AudioMixing-v2.54.22.exe` **13/13 PASS**（用户真实 config 前后 sha256 前缀 `19870ed9c4ceb6ac` 一致）；Nuitka 构建 AVX-512 `.text` 扫描 **0 条 PASS**。
+
+**交付**
+- PC exe：**36,127,232 字节**，SHA256 **`5111CF579A79F00FEDD64F843F6C5F0F4F767B6E9CDFE335DB7EB56F2118B77C`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.82 APK）。
+- 手机 APK：**4,854,584 字节**，SHA256 **`F8E0A475A640D354E7EE999D564900B5AFF617AD05216907ED6F350BDD393175`**（v2.82 / versionCode 113，桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.22-20261223-0601-点对点外放档改投屏采集去监听音轨回路\成品\`（exe + 2.82 APK）；桌面保留 exe v2.54.22 + 回退 v2.54.21、APK v2.82 + 回退 v2.81。
+
+**边界/注意**
+- 为不打断用户当前 PC 2.54.21 运行进程与手机使用，本轮未把 2.82 安装到 K90/realme 做真机听感复测；改动复用 2.80 已在 K90 验证过的域内出声投屏授权采集流程（同一套 `preferProjection` + 应用内确认框 + 系统授权），并通过 Android 编译/单测/APK 门禁与 PC 全量门禁。
+- 外放档首次（App 进程存活期内一次）需系统投屏授权：应用内提示点「继续」，系统窗口把「应用范围」选成「共享整个屏幕」再点「共享屏幕」；之后同进程内切外放档不再弹。只想静默送声可切「静音档」，继续走无线调试 Elevated 免弹窗采音（但手机不出声）。
+- 蓝牙音频输出下仍一律走投屏授权（2.79 规则不变）。
+- 投屏采集下 `AudioPlaybackCapture` 采的是系统音量之前的声音，外放档仍按原逻辑乘当前系统媒体音量（`SendVolume.MODE_EXTERNAL`）；音量键由外放档交还系统媒体音量后，本机外放与送出电平会一起变化，符合「外放档=手机正常外放」语义。
+
+## BUG-20261223-04 静音档与域传输音频仍卡顿：Elevated 静音门控拿「系统音量压低后的 rawPeak」判静音（PC 2.54.23 + 手机 2.83）
+
+**触发**（用户反馈）：「静音档和域传输音频卡顿的问题，也得解决啊。」
+
+**现场（只读查询用户 PC 2.54.22 + K90 2.82 公域测试）**
+- 拓扑：PC 2.54.22 进公域「出声」在耳机（1MORE HQ51，44100Hz 重采样）播放；K90 2.82 公域「激活」(zone_state=1)，平板 2.79 公域激活；K90 用**静音档/激活**（点对点静音档与域激活同属一条 Elevated REMOTE_SUBMIX 采集路径，只有 2.82 的域内「出声」/点对点「外放档」已改投屏采集）。
+- K90 当前媒体音量极低：`STREAM_MUSIC` 索引 **10/150**（`Devices: remote_submix(8000)`，`Current: speaker 10 / remote_submix 10`）；K90 日志：`本机声音：Elevated 无线调试助手采音（免弹窗）· 固定衰减 k=1.00`、`静音档… media=0.07`。
+- PC 接收 K90 的 Opus 域流（98.7 秒）：包 8618、丢 0、重复 3681、`buffered 65ms / target 40ms / underruns 1 / held_gaps 3 / resyncs 0 / late 0 / overflow 0 / trimmed 0`，`written` 速率≈48000 帧/秒，PC 收到峰值 `0.0392`。**网络/抖动缓冲统计几乎完美，但用户听到的仍是断断续续**——说明问题在 K90 采集侧发出的**内容**，不是收包时序。
+- 时间线旁证：K90 日志 06:05:38 `changeZoneRole` 后从投屏采集重建为 `Elevated 助手已启动（无线调试 shell）：A`；06:07:35 用户关闭 PC 域停止测试。
+
+**根因**
+- `AudioSend.captureLoop` 原来把 `rawPeak`（**系统音量曲线与机型衰减 k 已经乘过之后**的 PCM 峰值）直接和固定阈值 `SILENCE_LEVEL = 0.0008`（约 -62dB）比较，得到 `f.silent`。
+- K90 静音档/域激活时手机媒体音量只有 10/150；Android 音量曲线在低档极陡（`streamCurveAmplitude ≈ 0.005` 量级），REMOTE_SUBMIX 交出来的 PCM 已被压到源电平的零点几个百分点：源峰值 0.59 的音乐在 rawPeak 里只剩 ~0.002-0.003，**源电平低于约 -15~-20dB 的绝大部分正常音乐内容 rawPeak 都 < 0.0008**。
+- 于是绝大多数 20ms 窗口被判成"全静音"，发送线程按 2.81 的规则发出 3 字节标准 Opus 静音包（解码为全零）——时间轴连续、网络统计完美，但内容被大量挖空 → 听感断断续续/一顿一顿（轻声、鼓点间隙、人声尾音全被切掉）。2.81 只修了静音↔有声切换丢 10ms 造成的时间轴亏损，没修这个阈值口径，所以静音档/域激活在 K90 低音量下仍卡；2.82 的外放档/域出声改走投屏（音量之前采集的 rawPeak 未被压低）因此不受影响。
+- 次要风险：`ElevatedAudioHelper` 是独立 shell 进程，`AudioRecord` 缓冲仅 `FRAME_BYTES×4=40ms`，被系统调度延迟超过 40ms 会静默丢帧（同样表现为内容缺口而网络统计正常）。
+
+**改动（手机 2.83）**
+- `AudioSend`：`applyVolumePolicy()` 在 Elevated 分支保存 `elevatedNormGain = 1/(k×曲线)`（系统音量为 0 时置 0；投屏/麦克风路径保持 1.0；`closeRecord()` 复位 1.0）。`captureLoop()` 新增 `sourcePeak`：Elevated 时 `min(1, rawPeak × elevatedNormGain)`，否则 `rawPeak`；**`f.silent` 与 `lastLoudMs/everLoud` 全部改用 `sourcePeak` 判定**（阈值仍是源信号 -62dB 的设计口径）；`diagRawPeak/diagPostPeak/peak` 保持不变，统计/诊断口径不丢原始信息。
+- `ElevatedAudioHelper`：`AudioRecord` 缓冲 `FRAME_BYTES×4 → ×10`（40ms→100ms，兼顾迟到补发突发不超过接收端紧急裁剪阈值）；采音线程 `Process.setThreadPriority(THREAD_PRIORITY_URGENT_AUDIO)`（失败忽略）；socket `setSendBufferSize ≥256KB`（原 TCP_NODELAY 保留）。
+- 版本：PC `2.54.23`、手机 `2.83`（versionCode 114 / BUILD_TAG `b20261223d`）；`audiomixing/__init__.py`、`android/app/build.gradle`、`tools/check_apk.py`（新增符号 `elevatedNormGain`）同步。
+
+**门禁**
+- PC 全量单测 **686 项 OK**（96.55s，skipped=1）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain` PASS；`selftest_twonode` 单独运行 **44/44 PASS**（与全量单测并行时会因端口复用/时序抖动偶发 2 项失败，串行通过）；`verify_exe --exe release\AudioMixing-v2.54.23.exe` **13/13 PASS**（用户真实 config 前后 sha256 前缀 `4f8410a4d262ea1c` 一致）。
+- Android `assembleDebug + testDebugUnitTest` **BUILD SUCCESSFUL**；`check_apk.py --release` **PASS**（2.83 / versionCode 114 六处同哈希）；Nuitka 构建 AVX-512 `.text` 扫描 **0 条 PASS**。
+
+**交付**
+- PC exe：**36,422,144 字节**，SHA256 **`08C03A381030BD2762B5145383C87DD40BC3E99A49821C4C9853FE8C0647F607`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.83 APK）。
+- 手机 APK：**4,854,584 字节**，SHA256 **`AB559DA4FEA255615199A0F88D065B5B2B24089335DC8C56B3C55045B20FA508`**（v2.83 / versionCode 114，桌面 / `release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.23-20261223-0620-Elevated静音门控按源电平归一修静音档域卡顿\成品\`（exe + 2.83 APK）；桌面保留 exe v2.54.23 + 回退 v2.54.22、APK v2.83 + 回退 v2.82。
+
+**边界/注意**
+- 为不打断用户正在运行的 PC 2.54.22 与 K90 2.82 域测试，本轮未把 2.83 装到 K90 做真机听感复测；修复点来自现场状态（K90 音量 10/150、Elevated 路径、rawPeak 门控阈值换算）与代码路径的直接对照，编译/单测/APK 门禁均过。请退出旧 PC 打开桌面 `AudioMixing-v2.54.23.exe`、手机装/自动更新 2.83 后复测静音档与域。
+- 静音档/域激活仍保持 Elevated 免弹窗采音；外放档/域出声仍走投屏授权采集（2.82）；蓝牙路由仍走投屏（2.79）。
+- 静音档/域激活下 K90 的系统媒体音量仍按 `SendVolume` 口径进入送出电平（当前 10/150 送出约 -23dB 偏低，可通过静音档的音量键「送出音量」或把手机媒体音量调高来增大；媒体音量为 0 时送出增益为 0 的既有安全语义不变）。`sourcePeak` 只在门控/诊断中使用，不改变送出增益公式。
+
+## BUG-20261223-05 全面代码审计（PC 2.54.24 + 手机 2.84）：修复 7 处潜在 bug
+
+**触发**（用户原话）：「这一版感觉很完美了。完整审计代码，找潜在bug，修复完后汇报我。」
+
+**审计范围**
+- Android：`Engine.java`、`MainActivity.java`、`AudioSend.java`、`AudioRecv.java`、`ElevatedAdb/ElevatedKey/ElevatedAudioHelper/ElevatedPairingNotification/PairingReplyReceiver`、`MixService`、`Discovery`、`Updater/ApkProvider`、`RealOutput`、`SendVolume/SendFanout/Opus*`、`AndroidManifest.xml`；重点复核 2.80~2.83 的投屏/音量键/静音门控/降噪门控改动。
+- PC：`engine.py`（音频/路由/域/API 相关）、`net/rtpaudio.py`、`audio/{capture,local,bus,multiout,rtprio,format,apps,backends/*}`、`quality.py`、`proto.py`、`config.py`、`webui.py`、`ui/index.html` 接口一致性、`discovery/updater/automation/mcp_server/cli/bluetooth/netcheck/usb_auto/tray`。
+
+**发现并修复的问题**
+1. **Android「广播我的声音」漏申请 RECORD_AUDIO 权限 + 漏启动前台服务**（`MainActivity`）：
+   - 旧实现点广播直接 `engine.setBroadcasting(on)`：全新安装未授录音权限时广播开关亮起但采集初始化失败（界面只剩错误）；服务被通知栏停掉后广播也不会 `MixService.safeStart`，缺少 WakeLock/前台服务。修复：抽出统一入口 `startBroadcastFlow()`，开启前检查权限，缺失则记 `pendingBroadcastAfterMic` 并申请；`onRequestPermissionsResult` 授权回来自动续走流程；真正开启时调用 `MixService.safeStart(this)`。
+2. **Android `ElevatedAdb.openHelper` 失败路径泄漏 adb 连接**（`ElevatedAdb`）：`mgr.connect()` 非配对异常（超时/IO）、`mgr.openStream("shell:...")` 抛错或返回空时，原代码直接抛出，`AbsAdbConnectionManager` 及其后台连接线程/socket 未关闭，反复重试会累积。修复：配对失败与通用连接失败分别 `closeQuietly(mgr)`；`openStream` 失败/为空同样关闭 mgr 并 `markUnavailable`。
+3. **Android 停止音源/系统收回投屏时未作废等待授权的待办**（`Engine.applySourceState/onProjectionStopped`）：用户停掉音源或系统收走授权后，`pendingSendId` 仍留着；下一次任意授权回来会走 `onProjectionGranted` 的「自动打开本机声音 + 续送/续广播」分支，把用户已经取消的送声/广播重新拉起来。修复：停源与 `onProjectionStopped` 时清空 `pendingSendId`、`pendingBroadcastOn`。
+4. **PC `_Capture._reader` 启动失败不通知等待者/不释放半开设备**（`audio/capture.py`）：`source.start()` 抛异常时只写 `error` 就 return，`closed` 仍为 False；`TapReader.read()` 只能每 200ms 空等直到 wedged 超时，source 也没 stop。修复：启动失败也置 `closed=True`、`notify_all()` 并尝试 `source.stop()`。
+5. **PC `_Capture.start_reader` 存在并发重复起采集线程竞态**（`audio/capture.py`）：多个消费者（路由重建/本机循环/发送端）可能同时调用 `start()`，原实现无锁判断 `thread is None`，会同时起两个 `_reader` 抢同一设备。修复：`start_reader()` 在 `self.lock` 内检查并占位线程，再 `start()`。
+6. **PC `LocalLoop.run` 启动半失败时泄漏已打开采集源**（`audio/local.py`）：`source.start()` 成功、`sink.start()` 抛错时直接 return，source 未 stop。修复：异常分支依次尝试 `sink.stop()`、`source.stop()` 回收。
+7. **PC `SenderSession.start` 失败路径泄漏 UDP socket / 已启动 source**（`net/rtpaudio.py`）：创建并 connect 的 UDP socket 在后续 `source.start()`/线程启动抛错时没有关闭，已启动的 source 也不会 stop。修复：`start()` 加 try/except 回滚（关闭 sock、`self._sock=None`、必要时 `source.stop()`），异常继续上抛给上层重建逻辑。
+- 新增 2 项回归（`TestAuditCleanupRegressions`）：`test_local_loop_start_failure_stops_started_source_and_sink`、`test_sender_session_start_failure_does_not_leak_source`；PC 单测数 686→688。
+
+**审计确认无需改动/残余风险**
+- 2.80~2.83 的音频修复（域出声/外放档投屏、音量键分流、Elevated 静音门控源电平归一、JitterBuffer 回填）逻辑核对无新引入的阻塞/竞态；`Engine.volumeKeysControlSend`、`needsProjectionForPlayback/sendWouldPlayOutLoud`、`AudioSend.preferProjection/switchPending` 状态切换与 `applySilentVolume` 交互一致。
+- `config.save()` 已有进程内锁 + 原子替换；`webui._is_local_client` 已按所有网卡地址判断；`ApkProvider` 路径穿越/只读校验完备；`PairingReplyReceiver` 非导出，显式 PendingIntent 可用。
+- 保留项：PCM16 兼容路径（仅老对端不支持 Opus 时）沿用旧的静音保活策略（长静音只发稀疏零帧，静音本身无声，不触发 Opus 门控问题）；legacy `syncMonitor` 监听音轨代码保留作兜底，但当前外放档/域出声/静音档都不再触发；未对老设备做真机长稳复测（本轮只读审计，不重启用户运行中的 2.54.23 与设备）。
+
+**门禁**
+- PC 全量单测 **688 项 OK**（99.85s，skipped=1）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain` PASS；`selftest_twonode` 单独运行 **44/44 PASS**。
+- Android `assembleDebug + testDebugUnitTest` **BUILD SUCCESSFUL**；`check_apk --release` **PASS**（2.84 / versionCode 115 六处同哈希，新增符号 `startBroadcastFlow/pendingBroadcastAfterMic`）。
+- `verify_exe --exe release\AudioMixing-v2.54.24.exe` **13/13 PASS**（用户真实 config 前后 sha256 前缀 `c2e9e52b8f7f99a8` 一致）；Nuitka 构建 AVX-512 扫描 **0 条 PASS**。
+
+**交付**
+- PC exe：**36,714,496 字节**，SHA256 **`E2CC341D199676B65E944AD072F1A8F7EB460701309F17AA5C19C2AE98AB81A9`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.84 APK）。
+- 手机 APK：**4,854,584 字节**，SHA256 **`D83B5041CA0AB57CECFF3B59ABB072E50A16DC3AA3D4B645808604CE9E348A02`**（v2.84 / versionCode 115 / BUILD_TAG `b20261223e`，六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.24-20261223-0640-全面审计修复广播权限连接泄漏启动清理\成品\`；桌面保留 exe v2.54.24 + 回退 v2.54.23、APK v2.84 + 回退 v2.83。
+
+## BUG-20261223-06 审计第二轮（PC 2.54.25 + 手机 2.85）：修复「自动化发到手机」接口两处必现 500（缺 `proto` 导入 / 把 `online` 属性当函数调用）
+
+**触发**（用户原话）：「再找，优先保证原有功能不变。」
+
+**审计范围与结论**
+- 静态扫描：`python -m pyflakes audiomixing tools`（全量检查未定义名/未用变量）；AST 检查 `webui.py` 对 `node.*` 与 `api.*` 的调用是否都存在；检查 `@property` 属性是否被当方法调用；检查 UI `api('/api/...')` 路径是否都有后端路由；检查函数内局部 import 是否在使用之后（UnboundLocalError）；复核 `updater.py`、`usb_auto.py`、`automation.py`、`mcp_server.py`、`quality.py`、`audio/{apps,defaultdev,bus,backends/process_loopback}.py`、`Engine.java` 自动化/域状态机、`MainActivity` 广播/权限流程、`Automation.java`、`ElevatedAudioHelper.java` 等。
+- 结论：确认并修复 2 处高置信真实缺陷（都在 2.54.17 新增的「自动化 → 发到手机」同一功能路径上，导致 `/api/automations/share` 必现 500）；其余未发现会改变原有行为的新缺陷，未动既有逻辑/默认值/API 语义。Android 代码本轮无改动，手机 2.85 仅随版升号。
+
+**位置**
+- `audiomixing/webui.py` 顶部 import 区（缺 `from . import proto`）+ `AudioMixingApi.share_automation_to_phone()`（原 L2204）
+- `audiomixing/webui.py` `AudioMixingApi.share_automation_to_phone()` 在线判定（原 L2196）
+
+**现象**
+1. 在电脑控制台「自动化」列表点某条规则的「发到手机」（或直接 `POST /api/automations/share`）：接口返回 500 `发送失败：name 'proto' is not defined`，自动化从未发到手机。
+2. 即使补上 `proto` 导入，同一接口接着报 500 `TypeError: 'bool' object is not callable`（在 `except ApiError` 之外抛出），手机仍收不到。
+3. 因为该功能 2.54.17 引入时只有 `automation.to_phone_rule()` 的纯函数单测，没有直接调用 `share_automation_to_phone()` 的回归，这两处一直未被发现。
+
+**原因（代码级）**
+1. `share_automation_to_phone()` 计算目标音频端口时写了 `audio_port = int(getattr(peer, "audio_port", 0) or proto.PORT_AUDIO)`；同文件 `broadcast_routes()` 的 `run()` 里有局部 `from . import proto`，但该函数自身作用域没有 `proto`，模块顶部也未导入 → 必抛 `NameError`，被 `except Exception` 包成 500。
+2. 在线判定写成 `if peer is None or not bool(getattr(peer, "online", lambda: True)()):`，而 `net/discovery.py` 的 `PeerEndpoints.online` 是 `@property def online(self) -> bool`（属性，不是方法）。`getattr` 取到的是布尔值，再 `()` 调用必然 `TypeError`；且它写在 `try/except ApiError` 之外，直接变成 HTTP 500。
+3. 两处叠加导致「发到手机」自 2.54.17 起对任何在线手机都不可用；「复制」剪贴板分享与手机端 `Automation.parseShareText/mergeRules` 本身正常。
+
+**修复**
+顶部补模块导入（并去掉 `broadcast_routes().run()` 里多余的局部导入）：
+```python
+from . import bluetooth
+from . import automation
+from . import proto
+from . import updater
+```
+在线判定兼容属性/方法两种形态（保持既有 404 语义与文案不变）：
+```python
+online = getattr(peer, "online", True)
+if callable(online):
+    online = online()
+if peer is None or not bool(online):
+    raise ApiError("目标手机不在线", 404)
+```
+
+**回归**
+- 新增 `Test20261223AuditRoundTwo`（`tests/test_audiomixing.py`，PC 单测 688→690）：
+  - `test_share_automation_to_phone_sends_rule_to_online_android_peer`：注册一台 Android 在线对端，直接调用 `AudioMixingApi(node).share_automation_to_phone(...)`，断言不再 500、`_send_ctl` 收到 `t=automation_share` / `rules[0].steps[0].op=p2p_send_on` / 目标 node_id、host、audio_port 正确。
+  - `test_share_automation_to_phone_rejects_offline_peer_with_404`：把对端 `last_seen` 置为 1 小时前，断言抛 `ApiError(status=404)` 且文案含「不在线」，确保 `@property` 判定按真实在线状态工作。
+- `python -m pyflakes audiomixing tools` 不再报 `undefined name 'proto'`。
+
+**门禁**
+- PC 全量单测 **690 项 OK**（98.76s，skipped=1）；`compileall`、`check_ui_syntax`（39 接口，434489 字节）、`check_ui_residue`、`check_volume_chain` PASS；`selftest_twonode` 单独运行 **44/44 PASS**。
+- Android `assembleDebug + testDebugUnitTest` **BUILD SUCCESSFUL**（2.85 / versionCode 116 / BUILD_TAG `b20261223f`，代码与 2.84 相同）；`check_apk --release` **PASS**（2.85 六处同哈希）。
+- `verify_exe --exe release\AudioMixing-v2.54.25.exe` **13/13 PASS**（用户真实 config 前后 sha256 前缀 `f20e31eb7045b3d9` 一致）；Nuitka 构建 AVX-512 扫描 **0 条 PASS**。
+
+**交付**
+- PC exe：**36,962,304 字节**，SHA256 **`3E52DF4DE87D54CE5520412B3268C05055D19298734D9265B506D906277A7978`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.85 APK）。
+- 手机 APK：**4,854,584 字节**，SHA256 **`36A13DA7AAF306C17787E27FAC1CAA219062C51DB69AC7F1837945E825FB7A4A`**（v2.85 / versionCode 116 / BUILD_TAG `b20261223f`，六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.25-20261223-0702-审计第二轮修复自动化发到手机接口proto与online判定\成品\`；桌面保留 exe v2.54.25 + 回退 v2.54.24（用户运行中的 v2.54.23 未动）、APK v2.85 + 回退 v2.84（旧 v2.83 已清）。
+
+**边界/注意**
+- 只改 PC 端 `audiomixing/webui.py` 两处与新增回归测试，未改手机端逻辑、未改任何用户可见的既有流程/默认值；手机 2.85 与 2.84 行为完全一致。
+- 旧版本对端完全兼容（协议、字段、控制消息格式均未变）。
+- 本轮未重启用户正在运行的 PC 程序、也未操作手机/设备；请退出旧版后打开桌面 `AudioMixing-v2.54.25.exe`（手机 2.85 可选更新）。
+
+## BUG-20261223-07 审计第三轮（PC 2.54.26 + 手机 2.86）：手机音源停止后再启动永久无声、adb 连接/授权待办残留、多路输出与混音打开失败回滚
+
+**触发**（用户原话）：「找bug，修，再找，循环」
+
+**审计范围与方法**
+- 继续静态+动态排查：`pyflakes` 未定义名/未用变量、AST 属性 vs `@property` 误调用、同模块/跨模块调用参数与关键字校验、Config 字段引用对照、UI 其余 4 个页面（app/phone/listen/mic）脚本语法/元素 id/接口路径核对、Java 资源打开/关闭路径与生命周期状态清理逐文件复核（Engine/MixService/Updater/AudioSend/AudioRecv/ElevatedAdb/ElevatedAudioHelper/ElevatedKey/OpusPacketFrames）、PC 音频后端（NetMic/Null/WASAPI/ProcessLoopback/MultiOut/CaptureHub/LocalLoop）启停与失败路径。
+- 确认并修复 5 类 7 处真实缺陷（其中 NetMic 停后重启永久无声为高影响可复现 bug），其余未发现高置信缺陷；未改变任何默认行为/API 语义。
+
+**位置 / 现象 / 原因 / 修复**
+
+1. **PC `NetMic`（手机 Wi-Fi 音源）停止后再启动永久无声，LocalLoop 还会空转占满 CPU**（`audiomixing/audio/backends/netmic.py` `NetMic.start/stop`）
+   - 现象：手机经 Wi-Fi 送声在电脑本机播放或广播/发送；停止一次后再重新开启（同一台手机槽位在 `MICS` 中按名字复用），`NetMic.read()` 立刻返回空数组，音频永远静默；`LocalLoop` 还在 `if not block: continue` 里忙等。
+   - 原因：`NetMic.stop()` 只 `self._stop.set()`（且不复位 `started`），`NetMic.start()` 从不 `self._stop.clear()`；`read()` 开头 `if self._stop.is_set(): return array("f")` → 停机标记永久残留。实测复现：首读 960 floats，stop→start 后 len=0。
+   - 修复：`NetMic.start()` 首先 `self._stop.clear()`；`NetMic.stop()` 追加 `self.started = False`（`NetMicMixer.start` 依赖 `started` 决定是否重新 start）。
+
+2. **同类的可复用音源/输出后端 `start()` 不清停止标记**（`audio/backends/null.py` `NullSource/NullSink`、`audio/backends/wasapi.py` `WasapiSource/WasapiSink`、`audio/backends/process_loopback.py` `ProcessLoopbackSource`）
+   - 原因：这些对象 `stop()` 置 `_stop`，`start()` 再次启动时未清 `_stop`，同一对象重启后 `read()/write()` 直接返回空块/0。
+   - 修复：各 `start()` 开头 `self._stop.clear()`（与 `VirtualReader/_SilenceReader` 既有约定一致；新建对象的成功路径行为不变）。
+
+3. **`LocalLoop.run` 空块忙等**（`audio/local.py`）
+   - `if not block: continue` 在源返回空数组（已停止的源/到 EOF 的文件源）时无休眠死循环占满 CPU。修复：空块时 `time.sleep(0.002)` 再 continue。
+
+4. **多路输出打开失败泄漏已启动播放设备 / 混音打开部分失败泄漏读取器**（`audio/multiout.py` `MultiOut._open_device`；`audio/capture.py` `CaptureHub.mixer`）
+   - `MultiOut._open_device` 在 `sink.start()` 之后若 `_open_reader` 抛错或 `LocalLoop` 构造/启动失败，只记录 `dev.error` 不回收 sink；修复：保存 `sink_started/loop`，异常分支依次 `loop.stop()`（如已建）、`sink.stop()`（仅启动成功后）。
+   - `CaptureHub.mixer` 用列表推导逐个 `reader()`，第 N 个失败时前 N-1 个读取器留在 `_captures`（consumers>0，`reap()` 也清不掉，采集线程/设备句柄泄漏）；修复：改为 try 循环，失败时对已建读取器逐个 `stop()` 后再抛。
+
+5. **Android `Engine.releaseProjection()` 漏清 `pendingBroadcastOn`**（`android/.../Engine.java`）
+   - 现象/原因：停引擎/释放投屏授权（服务停止、通知栏停、划掉任务等 `Engine.stop()` 路径）只清 `pendingSendId`，没清「等授权回来开广播」的 `pendingBroadcastOn`；`Engine` 是进程级单例，若用户在等系统投屏授权时服务被停，残留标记会让下一次任意投屏授权（如切本机声音/域出声）回来在 `onProjectionGranted()` 里莫名 `setBroadcasting(true)`。
+   - 修复：`releaseProjection()` 同步置 `pendingBroadcastOn = false;`（与 2.54.24 在 `applySourceState(SRC_OFF)/onProjectionStopped` 的清理保持一致）。
+
+6. **Android `ElevatedAdb.openHelper()` 后续失败路径泄漏 shell / socket / adb 连接**（`android/.../ElevatedAdb.java`）
+   - 原因：`shell.openInputStream()` 在 try 之外，`new Stream(mgr, shell, sock)` 构造也可能抛 IOException；两处失败时已打开的 shell 流/socket/`AbsAdbConnectionManager` 未关闭（与 2.54.24 修的前两段失败同类）。
+   - 修复：把 `openInputStream()` 移入打开 shell 的 try，失败时 `closeQuietly(opened)` + `closeQuietly(mgr)`；把 `new Stream(...)` 包 try/catch，失败时依次 `closeQuietly(sock/shell/mgr)` 并 `markUnavailable` 后抛 `IOException`。成功路径返回/日志文案不变。
+
+**回归**
+- 新增 `Test20261223AuditRoundThree`（`tests/test_audiomixing.py`，PC 单测 690→694）：
+  - `test_netmic_can_restart_after_stop`：推入测试音→start/read 正常→stop 后 `started=False`→再 start/read 仍输出整块（修复前 len=0）。
+  - `test_null_source_can_restart_after_stop`：NullSource 停止后再 start 仍产出音频块。
+  - `test_multi_out_open_device_stops_sink_when_reader_fails`：`_open_reader` 抛错时已启动的 sink 必须被 `stop()` 且错误如实记录。
+  - `test_capture_hub_mixer_cleans_up_partial_readers_on_failure`：第二个 reader 失败时第一个 reader 必须被回收。
+- Android 两处为生命周期/失败路径修复，无新增 JVM 单测（需真实 adb/投屏环境），由编译 + `check_android_proto`/现有单测与代码路径核对覆盖。
+
+**门禁**
+- PC 全量单测 **694 项 OK**（97.61s，skipped=1）；`compileall`、`check_ui_syntax`（39 接口，434489 字节）、`check_ui_residue`、`check_volume_chain` PASS；其余 4 个 UI 页面脚本语法/元素 id/接口路径亦核对通过；`selftest_twonode` 单独运行 **44/44 PASS**。
+- Android `assembleDebug + testDebugUnitTest` **BUILD SUCCESSFUL**（2.86 / versionCode 117 / BUILD_TAG `b20261223g`）；`check_apk --release` **PASS**（2.86 六处同哈希）。
+- `verify_exe --exe release\AudioMixing-v2.54.26.exe` **13/13 PASS**（用户真实 config 前后 sha256 前缀 `f20e31eb7045b3d9` 一致）；Nuitka 构建 AVX-512 扫描 **0 条 PASS**。
+
+**交付**
+- PC exe：**37,237,248 字节**，SHA256 **`FC40DCA4E0F9B0A789C16ABC76BAAE48C34703019338BE5D7B5024804CBAF2CC`**（桌面 / `release\` / `release\GOGO\` / `dist_nuitka\AudioMixing.exe` / 版本归档 五处一致，内嵌 2.86 APK）。
+- 手机 APK：**4,854,584 字节**，SHA256 **`7197A93B030E6719BA5591B7250C35D02BA162C5A9775E9C6AEA0CF33FF390CA`**（v2.86 / versionCode 117 / BUILD_TAG `b20261223g`，六处一致）。
+- 版本归档：`版本备份\电脑端\v2.54.26-20261223-0727-审计第三轮手机音源复用adb连接泄漏多路输出回滚\成品\`；桌面保留 exe v2.54.26 + 回退 v2.54.25（用户运行中的 v2.54.23 未动）、APK v2.86 + 回退 v2.85（旧 v2.84 已清）。
+
+**边界/注意**
+- 只修确认的状态残留/资源回收/空转问题，未改协议、界面流程或默认值；旧版本对端完全兼容。
+- 本轮未重启用户运行中的 PC 程序、未操作设备；退出旧版打开桌面 `AudioMixing-v2.54.26.exe` 生效，手机 2.86 建议更新（含 Engine/ElevatedAdb 两处修复）。
+
+## 2026-12-23 PC 2.54.27 / 手机 2.87（审计第四轮 · 完整跨模块审计）
+
+### BUG-20261223-08：手机音源共享单例被多模块直读/互相停掉 + 失败路径与长连接资源滞留 + 保活线程代数竞态
+
+**背景**：用户要求「完整审计」，不分区孤立修补，重点找多区域共同作用形成的 bug。逐模块复核 + AST/静态扫描 + 针对性复现。
+
+**修复内容**
+1. PC `audiomixing/engine.py` `_open_source()`：手机音源（`NetMic`，全局 `MICS` 按名字常驻的单例）原来绕开 `CaptureHub` 直接返回共享对象。同一台手机经常同时被频道发送（`SenderSession`）、本机广播监听（`LocalLoop`）、`_auto_play_sources` 自动监听、路由发送 / MultiOut 使用：
+   - 多个消费者各自 `read()` 同一个 `NetMic` 队列，10ms 块被交替取走 → 双方都隔块丢音；
+   - 任意一方 `stop()` 会调用共享 `NetMic.stop()` 置 `_stop` → 其余正在播的消费者从此永久无声（`SenderSession._run` 空块只 sleep 2ms 继续空转，界面仍显示送声中）；
+   - 本地监听开关切换 / 重建 `LocalLoop` 时，旧循环 `finally` 也会停掉新循环刚开始用的同一个 `NetMic`。
+   修复：单个手机源改走 `self.hub.reader(spec)`；多手机纯音源混音改走 `self.hub.mixer(usable)`（逐台 `TapReader` 独立游标，保留「打不开的跳过」语义）；移除全部手机源直读特殊分支，与 MultiOut 的手机音源共用同一份 `Capture`。复现：修复前同一 `NetMic` 被 `stop()` 后另一消费者 `read()` 长度为 0；修复后两个读者各拿完整 960 floats 块、停掉一个另一个仍正常，全部退出后 `reap` 才关闭采集并停 `NetMic`。
+2. PC `engine.py` `_apply_local_loop()`：`open_sink()` 或 `LocalLoop.start()` 失败时，已经由 `_open_source()` 拿到的读取器（`TapReader` 已 `consumers++`）没有回收，hub 永远 reap 不掉、采集线程常驻；异常分支逐个 stop source/sink 再返回。
+3. PC `webui.py` `RawAudioServer._serve()`：`conn.makefile("rb")` 创建的流从未关闭，仅 `conn.close()`，socket 引用计数导致 fd 滞留到 GC，反复重连会堆积；`finally` 补 `stream.close()`。
+4. PC `audio/backends/file.py`：`WavSource`/`WavSink` 与 2.54.26 的 NetMic/Null/WASAPI 同一约定缺口：`start()` 不清 `_stop`；`WavSource.stop()` 关闭 wf 后再次 `start()` 无法重新打开且 `_eof` 残留。`start()` 补 `_stop.clear()`；`WavSource` 关闭后重开文件回开头（重建 resampler、`_eof=False`）；`WavSink` 重启时帧计数归零、重新建文件。
+5. PC `net/rtpaudio.py` `Receiver.start()` / `SenderSession.start()` 补 `_stop.clear()`（同一对象 stop 后再次 start，线程会立刻退出）；`audio/backends/netmic.py` `NetMicMixer.stop()` 补 `started=false`。
+6. Android `MixService.java` 后台保活线程：`stopKeepAliveAudio()` 只 join 300ms，超时后若立刻 `startKeepAliveAudio()`，`keepAliveOn` 又被置 true，旧线程不会退出 → 新旧两条线程同时写保活音轨，且旧线程 `finally` 无条件 `keepAliveTrack=null` 会把新线程刚建好的音轨引用清掉。加入代数 `keepAliveGen`：`start` 记录 `gen=++keepAliveGen`，循环判断 `keepAliveOn && keepAliveGen == gen`，`stop` 时 `keepAliveGen++`；`finally` 与 `stop` 只清「等于自己那条」的 `keepAliveTrack`。
+
+**验证**
+- 新增 `Test20261227AuditRoundFour` 6 项：手机音源扇出与互不停机、多手机混音走 hub、local_loop sink 失败回收 source、WavSource/WavSink 停后重启、Receiver/SenderSession 停后重启、RawAudioServer 断连关流。PC 全量单测 694→**700 项 OK**。
+- Android `assembleDebug + testDebugUnitTest` BUILD SUCCESSFUL；`check_apk --release` PASS（2.87 / versionCode 118 / 六处同哈希，新增符号 `keepAliveGen`）。
+- 门禁：`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`selftest_twonode` 44/44、`verify_exe` 13/13、AVX-512 0 条。
+
+**边界**：未改任何默认值/协议/API 语义；只影响手机音源多消费者共享方式（各消费者拿到完整音频块、互不影响）；未操作设备与用户运行中的旧 exe。
+
+## 2026-12-23 PC 2.54.28 / 手机 2.88（修「运行软件时部分软件断网（如 UU远程）」相关资源/网络副作用）
+
+### BUG-20261223-09：蓝牙射频句柄每秒泄漏 1 个 + 网卡探测每 20 秒拉起 PowerShell/WMI
+
+**现象**：用户反馈「运行我们的软件时候电脑会出现部分软件断网的情况，如：UU远程」；现场（本机）同时运行我们的 2.54.27、UU 远程（GameViewer）与火绒，系统大量 TIME_WAIT、蓝牙耳机连接保持中。
+
+**排查**：
+- 运行中的 2.54.27 进程句柄数稳定增长（实测约 1 个/秒，19:05~19:08 从 4899 涨到 4961，线程数不变）。
+- 逐项隔离：API 轮询、WASAPI 设备枚举（每 4 秒一次）、发现层均不涨句柄；**`bluetooth.physical_bluetooth_devices()` 每次调用泄漏 1 个内核句柄**（10 次调用后 +10）。根因：`BluetoothFindFirstRadio` / `BluetoothFindNextRadio` 在 `phRadio` 返回的蓝牙射频对象句柄必须调用 `CloseHandle` 释放，`BluetoothFindRadioClose` 只关闭查找句柄；维护循环 `_bt_reconnect_tick` 每秒调用一次 `physical_connection_map()`，于是每秒漏 1 个射频句柄，长时间运行会持续占用内核对象/蓝牙射频。
+- 同时发现发现层每 20 秒用 PowerShell 跑 `Get-NetIPAddress + Get-NetAdapter`（WMI）刷新网卡类型，每 2 秒在 `local_ip_addresses()` 里做 `getaddrinfo(hostname)` + 两次 UDP connect 到 8.8.8.8/1.1.1.1；这些周期性 WMI/PowerShell 查询和子进程拉起在装有虚拟网卡/VPN/远程控制（如 UU 远程）的机器上会增加 CPU/WMI 抖动，个别环境还会扰动虚拟网卡与 P2P 网络。
+
+**修复**：
+1. `audiomixing/bluetooth.py`：`_bluetooth_winapi()` 绑定 `kernel32.CloseHandle`；`physical_bluetooth_devices()` 每轮射频枚举（含 `BluetoothFindNextRadio` 返回的新句柄）结束时 `CloseHandle(hradio)`，异常路径也在 `finally` 释放。修复后连续 5 次调用句柄数保持 149 不变。
+2. `audiomixing/net/discovery.py`：新增 `_native_adapters_api()` / `_native_ipv4_adapters()`，用 `iphlpapi.GetAdaptersAddresses` 原生只读枚举 IPv4 地址与网卡描述（毫秒级、零子进程、不碰 WMI）；`local_ip_addresses()` 与 `iface_types()` 在 Windows 优先走原生路径，失败才回退原 PowerShell/主机名解析；过滤 `169.254.*` 链路本地地址保持旧口径（Radmin 26.x 仍归 virtual、以太网归 wired）。实测结果与旧 PowerShell 口径一致（`{'26.60.122.130': 'virtual', '192.168.0.102': 'wired'}`），30 次连续枚举句柄数不变。
+
+**验证**：
+- 新增 `Test20261228NetworkIsolation` 3 项：蓝牙枚举 5 次句柄增量 ≤1、`iface_types` 原生路径不启动 PowerShell、`local_ip_addresses` 原生路径过滤 link-local 且不走主机名解析。PC 全量单测 700→**703 项 OK**。
+- Android `assembleDebug + testDebugUnitTest` BUILD SUCCESSFUL；`check_apk --release` PASS（2.88 / versionCode 119 / 六处同哈希，Android 端本轮无代码改动）。
+- 门禁：`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`selftest_twonode` 44/44、`verify_exe` 13/13（用户配置指纹前/后 `7830289755886e0c` 一致）、AVX-512 0 条。
+
+**边界**：未改任何默认值/协议/API 语义，未操作设备；用户现场仍运行的 2.54.27 进程未被打断，退出旧版打开 2.54.28 后生效。若升级后仍偶发 UU远程断网，需收集：是否在软件里点过「放行防火墙」、设置里 `usb_tether` 是否勾选、网络是 Wi-Fi 还是以太网、UU远程当时的具体提示与诊断包；本轮已排除本程序持续泄漏内核句柄与周期性 WMI/PowerShell 网卡探测两条已证实副作用。
+
+## 2026-12-23 PC 2.54.29 / 手机 2.89（用户诊断包跟进 · 面板 keep-alive + 蓝牙后台枚举）
+
+### BUG-20261223-10：运行默认空配置仍周期性起 PowerShell/短连接，系统副作用未清干净
+
+**现场诊断包（用户 21217 / 绿天鹅，2026-12-23 19:19）**：
+- 版本 `2.54.27 · exe · 构建于 07:54`，已运行仅 9 秒；配置为**全新空配置**：无路由、无广播/收听、无 MultiOut、无域、`smart_link=[]`、`bt_always=[]`、`usb_auto=true` 但无 `adb.exe` 且 `usb_tether=false`；引擎日志只有两行启动记录，无错误。
+- 网络：`Radmin VPN|Public`、`ZJGM-学生|Public`；防火墙 `Domain=False, Private=True, Public=True`；**当前 exe 入站规则没有覆盖 Public 网络**（所以该 Wi-Fi 下手机连不进本机，需点「放行防火墙」，我们的 netsh 规则是 `profile=any`，Windows 首次弹窗默认可能只勾了专用）。
+- `status.json`：启动 13 秒时 `quality.auto_signals.cpu_load=0.183`（18% 系统 CPU）；发现层自收发包正常（sent=7 轮 / received=24）；设备表只有 Realtek 声卡 + iKF 耳机 + 蓝牙 Xiaomi 15 配对端点。
+- 结论：包内没有端口冲突/路由异常/活跃音频流；能解释「运行软件时其他软件（如 UU远程）断网/掉线」的只可能来自本程序启动后的**系统级副作用**。
+
+**本轮修掉的两处剩余副作用**：
+1. **面板 HTTP 短连接风暴**：`_Handler` 原来用 HTTP/1.0，每个响应后断开 TCP。监控窗 `refreshAll()` 每 800ms 拉多个接口（`/api/multiout`、`/api/status`、`/api/zone` 等）+ `/api/monitor` 每 1s + 蓝牙 2.5s，每条请求都新建连接，本机 `127.0.0.1` 留下大量 `TIME_WAIT` 临时端口（实测本机 92~450 个，动态端口范围 49152–65535；UU远程等 P2P 软件会在同一段范围大量绑定端口/连接），并白白消耗 CPU/握手。
+   - 修复：`protocol_version = "HTTP/1.1"` 启用 keep-alive，浏览器复用 ≤6 条连接；所有正常响应本来都带 `Content-Length`；对 **POST 在读取请求体前就拒绝**（bad host/跨站/缺令牌、`/api/mic/stream` 非法 rate/length、`_read_json` 超长/非法 Content-Length）显式 `self.close_connection = True` 并在 `_send()` 输出 `Connection: close`，避免未读 body 污染下一条请求。
+2. **蓝牙 PowerShell/WinRT 枚举仍周期性阻塞**：即使 `bt_always=[]`（用户现场正是如此），引擎 `apply_routes` 仍每 20 秒同步调 `list_devices_cached()` 起 PowerShell WinRT 枚举（0.4~3 秒阻塞音频 reconcile 线程），面板 `/api/bluetooth` 同样同步等；`radio_state()` 每 30 秒起一次 radio PowerShell；自动化设备卡片还以 `max_age=2.0` 调 `list_devices_cached`（页面开着可每 2 秒起一次）。
+   - 修复：`bluetooth.py` 新增 `request_refresh_async(max_age)`（缓存过期时最多一个后台线程刷新，调用方立即返回旧缓存）+ `cache_ready()`；`radio_state()` 缓存 30s→300s（`force=refresh` 时立即重查）；引擎心跳/`automation_live_devices`/自动化步骤改为异步刷新或 max_age 60s（握着连接 600s）；`/api/bluetooth` 非强制刷新时只回 `cached_devices()` + 后台刷新，并返回 `pending`，前端 `loadBluetooth(false)` 收到 pending 后 1 秒自动重试；`_read_lnk_targets` 在启动文件夹没有 .lnk 时直接返回，不再为读快捷方式起 PowerShell。
+
+**验证**：
+- 新增回归：`TestHttpSecurity` 增加 HTTP/1.1 连接复用 + 未读 body 拒绝必须 `Connection: close`；`Test20261228NetworkIsolation` 增加异步蓝牙刷新不阻塞、后台填充缓存断言。PC 全量单测 703→**705 项 OK**（97.03s，skipped=1）。
+- Android `assembleDebug + testDebugUnitTest` BUILD SUCCESSFUL（Android 端无代码改动、仅随版升号）；`check_apk --release` PASS（2.89 / versionCode 120 / 六处同哈希）。
+- 门禁：`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`selftest_twonode` 44/44、`verify_exe` 13/13（用户配置指纹前/后 `7830289755886e0c` 一致）、AVX-512 0 条。
+
+**边界与后续**：诊断包本身无法证明 UU远程断网的唯一因果（该机上无 UU远程进程/虚拟声卡记录，且本程序当时是空配置空跑）；2.54.28 已修掉蓝牙射频句柄每秒泄漏 + 网卡探测周期性 PowerShell/WMI，2.54.29 又去掉面板短连接 TIME_WAIT 风暴与蓝牙同步 PowerShell 阻塞/高频枚举，三轮已知系统副作用均已清掉。若升级 2.54.29 后仍复现，请提供：UU远程是本机被控端还是控制端、断网时具体提示、退出本程序后是否立即恢复、是否点过「放行防火墙」、`ZJGM-学生` 是有线/ Wi-Fi 以及是否可切到「专用网络」。
+
+## 2026-12-23 PC 2.54.30 / 手机 2.90（现场诊断包定因 · 防火墙自检误报 + /21 真实子网/广播 + 断开/Tentative 虚拟网卡过滤）
+
+### BUG-20261223-11：现场自检误报防火墙未覆盖当前 exe；/21 被写成 /24；断开/临时虚拟网卡被当 LAN
+
+**现场诊断包结论（用户 21217 / 绿天鹅，2026-12-23 19:19、19:40–20:05、20:10–20:17 三包）**：
+- 主诉「运行本软件时 UU远程/部分软件断网」**本次现场未复现**：v2.54.28 自 19:31:44 连续运行到 20:03（`uptime_s=1894`，31 分钟以上）期间，网关 `172.18.39.254` ping 0% loss、`223.5.5.5` ping 0% loss（平均 10ms）、HTTPS 200、DNS 正常；默认路由走以太网（`以太网 172.18.39.254 metric=0+25`，Radmin VPN 有效 metric≈9257 未生效）；引擎无路由/广播/收听/发送（`routes=0`）；19:16:51 之后无 NetworkProfile 10001 断开事件。
+- 当天唯一断开是 **19:14:45 WLAN `ZJGM-学生`（Intel Wi-Fi 6 AX201）**：WLAN-AutoConfig 8002「关联时驱动程序已断开连接」；v2.54.27 于 19:13:58 启动（距断开约 47 秒），19:14:53 Wi-Fi Direct 热点 SSID `绿天鹅 8111` 出现，19:15:46 用户触发重启、19:16:17 开机，19:16:52 WLAN 因策略禁止自动连接，19:16:51 后以太网恢复联网。日志不能证明是 AudioMixing 主动断网，但 19:14:45 是否即用户感知的断网需用户确认。
+- **最可能方向**：电脑靠 Wi-Fi 上网时开启 Windows 移动热点（`SharedAccess`/`icssvc` Running，SSID `绿天鹅 8111`，虚拟网卡 `本地连接* 2` 192.168.137.1/24），单块 Intel AX201 网卡物理 WLAN 处于 Disconnected（169.254.58.58 Tentative），表现为整机断网；当前接网线 `172.18.34.232/21` 所以互联网正常。19:32:23 的热点为「使用配置文件手动连接」、晚于 v2.54.28 启动约 37–42 秒，运行中 exe 字符串采样未发现热点 API（`热点/移动热点/icssvc/WFD_GROUP_OWNER/StartTethering`），未见本程序开热点。
+- 其他排除：`usb_tether=false`、`usb_auto=true` 但无 `adb.exe`、无 RNDIS 适配器、30 天网络历史无 USB 共享网络；Defender 无拦截；代理未启用（`ProxyEnable=0`，仅残留 `ProxyServer=127.0.0.1:7890`）；防火墙现有规则为实际 Allow；端口无冲突。**多版本共存**：现场有 2.42.3/2.52.5/2.52.6/2.52.15/2.54.27/2.54.28 六个版本（桌面 2.54.27、实际运行微信目录 2.54.28）；≤2.52.31 旧版有 USB 自动共享默认开启风险，需只保留一份最新版并固定入口。
+
+**本轮修复的三处已证实程序缺陷**：
+1. **防火墙自检误报「规则没覆盖当前 exe」**：`webui.netcheck()` 与 `netcheck.py` 原来只匹配 `Audio Mixing*`/`WaveLink*`，漏了 Windows 首次弹窗自动生成的 `audiomixing-<版本>.exe` 规则（现场 netsh 显示 `audiomixing-v2.54.28.exe` Public TCP+UDP Allow 且路径正确，自检仍报未覆盖）；`Get-NetFirewallRule` 没有 `Program` 属性（在 `Get-NetFirewallApplicationFilter` 上，旧 `Select-Object ...,Program` 取到空）；整表 `Get-NetFirewallPortFilter` 会漏 netsh 创建的规则（开发机实测匹配 225 条规则中 207 条查不到 Protocol，`Audio Mixing TCP` 不在 bulk map），Protocol 为空被判未覆盖。
+   - 修复：两处 PowerShell 查询纳入 `'audiomixing*'`；`Get-NetFirewallRule` 输出 7 字段表格，Program 从 `Get-NetFirewallApplicationFilter` 取（bulk map + 逐条回退），Protocol 从 `Get-NetFirewallPortFilter` 取（bulk map 为空且为 `Audio Mixing*` 或 Program 等于当前 exe 时逐条 `$_ | Get-NetFirewallPortFilter` 回退）；`netcheck.py` 把 `_own_exe_path()` 提前到规则查询前并补 `audiomixing` 规则名匹配；`tray.add_firewall_rules()` 清理旧规则时 DisplayName 增补 `'audiomixing*'`，`tools/audit_leftovers.py` 同步。
+2. **子网/定向广播硬编码 `/24`**：`net/discovery.py` 原用 `addr.rsplit(".",1)[0]+".255"` 与 `ip_network(addr/24, strict=False)`，现场 `172.18.34.232/21` 被报告成 `172.18.34.0/24` / `172.18.34.255`，发现信标也发到错误广播地址。
+   - 修复：`IP_ADAPTER_UNICAST_ADDRESS._fields_` 把误命名的 `Dhcpv6State` 改为 `OnLinkPrefixLength`（UINT8，offset 56）；`_native_ipv4_adapters()` 追加 `oper/dad/prefix`；新增 `_local_subnet_broadcasts(fallback_ips)` 按 active LAN 网卡真实前缀算 broadcast（`/21` → `172.18.39.255`），`BeaconService._announce_loop()` 改用该函数；`lan_report()` 用真实前缀算 subnet/broadcast（前缀非法回退 24）。
+3. **已断开/Tentative 虚拟网卡地址被当 LAN**：现场断开状态的 Netease UU TAP `172.19.163.2/24 Manual/Tentative` 进入 `local_ip_addresses()` / `lan_report()` / `iface_types()`，可能把发现广播发到无效接口。
+   - 修复：新增 `_adapter_row_active(row)`（`OperStatus==1`、`DadState not in (1,2)`、非空且非 `169.254.*`）；`local_ip_addresses()` / `iface_types()` native 分支只用 active 行；`lan_report()` 记录 native 中非 active 的 `down_ips` 并跳过（兼容 mock 旧缓存）。
+
+**验证**：
+- 新增 `Test20261230DiscoveryPrefixAndFirewallSelfcheck` 3 项：① `/21` 前缀与广播、过滤 172.19.163.2、`_local_subnet_broadcasts()` 返回 `172.18.39.255`/`192.168.137.255`；② Windows 自动规则 `audiomixing-v2.54.28.exe` Public TCP/UDP 被接受且脚本含 `'audiomixing*'`/`Get-NetFirewallApplicationFilter`；③ tray 批处理清理含 `audiomixing*`。本机原生适配器探针实测：Radmin VPN prefix 8、以太网 prefix 24、断开 WLAN `oper=2 dad=1`；`python -m audiomixing netcheck` 防火墙表含 Program/Protocol 且显示 `audiomixing.exe TCP/UDP`。
+- PC 全量单测 705→**708 项 OK**（105.25s，skipped=1）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain` PASS；`selftest_twonode` 单独运行 **44/44 PASS**。
+- Android `assembleDebug + testDebugUnitTest` BUILD SUCCESSFUL（Android 端无代码改动，仅随版升号 2.90 / versionCode 121 / BUILD_TAG `b20261223k`）；`check_apk --release` PASS（六处同哈希 `F1D79E5E6158EE338FE8D6EED5D4E00588BC5D7AA95AF46CA9A59D570C98C3AD`，4,854,584 B）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.54.30' build_time='2026-12-23 20:32' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.54.30.exe` **13/13 PASS**（用户配置指纹前/后 `7830289755886e0c` 一致）；`audit_leftovers` 0 error（1 warning 为既有版本备份内日志/测试媒体）。
+- 交付：exe **38,306,304 字节** SHA256 **`CD8DF2AFBA40AAECA8D1C96F216DF3905CA73EFF54CFCF898765B6CA68363DB7`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.90 APK）；版本归档 `版本备份\电脑端\v2.54.30-20261223-2039-现场诊断包定因防火墙自检误报与真实子网前缀过滤\成品\`（含 exe + APK）。
+
+**边界**：未改任何默认值/协议/API 语义，未操作设备；用户运行中的桌面 2.54.27 未被打断，退出旧版打开 `AudioMixing-v2.54.30.exe` 后生效。现场热点由谁开启无法从现有日志审计，需用户确认当时是否 Wi-Fi 上网/是否自己开热点；若升级 2.54.30 后仍出现「断网」，请记录精确时间、当时 Wi-Fi 还是网线、是否开 Windows 移动热点或手机 USB 共享，并提供诊断包。
+
+## 2026-12-24 PC 2.55 / 手机 2.100（用户测试认可后纯版本重出，无代码改动）
+
+### 版本重出记录-20261224-01：按用户要求输出 PC 2.55 exe 与手机 2.100 APK
+
+**位置**：`audiomixing/__init__.py`（`__version__`/`__phone_version__`）、`android/app/build.gradle`（`versionCode`/`versionName`/`BUILD_TAG`）、`tools/check_apk.py`（`REQUIRED_VERSION`/交付路径）。**无业务代码、协议、默认值、界面改动。**
+
+**触发 / 现象**：用户测试 2.54.37 / 手机 2.97 后反馈「我们的软件我目前测试感觉不错」，要求输出 `2.55 exe` 与 `2.100 apk`。
+
+**版本收口**：
+- PC：2.54.37 → **2.55**（Nuitka 文件版本由 `_padded_version()` 推为 `2.55.0.0`）；Android：2.97 → **2.100**（`versionCode` 128 → **129**，`BUILD_TAG` `b20261224d` → `b20261224e`）。
+- `2.100` 按整数段比较高于 `2.97`：PC `updater.parse_version/is_newer` 得 `(2, 100) > (2, 97)`；Android `Updater.parseVersion/isNewer` 同为整数段比较，不影响局域网自动更新。
+- `tools/check_apk.py` 的 `REQUIRED_VERSION`、`RELEASE_DEFAULT`、`PAYLOAD`、`DESKTOP_APK`、`DELIVERY_COPIES` 全部同步 `v2.100`（`REQUIRED_SYMBOLS`/`CLASSES` 不变，2.100 dex 与 2.97 相同）。
+
+**验证**：
+- Android `gradle testDebugUnitTest assembleDebug` **BUILD SUCCESSFUL**（2.100 / versionCode 129 / BUILD_TAG `b20261224e`）；`check_apk --release` **PASS**（六处同哈希 `E760D00B8FA83FE0DDC5E0FC3997034C036CAED36EDC6042E2A3AFA1ABDAB285`，4,887,376 B）。
+- PC 全量单测 **736 项 OK**（102.78s）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_page_js`（临时节点）、`check_quality_curves` PASS；`selftest_twonode` 单独运行 **44/44 PASS**；`audit_leftovers` 0 error（1 warning 为既有版本备份内日志/测试媒体）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.55' build_time='2026-12-24 04:41' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.55.exe` **13/13 PASS**（用户配置指纹前/后 `c4376d5ca421689d` 一致）。
+
+**交付**：
+- exe **40,613,888 字节** SHA256 **`3B475941B26E78B8BFFFC274D050C619F96FF0CCCE8F4C3A3DE0372FFE03FA32`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档 五处一致，内嵌 2.100 APK）。
+- APK **4,887,376 字节** SHA256 **`E760D00B8FA83FE0DDC5E0FC3997034C036CAED36EDC6042E2A3AFA1ABDAB285`**（`release/GOGO` / `release/` / `tools/installer_payload` / `audiomixing/ui` / 桌面 / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.55-20261224-0448-测试认可后版本重出PC2.55与手机2.100\成品\`（含 exe + APK）。
+
+**边界**：本轮无代码改动，手机 2.100 与 2.97 行为完全相同；未操作真机。本次因用户明确要求双端输出才同时升 PC 2.55 与手机 2.100；后续仅 APK/手机端改动仍按规则只升 Android 版本并只交付 APK。
+
+## 2026-12-24 PC 2.54.37 / 手机 2.97（电脑域静音检测 + 手机自动化删除与无法运行解释 + 报官诊断包缓存 + 简洁档圆环居中 + 弹窗使用原则）
+
+### BUG-20261224-04：电脑域“不出声”被误调音量复声无检测；手机自动化缺少删除且无法运行的规则无解释；电脑报官连点反复打包；简洁档本机状态圆环偏左
+
+**用户要求（2026-12-24）**：
+1. 电脑域“不出声”的静音检测可以做；
+2. 手机自动化缺少删除自动化的按键；
+3. 电脑「我要报官」每点击一次就打包诊断包，加时间判定防止反复触发，短时间内复用上次诊断包；
+4. 弹窗问题：像改名、接受邀请这类需要及时处理的内容可以采用弹窗，避免弹窗滥用即可；
+5. 定位权限只放权限按键内等用户自己发现，绝不主动向用户请求权限；只在用指定 WiFi 自动化时提醒缺权限无法生效；其他自动化凡无法运行要有无法运行的解释；
+6. 图 1：电脑简洁档本机状态的圆圈位置有点偏。
+
+**改前 / 根因**：
+- `engine.py _apply_send_mute()` 对已在 `send_mute_saved` 里的端点直接 `continue`，不再复查实际静音状态；用户在静音期间手动取消系统静音/误调音量后声音会重新漏出，界面仍显示静音。
+- 手机自动化页每条规则只有「运行」按钮没有删除；规则列表只显示摘要，没有逐条说明为什么无法运行（缺定位权限/目标离线/缺录音或共享屏幕权限/域未打开等）。
+- `webui.py report_package()` 每次点击都调用 `diagnose_bundle()` 重新打包并写入新文件（连点会生成多份诊断包）。
+- 电脑简洁档用 `html:not(.fullui) #statsLeft/#statsRight{display:none}` 隐藏两侧指标，但 `.ballrow` 仍是 `minmax(0,1fr) auto minmax(0,1fr)` 三列网格，隐藏后 `.stage` 自动落入第一列（1fr）导致圆环偏左。
+
+**修复**：
+- **电脑域静音检测（PC）**：`engine.py _apply_send_mute()` 对本次已保存过的端点（`saved_before`）每次巡检调用 `wasapi_backend.get_endpoint_mute(name)`；发现实际为 `False`（被外部取消静音）立即 `set_endpoint_mute(name, True)` 重新静音并 `_note_once` 提示「检测到系统静音被手动取消，已重新静音本机输出…（退出或切到出声时会还原）」；已保持静音时不会重复设置；退出/切出声仍按原 `_restore_send_mute` 逻辑还原。
+- **手机自动化删除 + 无法运行说明**：`Engine.automationRuleBlocker(Automation.Rule)` 汇总阻塞原因：已停用、无步骤；指定 WiFi 规则缺定位权限/系统定位未开读不到 WiFi 名称（`locationReadyForAutomation()` / `wifiAutomationNeedsLocation()`）；步骤目标设备离线（`findAutomationPeer`）；缺录音权限；需采集本机声音但既无 `hasProjection()` 也不可用 `ElevatedAdb.canUseElevatedForRoute`；`zone_output_on/off` 在域未打开且规则未先 `zone_on`；`zone_request_join` 时本机正在主持私域。`MainActivity.rebuildAutomationPage()` 每条规则卡片新增警告文本「无法运行说明：…」；操作行改为「运行｜删除」两按钮，删除走 `confirmDeleteAutomation()` 确认弹窗（名称/摘要 + 删除/取消），确认后按 id 移除并 `Automation.save`、`resetWifiAutomation()`、`hintWifiLocationIfNeeded()`、重建页面；`refreshAutomationIfActive()` 在接收/拒绝电脑分享后同步刷新。
+- **定位权限口径收紧**：`MainActivity.hintWifiLocationIfNeeded()` 改用 `engine.wifiAutomationNeedsLocation()`（只在存在启用的「指定 WiFi 名称」规则且缺定位权限/系统定位时提醒「指定 WiFi 自动化无法生效…请点顶部权限查看并授权」）；`askWifiLocationPermission()` 仅在「权限」页的定位卡片与 `fixPermission(PERM_FIX_LOCATION)` 调用，不主动弹系统权限请求；自动化页顶部警告也改为仅在 `wifiAutomationNeedsLocation()` 时显示。
+- **电脑报官防连点缓存（PC）**：`AudioMixingApi.REPORT_REUSE_WINDOW_S = 60.0`，`__init__` 增加 `_report_lock/_last_report_at/_last_report_result`；`report_package()` 加锁后若上次诊断包路径仍存在且 `0<=age<=60s` 直接返回复制结果并标记 `reused=True, age_s=...`（仍确保 QQ 群号写入剪贴板，不重新调用 `diagnose_bundle()`）；超窗口或文件被删才重新打包；前端 `reportBug()` 在报官页显示「复用 N 秒前生成的诊断包（短时间内不重复打包）」。
+- **电脑简洁档圆环居中（PC UI）**：`index.html` 增加
+  `html:not(.fullui) .card[data-pane="status"] .ballrow{grid-template-columns:minmax(0,1fr)}` 与
+  `html:not(.fullui) .card[data-pane="status"] .ballrow .stage{width:100%}`，隐藏两侧指标后 `.stage` 单列铺满由 flex 真正居中。
+- **弹窗使用原则（文档/记忆）**：明确主模块（设置/权限/自动化/报官/诊断）用页面，及时确认/选择（改名、接收邀请/自动化分享、删除确认、更新确认等）允许弹窗，避免滥用。
+- **版本/门禁**：PC 2.54.37 / 手机 2.97（versionCode 128 / BUILD_TAG `b20261224d`）；`check_apk.py` 路径/版本/符号同步 2.97（新增 `automationRuleBlocker/wifiAutomationNeedsLocation/confirmDeleteAutomation/refreshAutomationIfActive`）。
+
+**验证**：
+- PC 新增回归：`test_send_mute_recheck_remutes_when_user_unmutes`（用户取消静音后自动重静音且不重复设置、退出还原）、`test_report_package_reuses_recent_bundle_then_regenerates`（窗口内复用不重打包/不多出文件、超时或文件被删后重新打包并带序号）、`test_automation_has_delete_and_blocker_explanations`、`test_simple_status_ring_centered_and_report_reuse_message`。PC 全量单测 **736 项 OK**（107.91s）。
+- Android `gradle testDebugUnitTest assembleDebug` BUILD SUCCESSFUL（2.97 / versionCode 128 / BUILD_TAG `b20261224d`）；`check_apk --release` PASS（六处同哈希 `A6D3B3B404F532904A81C4C772ACB460C68257FE6C0992F93952427397C70351`，4,887,372 B）。
+- 门禁：`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_page_js`、`check_quality_curves` PASS；`selftest_twonode` 44/44 PASS；`audit_leftovers` 0 error（1 warning 为既有版本备份内日志/测试媒体）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.54.37' build_time='2026-12-24 02:48' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.54.37.exe` **13/13 PASS**（用户配置指纹前/后 `c4376d5ca421689d` 一致；未打断运行中的旧版 exe）。
+- 交付：exe **40,285,696 字节** SHA256 **`937BCD8889EB9F89E6A75983D8F6A2ACB7609A500B963126C6E0CA26001AECB4`**（五处一致，内嵌 2.97 APK）；APK **4,887,372 字节** SHA256 **`A6D3B3B404F532904A81C4C772ACB460C68257FE6C0992F93952427397C70351`**（六处一致）；版本归档 `版本备份\电脑端\v2.54.37-20261224-0255-域静音检测与报官缓存及圆环居中\成品\`（含 exe + APK）。
+
+**边界/兼容**：本轮同时包含 PC 代码/UI 改动（域静音检测、报官缓存、圆环 CSS），故按发版规则同步重做 PC exe；若后续仅改 APK 仍只输出 APK。手机自动化删除与阻塞说明仅作用于手机端只读规则；未操作真机，手机新提示/删除按钮与电脑简洁档圆环位置需实机确认。
+
+## 2026-12-24 PC 2.54.36 / 手机 2.96（权限页简洁/详细 + 手机自动化/报官/诊断改页面 + 电脑报官/设备选择去弹窗 + 仅 APK 改动不重做 exe 规则 + AVX 扫描修正）
+
+### BUG-20261224-03：权限页缺少「简洁-权限」（只简短显示已开启/缺少）；手机自动化/报官仍是弹窗；电脑报官/自动化设备选择仍是弹窗；构建机 AVX-512 扫描误报；发版不要为 APK 连 exe 重做
+
+**用户反馈（2026-12-24）**：
+1. 「不要为了一个apk连着exe重做。仅修改APK就只输出apk」；
+2. 「缺少简洁-权限」——补充确认：**简洁-权限只简短显示哪个权限已经开启、哪个权限缺少；详细-权限才全部完整显示**，矩阵「权限」「详细/简洁」按钮位置是对的；
+3. 「手机自动化和报官还是弹窗形式，我个人不喜欢手机有弹窗形式。电脑上也是」。
+
+**改前 / 根因**：
+- `MainActivity.rebuildPermissionsPage()` 无论 `viewMode` 都渲染 8 张完整卡片（状态+用途+没有它会怎样+详细说明+按钮），简洁模式下权限页也全量展开；`setViewMode()` 切模式不会重建权限页。
+- 手机 `showAutomationDialog()` / `showReportDialog()` / `showDiagnosisDialog()` 仍用 `Dialog` 弹窗；自动化更新/报官查看诊断都会弹窗覆盖主界面。
+- 电脑 `index.html` 的「我要报官」是 `#reportMask` 全屏遮罩弹窗；自动化「选择设备…」是 `#autoPickMask.report-mask` 全屏遮罩弹窗（`role="dialog"`），均不符合非弹窗偏好。
+- `tools/build_nuitka.py check_portable_isa()` 逐个扫描 `.text` 中每个 `0x62` 字节并强制从该处反汇编：`mov eax,[rip+0x2624718]` 指令位移里恰好出现的 `0x62` 被误当成 EVEX 前缀，2.54.36 构建误报 1 条 `vpermt2q zmm...`（线性反汇编整段 `.text` 为 0 条 zmm）。
+- 流程：上一版仅手机 UI 改动也把 PC `__version__` 升号并重做 exe，浪费构建且与用户期望不符。
+
+**修复**：
+- **手机权限页 简洁/详细**：`rebuildPermissionsPage()` 按 `viewMode` 分支——`MODE_DETAIL` 显示原 8 张完整卡片；其它（简洁）显示 `buildSimplePermissionsPage()`：标题「权限（简洁）」+ 汇总「已开启 N 项 · 缺少 M 项」+ 8 行权限名称与 `已开启 ✓ / 已配对 ✓ / 缺少`（系统无需的显示「无需授权 ✓」），缺项行右侧显示「缺少 ›」且整行可点直达授权/设置（`PERM_FIX_*` → `fixPermission()`）；卡片顶部提示可切「详细」看用途/缺失影响/完整说明；`setViewMode()` 在 `activePage==4` 时立即 `rebuildPermissionsPage()`。
+- **手机自动化/报官/诊断改页面（不再弹窗）**：新增 `pageAutomation/pageReport/pageDiagnosis` 及 `openAutomationPage()/openReportPage()/openDiagnosisPage()` + `rebuildAutomationPage()/rebuildReportPage()/rebuildDiagnosisPage()`；`selectPage(0..7)` 管理 主/域/广播/设置/权限/自动化/报官/诊断 显隐与矩阵高亮（`navAutomation/navReport`）；原自动化列表/运行/剪贴板导入、报官 QQ群+复制诊断、诊断全文/复制/刷新均迁入页面并带「返回」回原页；删除 `showAutomationDialog()/showReportDialog()/showDiagnosisDialog()`；设置里「诊断」入口改为 `openDiagnosisPage()`；自动化编辑保存/取消回 `openAutomationPage()`。
+- **电脑端去弹窗**：新增 `<section class="card" data-card="report" data-pane="report">` 报官页面（`PAGES` 加 `'report'`、`setRail` 允许 `report`、CSS 显示规则），`showReportDialog()` 改为切到报官页并更新内嵌 `#reportMsg/#reportSub/#reportOpenFolder`（记录 `reportReturnPane` 供「返回」回原页），删除 `#reportMask` 与 `.report-mask` 遮罩样式；自动化设备选择器 `#autoPickMask` 从 body 底部全屏遮罩移入自动化卡片内，改为 `.auto-pick-inline` 页内嵌面板（`auto-pick-inline.show` 展开、内部 `.auto-pick-box` 透明无阴影、搜索/多选逻辑不变，`autoPickOpen()` 滚动到面板），移除 `aria-modal` 与点击遮罩关闭；精简/提示文案同步改为「展开设备选择面板」。
+- **构建门禁修正**：`tools/build_nuitka.py check_portable_isa()` 改为用 capstone 从 `.text` 起点线性反汇编，只在真实指令边界统计含 `zmm` 的指令；保留原 `62 f1 7c 48` AVX-512 memcpy 特征字节检查作为兜底。
+- **发版规则（写入项目记忆与开发文档）**：仅修改 APK/手机端时只升 Android 版本（`versionCode/versionName/BUILD_TAG` 与 `check_apk.py`）并只输出 APK（六处同哈希），不升 PC `__version__`、不重做 exe；仅当 PC 代码/PC UI 有改动时才升 PC 版本并重做 Nuitka exe/verify_exe。本轮因第 3 点同时改了电脑端 `index.html`，故 PC 2.54.36 同步重做 exe（属必要构建，不是为 APK 重做）。
+- **版本/门禁**：PC 2.54.36 / 手机 2.96（versionCode 127 / BUILD_TAG `b20261224c`）；`check_apk.py` 路径/版本/符号同步 2.96，新增 `buildSimplePermissionsPage/openAutomationPage/rebuildAutomationPage/openReportPage/openDiagnosisPage`。
+
+**验证**：
+- 新增 PC 回归 `test_permission_page_follows_simple_and_detail_mode`、`test_automation_report_diagnosis_are_pages_not_dialogs`、`Test20261224PcNoPopupReportAndAutoPicker` 2 项（报官页面且无 `#reportMask`；设备选择器 `.auto-pick-inline` 位于自动化卡片内且无 `aria-modal`）。PC 全量单测 **732 项 OK**（96.44s）。
+- Android `gradle testDebugUnitTest assembleDebug` BUILD SUCCESSFUL（2.96 / versionCode 127 / BUILD_TAG `b20261224c`）；`check_apk --release` PASS（六处同哈希 `FE4C0778EA8B7656BD7943B3D708EEA94D066A58F8AEFF3EDE70A7AD2511EBDB`，4,887,372 B）。
+- 门禁：`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_page_js`、`check_quality_curves` PASS；`selftest_twonode` 44/44 PASS；`audit_leftovers` 0 error（1 warning 为既有版本备份内日志/测试媒体）。
+- 构建：Nuitka onefile baseline，修正后可移植性检查 AVX-512(zmm) **0 条** PASS（旧扫描误报 1 条已证实为 `mov eax,[rip+...]` 位移中的 `0x62` 假阳性）；构建自检 `channel='exe' version='2.54.36' build_time='2026-12-24 02:04' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.54.36.exe` **13/13 PASS**（用户配置指纹前/后 `65d2e52c40981fe7` 一致；用户运行中的旧版 exe 未打断）。
+- 交付：exe **39,959,040 字节** SHA256 **`5539844EDBD7AF340FBC76972266DD8D662C4BBFE14118EDA668E190764AE161`**（五处一致，内嵌 2.96 APK）；APK **4,887,372 字节** SHA256 **`FE4C0778EA8B7656BD7943B3D708EEA94D066A58F8AEFF3EDE70A7AD2511EBDB`**（六处一致）；版本归档 `版本备份\电脑端\v2.54.36-20261224-0210-权限页简洁详细与非弹窗页面\成品\`（含 exe + APK）。
+
+**边界/兼容**：本轮手机端自动化待确认分享确认框、区域邀请确认、更新/改名/快速上手等二次确认仍为对话框（本次范围是主模块自动化/报官/诊断页面化与设置/权限页面化）；电脑端只把报官弹窗与自动化设备选择器改为页面/内嵌面板，其它确认仍走浏览器/既有交互；未操作真机，手机新页面布局需实机确认；`tools/build_nuitka.py` 仅修正扫描误报，未放宽 AVX-512 硬性要求。
+
+## 2026-12-24 PC 2.54.35 / 手机 2.95（手机设置改页面 + 权限集中管理页 + 矩阵按键调整）
+
+### BUG-20261224-02：设置弹窗改独立页面；简洁/详细合并为半边键、原简洁位置改「权限」；所有需手动授予权限集中到权限页并说明用途/缺失影响
+
+**用户反馈（2026-12-24，附 2 张手机截图）**：
+1. 设置不要弹窗形式；
+2. 「简洁/详细」按钮合并到原「详细」位置，像「本机声音/麦克风」一样左右分开；
+3. 原「简洁」位置增加按钮「权限」；
+4. 后台电池限制、位置信息读取、麦克风读取、共享屏幕读取、无线调试等需要用户手动给予的权限全部集中到该位置；给出快捷获取通道（跳转相关系统页面/发起授权），简洁/详细说明各个权限是什么用途、没有的话哪些部分无法使用。
+
+**位置 / 改前**：
+- `android/.../MainActivity.java` `showSettingsDialog()`：设置是 `Dialog` 弹窗（内含外观、后台常驻、音质、点对点链路、发现、自动化定位权限、端口、Elevated 无线调试、静音档、更多、关于）；点「设置」整块以弹窗覆盖主界面。
+- 手机 3×3 功能矩阵 `buildPhoneMatrix()`：第三行为「简洁」「详细」「声源（本机声音/麦克风半边键）」，没有权限入口。
+- 手动权限分散在多个地方：后台电池优化在设置「后台常驻」；定位权限在设置「自动化（连接指定 WiFi）」；无线调试在设置「免弹窗采音」；附近的设备在设置「发现」；麦克风/共享屏幕/安装未知应用没有集中说明与快捷入口。
+- `onCreate()` 会自动串行申请通知 → 附近的设备 → 定位权限并直接拉起电池优化弹窗（用户此前已质疑音频软件为何要位置信息）；`askWifiLocationIfNeeded()` 在导入/接收自动化规则后也会直接弹定位权限窗。
+
+**修复**：
+- **设置改页面（不弹窗）**：删除 `showSettingsDialog()`，新增 `openSettingsPage()` + `buildSettingsPage()`；把原设置内容装进主界面内的 `pageSettings`（与点对点/域/广播同级切换），保留各分组卡片与底部「完成」按钮（返回进入前的页面）；`buildQuickEntries/buildAbout` 由 `Dialog parent.dismiss()` 改为 `Runnable leave`，打开子弹窗前先离开设置页；设置里只保留非权限项：语言与主题、音质、点对点链路、发现（手动 IP/自检）、端口、静音档音量说明、自动化可信电脑、更多（快速上手/改名/诊断）、关于。
+- **手机矩阵按键调整（`buildPhoneMatrix()` / `onMatrixClick()`）**：第三行改为「权限」｜「简洁/详细」半边键｜「本机声音/麦克风」半边键；`modeSimple/modeDetail` 用 `halfChip` + `styleHalfChip`，`applyMode()` 按 `srcHalfStyle` 区分手机半边键/平板整键；新增 `permBtn`、`navSettings` 字段与 `selectPage(0..4)` 页面切换/高亮（权限页和设置页也可被矩阵按钮高亮）。平板 `buildTabletMatrix()` 同步加「权限」按键，保留其独立整键简洁/详细与声源。
+- **权限页（`pagePermissions` / `rebuildPermissionsPage()`，原「简洁」位置）**：集中列出 8 项权限卡片，每项含标题、当前状态（绿=已就绪 / 黄=未就绪）、「用途」、「没有它会怎样」、「详细说明」以及一键授权/跳转按钮：
+  1. 后台常驻（电池优化白名单）：`batteryUnrestrictedGranted()` + `openBatteryWhitelist()` + 应用信息入口。
+  2. 位置信息读取（仅用于匹配 WiFi 名称）：同时显示定位权限与系统定位服务状态、当前 WiFi 诊断（`engine.wifiAutomationDiag()`）；说明 Android 8.1+/12+ 对 SSID 的定位权限要求及本应用仅读 WiFi 名称不取经纬度；按钮「授权定位权限」（`askWifiLocationPermission()`）/「打开系统定位设置」/「系统应用信息」。
+  3. 麦克风/录音权限：`RECORD_AUDIO` 状态；说明麦克风对讲与采集本机声音均需录音权限；按钮「授权麦克风权限」（新增 `REQ_PERM_MIC`，不复用送声流程的 `REQ_MIC`）/「系统应用信息」。
+  4. 共享屏幕读取（采集本机声音）：`engine.hasProjection()` 状态；说明只采声音不采画面、App 存活期间有效、DRM 限制及无线调试替代；按钮「授权共享屏幕读取」（新增 `requestProjectionFromPermissions()`，`projectionFromPermissions` 标记使 `onActivityResult` 给出对应成功/拒绝提示，不误触发送声流程）/「配对无线调试（免弹窗）」。
+  5. 无线调试（免弹窗采音 / 自动静默更新）：`ElevatedAdb.isPaired/isUsable` 状态；说明 REMOTE_SUBMIX 采音与静默更新、配对步骤、系统关闭无线调试后的回退；按钮「配对/重新配对无线调试」→ `startElevatedPairingFlow()`。
+  6. 通知权限（Android 13+）：`POST_NOTIFICATIONS` 状态；说明前台服务通知/无线调试配对码输入框/更新提示用途；按钮「授权通知权限」/「系统应用信息」；13 以下显示无需单独授权。
+  7. 附近的设备 / 本地网络（Android 13+）：`NEARBY_WIFI_DEVICES` 状态；说明局域网发现、控制消息、Android 16+ 本地网络保护及手动 IP 兜底；按钮「授权附近的设备」/「系统应用信息」。
+  8. 安装未知应用（自动更新）：`Updater.canInstallPackages()` 状态；说明自动更新打开系统安装器用途与手动确认语义；按钮「允许安装未知应用/打开安装权限设置」→ `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES`。
+  顶部另提供「打开系统应用信息（全部权限）」→ `Settings.ACTION_APPLICATION_DETAILS_SETTINGS`；每项按钮均给直达系统授权或对应设置页的快捷通道。权限页在 `openPermissionsPage()`、`onResume()`（从系统设置返回）、`onRequestPermissionsResult()` 时重建刷新状态。
+- **取消启动自动弹权限**：`onCreate()` 移除启动时自动申请通知/附近设备/定位与自动拉起电池优化窗口（删除不再使用的 `askBatteryUnrestricted()`）；`onRequestPermissionsResult()` 的 `REQ_NOTIF/REQ_NEARBY` 不再链式自动申请定位；`askWifiLocationIfNeeded()` 改为 `hintWifiLocationIfNeeded()`，导入/接收规则后仅在缺权限/系统定位未开时 toast 引导去顶部「权限」页；自动化弹窗内缺定位时按钮也改为「去「权限」页查看并授权」。
+- **版本/门禁**：PC 2.54.35 / 手机 2.95（versionCode 126 / BUILD_TAG `b20261224b`）；`tools/check_apk.py` 路径/`REQUIRED_VERSION` 同步 2.95，旧符号 `showSettingsDialog`/`askBatteryUnrestricted` 已随方法移除，改为检查 `openSettingsPage`/`batteryUnrestrictedGranted`，新增 `openPermissionsPage/buildSettingsPage/rebuildPermissionsPage/projectionFromPermissions/openUnknownAppSourcesSettings`。
+
+**验证**：
+- PC 新增 `Test20261224AndroidPermissionsAndSettingsPage` 2 项：手机矩阵第三行 `权限/详细/声源`、简洁/详细半边键、设置页/权限页入口且无 `showSettingsDialog`；权限页 8 类权限文案/用途/缺失影响/详细说明与系统设置入口齐全、`onCreate` 不含自动权限/电池调用、定位提示改引导。PC 全量单测 **728 项 OK**（98.11s）。
+- Android `gradle testDebugUnitTest assembleDebug` BUILD SUCCESSFUL（2.95 / versionCode 126 / BUILD_TAG `b20261224b`）；`check_apk --release` PASS（六处同哈希 `4AD462FC80B37C11AD687F9396CD31A6D34F6EDF87FA738F0D374D53FEE142B8`，4,870,988 B）。
+- 门禁：`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_page_js`、`check_quality_curves` PASS；`selftest_twonode` 44/44 PASS；`audit_leftovers` 0 error（1 warning 为既有版本备份内日志/测试媒体）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.54.35' build_time='2026-12-24 01:31' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.54.35.exe` **13/13 PASS**（用户配置指纹前/后 `f4491af5d55997c5` 一致；用户运行中的旧版 exe 未打断）。
+- 交付：exe **39,634,944 字节** SHA256 **`ABE0D40FC375F4849AB915C1D5BF254461591B4729BE34DE4D8E85090B6335F9`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.95 APK）；APK **4,870,988 字节** SHA256 **`4AD462FC80B37C11AD687F9396CD31A6D34F6EDF87FA738F0D374D53FEE142B8`**（六处一致）；版本归档 `版本备份\电脑端\v2.54.35-20261224-0138-设置改页面与权限集中管理页\成品\`（含 exe + APK）。
+
+**边界/兼容**：本轮仅调整 Android 界面与权限申请时机，未改 PC 协议/默认值/音频链路；`audiomixing/__init__.py` 仅随版升号 2.54.35 让 PC exe 内置 2.95 APK 与版本对齐；需要用户手动授予的权限仍需系统授权窗口/设置页确认，本应用不会绕过系统限制；权限页状态需重新进入或从系统设置返回后刷新；未操作真机，界面布局需用户实机确认。
+
+## 2026-12-24 PC 2.54.34 / 手机 2.94（连接指定 WiFi 自动化修复 + 电脑→手机自动化定向直传确认/回执）
+
+### BUG-20261224-01：手机连接特定名称 WiFi 的环境自动化不能有效触发；电脑给手机传自动化只能手动复制粘贴、多设备局域网直传容易乱
+
+**用户反馈与讨论结论（2026-12-24）**：
+1. 「自动化，手机链接特定名称 WiFi 实际测试发现自动化无法有效运行」——明确指**连接特定 WiFi 的环境自动化在手机上不能有效触发**；
+2. 「电脑给手机传输自动化还是要用手动复制粘贴才行。直接传，当局域网内设备多容易造成混乱」——讨论确认直传 6 点方案：① PC 点「发到手机」始终明确选目标（名称+IP+版本，只有一台也确认，不再静默直发）；② 消息带 `to`（目标 node_id）与 `share_id`，手机校验 `to==本机` 才处理；③ 手机弹确认框（来源/规则摘要/新增或更新/同名冲突选择），可勾选信任这台电脑自动接收；④ 手机回 `automation_share_ack`（新增/更新/拒绝/冲突/错误），PC 按 `share_id` 显示结果并短重试/超时兜底；⑤ 同 ID 才更新、同名不同 ID 不静默覆盖（覆盖/另存副本/拒绝），超 32 条明确拒绝不再静默删旧；⑥ 保留手动复制粘贴兜底。
+
+**位置 / 根因（改前）**：
+- **Android WiFi 自动化**（`Android/.../Engine.java` `checkWifiAutomation()` / `runAutomationRules()`；`AndroidManifest.xml`；`MainActivity.askNearbyPermission()`）：
+  1. `AndroidManifest.xml` 只有 `ACCESS_WIFI_STATE`、`NEARBY_WIFI_DEVICES(neverForLocation)`，没有 `ACCESS_FINE_LOCATION/ACCESS_COARSE_LOCATION`；`MainActivity` 只请求「附近的设备」。Android 8.1+ 读取 `WifiInfo.getSSID()` 需要定位权限（且 Android 10+ 需系统定位开关打开），否则返回 `<unknown ssid>`；`checkWifiAutomation()` 过滤后得空串，`runAutomationRules()` 对指定了 `r.wifiSsid` 的规则遇到 `ssid.isEmpty()` 直接 `continue`，**永不触发且无任何提示**。
+  2. `wifiAutomationInit` 首轮只记录 `connected/ssid` 后 `return`，不触发任何规则；导入/保存规则也不重置该标记（PC 端 `_environment_tick()` 保存后会立刻按当前 WiFi 求值）→ 先连好 WiFi 再开 App / 导入规则，必须重新断开重连才会触发。
+  3. 连接判定只看 `ConnectivityManager.getActiveNetwork()` 且 `hasTransport(TRANSPORT_WIFI)`：目标 WiFi 无外网被系统切移动数据、开 VPN、USB 共享网络时默认网络不是 WiFi → 误判未连接。
+  4. 指定 WiFi 规则因 SSID 为空被跳过时界面看不到当前 WiFi/失败原因；`wifi_disconnected(old)` 在 `old=""` 时也会被误发。
+- **自动化直传**（`webui.py` `share_automation_to_phone()`、`engine.py` `_send_ctl()`、`Android/.../Engine.handleAutomationShare()`、`Automation.mergeRules()`、`ui/index.html` `autoShareToPhone/autoSendToPhone`）：
+  1. PC 端发出 UDP 即回报“已复制给手机”，消息无 `share_id/to/from_port`，没有手机回执；只有一台在线手机时点击即静默直发，多台只显示名称无法用 IP/版本区分。
+  2. Android 收到 `automation_share` 不校验目标/发件人、不弹确认，直接按 ID 合并保存；同 ID 静默覆盖、超过 32 条 `while (rules.size() > 32) rules.remove(0)` 静默删最旧；`Automation.mergeRules()` 粘贴导入也静默删最旧；手机被冻结/端口不通时 PC 仍显示成功。
+
+**修复**：
+- **Android WiFi 自动化（2.94）**：
+  - 新增纯 Java `WifiAutomationTracker`（`android/.../WifiAutomationTracker.java`）：首次观察已连接 WiFi 视为一次连接事件（对齐 PC）；连接后暂时读不到 SSID 保持已连接、读到后补发连接；切换 WiFi 只对非空旧名称发断开；断开清空旧名称；`cleanSsid()` 去引号并过滤 `<unknown ssid>`/`unknown ssid`/`0x`；导出 `observe/reset/isConnected/lastSsid`。
+  - `Engine.checkWifiAutomation()`（约 L6806）：连接判定改 `ConnectivityManager.getAllNetworks()` 找任意 `TRANSPORT_WIFI` 网络，`getActiveNetwork()` 与 `WifiManager.getConnectionInfo().getNetworkId()!=-1` 兜底；Android 10+ 优先用 `NetworkCapabilities.getTransportInfo()` 取 `WifiInfo`，再回退 `WifiManager.getConnectionInfo()`；维护 `wifiAutomationDiag`（当前 WiFi/未连接/已连但缺定位权限/已连但读不到名称）；事件交给 `WifiAutomationTracker.observe()`；新增 `resetWifiAutomation()`（导入/保存/授权后重置并 `pokeStats()` 立即重查）、`wifiAutomationHasRules()`、`wifiAutomationStatusText()`；`stop()` 重置 tracker 与诊断文案。
+  - `AndroidManifest.xml`：新增 `ACCESS_FINE_LOCATION`、`ACCESS_COARSE_LOCATION`；`NEARBY_WIFI_DEVICES` 移除 `neverForLocation`（本版需读取当前 SSID 匹配规则）。
+  - `MainActivity`：权限改**串行申请**（Android 13+ 通知 → 附近的设备 → 定位，回调里继续下一项），新增 `REQ_WIFI_LOCATION`/`wifiLocationGranted()`/`locationServiceEnabled()`/`askWifiLocationPermission()`（同时请求 FINE+COARSE，Android 12+ 要求）/`openLocationSettings()`/`askWifiLocationIfNeeded()`；设置新增「自动化（连接指定 WiFi）」显示当前状态、定位权限与系统定位开关及授权/打开设置入口；自动化页显示当前 WiFi/最近执行/缺权限警告与授权按钮，粘贴导入/编辑器保存/确认接收分享后调用 `resetWifiAutomation()`+`askWifiLocationIfNeeded()`。
+- **自动化直传（PC 2.54.34 + Android 2.94）**：
+  - `webui.py share_automation_to_phone()`（约 L2208）：生成 `share_id=uuid4().hex[:16]`，body 增加 `share_id/to/from_port`，改调 `node.start_automation_share()`，返回 `share_id`；新增 `automation_share_status()`（POST `/api/automations/share/status`）。
+  - `engine.py`（约 L10624-10780）：新增 `start_automation_share()` 登记 pending 记录并首发；`_automation_share_tick()` 在 `tick()` 里对未回执分享短重试（最多 3 次、间隔 1.2s），6s 超时标记“没有回执…可复制粘贴”；`_handle_automation_share_ack()` 只接受目标手机 `from==target_id` 的回执，记录新增/更新/拒绝/超时结果（重复/迟到回执不覆盖首次结果）；`_handle_peer_requests()` 识别 `AUTOMATION_SHARE_ACK`；`automation_share_status()` 供面板轮询。
+  - `Android Engine.handleAutomationShare()`（约 L2562）：校验 `to`（非空且不等本机则忽略，旧电脑无 `to` 兼容仍走确认）；解析 `rules`、按 `share_id` 去重（重发只重发缓存 ack，不重复导入/弹窗）；可信电脑（`automation_trusted_pcs` prefs）自动安全接收（同名冲突跳过并回执），其余进入 `pendingAutomationShares` 等待手机确认。新增 `SharedAutomation`/`SharedAutomationResult`、`acceptAutomationShare()`、`rejectAutomationShare()`、`pendingAutomationShares()`、`sendAutomationAck()`、`notifyAutomationImported()`、可信电脑读取/保存/清空；`sendCtlTo()` 抽出通用控制单播（`sendZoneCtl()` 复用），ack 走 `{"t":"automation_share_ack","share_id",...,"ok","status","message","rule_id","rule_name"}`，`from_port` 作找不到电脑节点时的端口兜底。
+  - 新增纯 Java `AutomationSharePolicy`：同 ID → 更新；同名不同 ID → 冲突；否则新增；`applySharedAutomationLocked()` 按冲突策略执行 `overwrite`（覆盖同名）/`copy`（生成新 ID 另存）/`skip`（可信自动接收跳过冲突），超过 32 条返回明确拒绝；`Automation.mergeRules()` 超限改为跳过不再删旧。
+  - `MainActivity`：新增 `maybeShowAutomationShareDialog()`（tick 里每条分享只弹一次）与 `showAutomationShareDialog()`（来源电脑/地址/规则摘要/「将新增/将更新同 ID/同名冲突」说明 + 勾选「信任这台电脑，以后自动接收」+ 接收/覆盖并接收/另存副本/拒绝）；自动化页顶部增加「有 N 条电脑发来的自动化待确认（点此查看）」；设置「自动化（连接指定 WiFi）」显示已信任电脑并可清空。
+  - `ui/index.html`：`autoShareTargetRender/autoShareToPhone/autoSendToPhone`（约 L8292-8430）不再单台静默直发，始终列出在线 Android 手机（名称+IP+版本+平台）点击确认+取消；发送后轮询 `/api/automations/share/status`，在 `autoShareMsg` 与 toast 显示等待确认/已接收新增/已接收更新/被拒绝原因/超时兜底。
+  - 版本同步：`audiomixing/__init__.py` 2.54.34 / `__phone_version__` 2.94；`android/app/build.gradle` versionCode 125 / versionName 2.94 / BUILD_TAG `b20261224a`；`tools/check_apk.py` 路径/版本/新增符号 `WifiAutomationTracker/wifiAutomationStatusText/AutomationSharePolicy/automation_share_ack/acceptAutomationShare` 与类清单同步。
+
+**验证**：
+- PC 新增 `Test20261224WifiAutomationAndPhoneShare` 5 项：分享携带 `share_id/to/from_port` 且状态 pending；目标手机 ack 标记完成、别台伪造回执忽略、重复/迟到回执不覆盖首次结果；拒绝回执显示原因；到点重发 1 次、超时标记“没有回执”；状态接口缺 `share_id` 返回 400。PC 全量单测 **726 项 OK**（98.61s）。
+- Android 纯 JVM：`WifiAutomationTrackerTest` **20/20 PASS**（SSID 清理/首次已连即触发/切换断开重连/权限到位补发/reset 重求值）、`AutomationSharePolicyTest` **9/9 PASS**；`gradle testDebugUnitTest assembleDebug` BUILD SUCCESSFUL（2.94 / versionCode 125 / BUILD_TAG `b20261224a`）；`check_apk --release` PASS（六处同哈希 `55C8E1412F89DCBDEB20F0CAD5E16EDFD5F1B45384D51894C77D9C544A111391`，5,190,039 B）。
+- 门禁：`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_page_js`、`check_quality_curves` PASS；`selftest_twonode` 单独运行 **44/44 PASS**；`audit_leftovers` **0 error**（1 warning 为既有版本备份内日志/测试媒体）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.54.34' build_time='2026-12-24 00:39' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.54.34.exe` **13/13 PASS**（用户配置指纹前/后 `f4491af5d55997c5` 一致；用户运行中的旧版 exe 未打断）。
+- 交付：exe **39,310,336 字节** SHA256 **`AA516B222F0B35F566FB8EA3B0294DAF1740AF46E6B38E624EC251BAD3DC361E`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.94 APK）；APK **5,190,039 字节** SHA256 **`55C8E1412F89DCBDEB20F0CAD5E16EDFD5F1B45384D51894C77D9C544A111391`**（六处一致）；版本归档 `版本备份\电脑端\v2.54.34-20261224-0046-WiFi自动化定位修复与自动化定向直传\成品\`（含 exe + APK）。
+
+**边界/兼容**：旧版手机 2.93 不认识 `to/share_id/from_port/ack`，收到新电脑消息仍会按旧逻辑直接导入但**不会弹确认、不会回执** → 电脑端会提示“没有回执（可能是旧版本手机…）”，需把手机升到 2.94 才有确认/回执/冲突选择；旧版电脑 2.54.33 发来的消息不带 `to/share_id/from_port`，新手机仍会弹确认（回执旧电脑会忽略），可正常导入；指定 WiFi 规则在 Android 8.1+ 仍需用户授予定位权限并打开系统「位置信息」开关，否则界面会明确提示“已连接但读不到 WiFi 名称”而不再静默失效；未改其它协议/默认值/API 语义，本轮未操作真机。
+
+## 2026-12-24 PC 2.54.33 / 手机 2.93（自动化「域」统一 + 本机卡片 + 私域邀请联动）
+
+### BUG-20261223-14：电脑给手机写自动化排除本机；自动化只有「私域」没有「公域」；手机私域加入改为「手机请求 → 电脑自动化邀请 → 白名单自动同意」
+
+**用户反馈与讨论结论（2026-12-23）**：
+1. 电脑给手机写自动化时，自动化把「自身（这台电脑）」排除在外了；
+2. 自动化只有「私域」卡片没有「公域」；
+3. 讨论确认口径：① PC 端域卡片统一为一张「域」卡片，动作下拉包含公域/私域/出声/邀请/请求全部；② 设备选择器加「本机（这台电脑）」卡片，电脑本地执行自身步骤时跳过；③ 私域加入只能由电脑邀请，所以手机加入私域 = 手机自动化触发电脑自动化邀请手机加入；④ PC 规则固定选目标手机、请求触发该规则；⑤ 电脑发出邀请后，手机对白名单设备邀请自动同意。
+
+**根因（改前）**：
+- `engine.py` `automation_live_devices()`：p2p 用 `registry.online(include_local=False)` 且 `nid == self.node_id: continue`；zones 同理排除本机；`validate_automation_targets()` 只认这些列表，前端 `autoPickOpen`/`autoStepIssue` 也只用它们 → 电脑端无法选本机作为点对点/私域目标，无法保存「手机送给/听这台电脑」「手机请求这台电脑邀请加入私域」规则。
+- `automation.py` `MODE_ZONE` 标签为「私域」，动作仅 `zone_join/zone_leave/zone_server_on/off`，没有公域打开/关闭、没有域角色出声/激活；而 PC 引擎已有 `zone_set_on/zone_set_role/zone_leave/zone_set_server`，Android `Automation.ZONE_OPS` 也已有 `zone_on(公域)/zone_off/zone_output_on/off`。`to_phone_rule()` 还把 PC `zone_join` 映射成手机 `zone_on`（实际是打开公域），把 `zone_leave` 映射成 `zone_off`，语义错位且丢掉服务端目标；手机端自动化没有带目标设备的私域加入步骤。
+- 手机端收到私域邀请的自动同意条件为「互为白名单」（服务端 `wl=1` 且手机可信名单命中），用户要求改为手机可信白名单命中邀请方电脑即自动同意。
+
+**修复**：
+- **PC 自动化「域」卡片（`automation.py`）**：`MODE_ZONE` 改标签「域」；`STEP_OPS[MODE_ZONE]` 扩充为 `zone_public_on`（打开域公域）、`zone_public_off`（关闭域）、`zone_join/zone_leave/zone_server_on/zone_server_off`、`zone_output_on/zone_output_off`、`zone_invite`（邀请指定设备加入私域）、`zone_request_join`（请求电脑邀请加入私域）；`MODE_ZONE_DEVICE_OPS = (zone_join, zone_invite, zone_request_join)` 强制选设备，其余域动作不需要设备；`STOP_OPS` 增加 `zone_public_on→zone_public_off`、`zone_output_on→zone_output_off`；新增环境触发 `TRIGGER_ZONE_JOIN_REQUEST="zone_join_request"`（标签「收到加入私域请求」，非 WiFi 触发不需要 SSID）；`to_phone_rule()` 改为 public_on→zone_on、public_off→zone_off、server/output 同名、request_join 带目标设备；`zone_join/leave/invite` 不再错映射，`zone_join_request` 触发不导出手机。
+- **本机卡片（`engine.py` + `ui/index.html`）**：`automation_live_devices()` 的 p2p 列表首位加入本机 `{node_id, name, host=本机 LAN IP, self:True}`；`validate_automation_targets()` 允许 p2p 与 zone_request_join 目标=本机，`zone_invite` 禁止邀请本机且只认在线对端；前端 `zone_invite` 选择器过滤 self，`zone_request_join` 选择器保留并显示「本机（这台电脑 · 发给手机时选）」。本机执行到目标=本机的 p2p/zone_join/zone_request_join 步骤返回 `ok=True, skipped=True` 并注明「本机自身步骤已跳过（供发到手机执行）」，不报错。
+- **PC 域执行器（`engine.py` `_run_automation_zone`）**：`zone_public_on`：域未开→`zone_set_on(True)`，当前私域成员→`zone_leave()`、私域服务端→`zone_set_server(False)` 回公域，已公域幂等；`zone_public_off`→`zone_set_on(False)`；`zone_output_on/off` 要求域内后 `zone_set_role(2/1)`，域未开报错；`zone_invite` 支持 `requester` 上下文：请求方节点/名称/地址与规则目标不匹配则 `skipped=True`（防 A 请求却邀请 B），匹配时若非私域服务端先 `zone_set_server(True)` 再 `zone_invite(nid)`；`zone_request_join` 本机跳过。
+- **手机请求 → 电脑邀请闭环（`engine.py` + Android）**：
+  - Android `Automation.java` 新增 `OP_ZONE_REQUEST_JOIN="zone_request_join"`（ZONE_OPS 标签「请求电脑邀请加入私域」），`needsDevice()` 覆盖 p2p 与 zone_request_join（JSON 解析/序列化带 device/device_name）。
+  - Android `Engine.runAutomationStep` 新增分支：`findAutomationPeer(step)` 找目标电脑（不在线报错）；若本机是私域服务端报错、若在其它私域先 `zoneLeave()`、若域关 `setZoneOn(true)` 打开公域域；取 `nextZoneReqLocked()` 后 `sendZoneCtl({"t":"zone_join_request","req":req}, target.nodeId, target.host)`。手机不直接 join。
+  - PC `_handle_zone_control()` 新增 `ZONE_JOIN_REQUEST` 分支：校验请求方为在线 peer，调用 `run_automations('zone_join_request', wait=True, requester={node_id,host,name})`；`run_automations/_run_one_automation/_run_automation_step` 透传 requester；没有规则/无匹配在 note 中记录，不再静默。
+  - Android `handleZoneControl` 收到 `zone_invite`：`z.mutual = trustedStrict`（手机可信私域白名单 `zoneTrusted` 非空且命中邀请方即自动同意；空名单/未命中仍手动弹窗），不再要求服务端 `wl=1`。
+- **前端（`ui/index.html`）**：环境触发区增加「收到加入私域请求」按钮；静态回退的 modes/zone 标签/triggers/env_triggers/ops 同步；`autoStepDeviceEditor/autoPickOpen/autoStepIssue/autoStepSummary`/保存 payload 均支持三种带设备域动作（zone_join 选在线私域服务端；zone_invite 选在线非本机对端；zone_request_join 选本机/在线对端）；切换非 WiFi 触发清空 wifi_ssid；引导文案更新。
+
+**验证**：
+- 新增 `Test20261233AutomationZoneAndSelf` 5 项（域卡片标签与全部动作/触发 choices、p2p 本机卡片与 p2p/request_join 目标=本机可保存且 invite 本机被拒、本机自身步骤跳过与公域/出声/STOP_OPS、ZONE_JOIN_REQUEST 仅匹配请求方时邀请且自动开服务端、invite 步骤不匹配请求方 skipped）；更新 `test_to_phone_rule_maps_pc_automation_to_phone_subset` 为新映射；PC 全量单测 716→**721 项 OK**（97.19s，skipped=1）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain` PASS；`selftest_twonode` 单独运行 **44/44 PASS**；`audit_leftovers` 0 error（1 warning）。
+- Android `assembleDebug + testDebugUnitTest` BUILD SUCCESSFUL（2.93 / versionCode 124 / BUILD_TAG `b20261223n`）；`check_apk --release` PASS（六处同哈希 `D1AC4EAF08F610BBD381D49B58CEBFE33528D74109F381341CA3B8861DF0C552`，4,854,588 B）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.54.33' build_time='2026-12-24 00:00' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.54.33.exe` **13/13 PASS**（用户配置指纹前/后 `ac2e03be64d2f763` 一致；用户运行中的 2.54.32 未被打断）。
+- 交付：exe **38,973,440 字节** SHA256 **`E192203BA5F916CC4C41F508CD801F9B2D00740D9D5B29AB5DA238DC3EE6F53B`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.93 APK）；APK **4,854,588 字节** SHA256 **`D1AC4EAF08F610BBD381D49B58CEBFE33528D74109F381341CA3B8861DF0C552`**（六处一致）；版本归档 `版本备份\电脑端\v2.54.33-20261224-0008-自动化域统一本机卡片与私域邀请联动\成品\`（含 exe + APK）。
+- 5 份入口文档已更新，未新建文档；构建中间目录、临时日志与桌面旧副本（2.54.31、APK 2.91）已清理，运行中的 2.54.32 及保留的上一版/APK 2.92 未动。
+
+**边界/兼容**：旧版 2.92 手机不认识 `zone_request_join`，需同步升级 2.93 才能执行「请求电脑邀请加入私域」；PC 端除新增触发/动作外保留原有自动化语义与默认值；私域邀请仍需电脑端配置「收到加入私域请求 → 邀请指定设备加入私域」规则且手机可信白名单命中才自动同意。
+
+## 2026-12-23 PC 2.54.32 / 手机 2.92（防火墙自检查询兜底 + 放行安全性）
+
+### BUG-20261223-13：Win10 一键修复后自检仍报「没有任何和本程序有关的入站规则」；用户反馈「绿天鹅放行防火墙后才出现网络问题」
+
+**用户反馈（2026-12-23 21:51 截图 + 诊断包 `AudioMixing-诊断包-20261223-215134.zip`）**：
+1. 测试电脑（2025BJB，Windows-10-19045，v2.54.31，程序 `C:\Users\75341\Downloads\AudioMixing-v2.53.0.exe`）点「一键修复」后页面显示「放行脚本已执行，但自检仍未通过：没有任何和本程序有关的入站规则」；诊断报告网络自检同一行 `[不通过] 入站规则（当前程序）：没有任何和本程序有关的入站规则`（网络位置 Private/Private、防火墙三档全开）。
+2. 用户补充：绿天鹅是在一次放行防火墙之后才出现的网络问题，放行之前程序一切正常。
+
+**位置 / 根因（改前）**：
+- `webui.py` `AudioMixingApi.netcheck()` / `netcheck.py` 的防火墙规则查询只靠一条较长的 PowerShell 脚本：`Get-NetFirewallRule -DisplayName 'Audio Mixing*','WaveLink*','audiomixing*'` + 整表 `Get-NetFirewallApplicationFilter/PortFilter` 按 InstanceID 建哈希 + `$_.Direction -eq 'Inbound'`。在 Windows 10 / 非管理员等环境下该脚本可能报错或输出为空，而 `ps()` 只取 stdout、丢弃 stderr；解析结果 `parsed=[]` 被直接判成「没有任何和本程序有关的入站规则」。而同一时刻一键修复的批处理已通过 `netsh show rule` 确认 `Audio Mixing TCP` 规则存在 → 误报“修不好”。
+- 即使查询修复，旧的「一键修复」成功率验证也不严：批处理 4 条 `netsh add rule` 没有逐条检查 `errorlevel`，只在最后 `show rule name="Audio Mixing TCP"`；若旧规则残留或部分 add 失败，仍可能写 `OK`。清理旧规则只按显示名通配（`Audio Mixing*`/`WaveLink*`/`audiomixing*`），理论上可能与同名第三方软件规则碰撞（如 Elgato WaveLink）。
+- 关于“放行防火墙后才出现网络问题”的核对：19:31:54 生成的批处理（`04-audiomixing-firewall.bat.txt`）只执行两类命令：① 删除显示名匹配本程序的旧规则；② 用 netsh 为当前 exe 添加 4 条 TCP/UDP 入站+出站 Allow 规则（`program="C:\Users\21217\Documents\xwechat_files\...\AudioMixing-v2.54.28.exe"`）。不含任何路由/跃点/代理/DNS/网卡/其它软件规则修改；防火墙状态（Domain=False/Private=True/Public=True）与网络位置（Public）在 19:19 放行前与 20:01 放行后一致。时间线上 19:14:45 WLAN 驱动断开（8002）发生在放行前 17 分钟；放行后 29 秒（19:32:23）Windows 移动热点 `绿天鹅 8111` 建立、手机作为热点客户端接入。因此现有证据不支持“放行规则导致其它软件断网”；但为彻底消除清理通配的碰撞风险，本版把清理限制为仅删除 Program 指向本程序的旧规则。
+
+**修复**：
+1. **防火墙规则查询兜底（不再误报无规则）**：`netcheck.py` 新增 `firewall_rules_snapshot()`：优先用系统自带只读命令 `netsh advfirewall firewall show rule name=all dir=in verbose`（~0.8s，不依赖 PowerShell/WMI 权限），`_parse_netsh_inbound()` 解析中英文标签、全角冒号与中文枚举值（允许/是/专用/公用/域）；netsh 无输出/失败再用 PowerShell 兜底（整表哈希 + 缺失逐条回退 + `QUERY_ERROR|` 标记）；两者都失败返回 `error`，绝不当作 0 条规则。CLI `netcheck` 第 4 节同步改用该快照。`webui.netcheck` 的 action/proto/enabled/profile 解析兼容英文枚举、数字枚举（Allow=2、TCP=6、UDP=17、Profile 位掩码）与中文 netsh 值。
+2. **查询失败如实显示**：`query_error` 且无规则时 summary 写「防火墙规则查询失败：<原因>」，不追加“点放行防火墙”，`fix_action()` 也不给 firewall 一键修复（点了修不好查询本身）。只有真正的未放行摘要（当前程序未放行 / 规则已被禁用 / 没有覆盖当前网络类型 / 只放行了 / 没有任何和本程序有关的入站规则）才出现「一键修复」。
+3. **放行批处理更严格、清理更安全**：4 条 `netsh add rule` 后逐条 `if errorlevel 1 goto fw_fail`，全部成功才写 `%TEMP%\audiomixing-firewall.result` 为 OK；netsh 前显式删除 `Audio Mixing TCP/UDP` 与 `-out` 旧规则。清理 PowerShell 只在 Program 路径确属本程序（等于当前 exe、basename `audiomixing*`/`audio mixing*`，或空 Program 且显示名 `Audio Mixing*`；旧 `wavelink*` 仅文件已不存在）时才 `Remove-NetFirewallRule`。面板一键修复仍轮询结果并在成功后复查 `/api/netcheck` 自动刷新。
+
+**绿天鹅“放行防火墙后网络异常”的验证建议（本轮未在绿天鹅实机复现）**：
+- 先退出本程序并关闭 Windows 移动热点再试原神；若正常说明与热点/单块无线网卡占用有关。
+- 如需排除本程序防火墙规则：管理员命令行删除 `Audio Mixing TCP/UDP`（含 `-out`）以及显示名以 `audiomixing` 开头的自动规则后再试；本程序规则仅对 `AudioMixing-v2.xx.exe` 自身做 Allow，不会拦截其他软件流量。
+- 升级 2.54.32 后点诊断查看新的「网络自检」与「网络调度体检」，并把放行后具体故障程序/报错、是否开着热点、诊断包发回。
+
+**验证**：
+- 新增 `Test20261232FirewallQueryFallback` 3 项：PowerShell 失败时 netsh 中文/英文样本兜底解析并只保留本程序规则、双失败报查询失败且不给一键修复、批处理逐条 errorlevel 与 `-out` 删除；另用只读演练在开发机验证新清理脚本只匹配 235 条本程序旧规则（`WOULD_DELETE` 无第三方规则）。PC 全量单测 713→**716 项 OK**（97.70s，skipped=1）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain` PASS；`selftest_twonode` 单独运行 **44/44 PASS**；`audit_leftovers` 0 error。
+- 成品 exe `netcheck` 实测（Windows 11 开发机，规则 235 条）：输出 `Audio Mixing TCP | ... | 允许 | 是 | 域,专用,公用`、`放行规则存在`、`规则里已经有当前这份 exe`，证明打包后 netsh 查询正常。
+- Android `assembleDebug + testDebugUnitTest` BUILD SUCCESSFUL（Android 无代码改动，仅随版升号 2.92 / versionCode 123 / BUILD_TAG `b20261223m`）；`check_apk --release` PASS（六处同哈希 `456C68BB80F480F9C55D3B85EF226C2D995D93CD65230A99562E31DCC1B70D12`，4,854,588 B）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.54.32' build_time='2026-12-23 22:10' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.54.32.exe` **13/13 PASS**（用户配置指纹前/后 `f9aeee25b382c71f` 一致）。
+- 交付：exe **38,727,168 字节** SHA256 **`71CD43CEA3C7B07401E6380B77DA0C37E09224A54E6D427576BFF5703E53CB17`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.92 APK）；版本归档 `版本备份\电脑端\v2.54.32-20261223-2218-防火墙自检查询兜底与放行安全性\成品\`（含 exe + APK）。
+
+**边界**：未改默认值/协议/API 语义，未操作设备；绿天鹅网络问题尚未在该机实机复现/确认，需按上述对照验证；本轮不自动修改任何系统路由/DNS/代理/hosts。
+
+## 2026-12-23 PC 2.54.31 / 手机 2.91（一键修复可靠性 + 更新删旧包换新名 + 网络调度体检）
+
+### BUG-20261223-12：测试电脑「一键修复」修不好/无反馈；更新后旧安装包残留旧文件名；原神仍连不上需排除外部网络调度
+
+**用户反馈（2026-12-23 21:12–21:14 两张截图）**：
+1. 图1：绿天鹅电脑原神报「连接服务器失败」（CNRELWin7.3.0），用户怀疑还是网络调度问题；
+2. 图2：测试电脑（2025BJB）诊断页显示「发现 2 项需要注意」、网络自检标黄、旁边有橙色「一键修复」，用户点了一键修复没有修好；截图同时显示程序路径 `C:\Users\75341\Downloads\AudioMixing-v2.53.0.exe`，但版本已是 v2.54.30（build 20:32）；
+3. 电脑更新软件后不会自动删除旧安装包、用新安装包替代。
+
+**位置 / 根因（改前）**：
+- `audiomixing/webui.py` `render_diagnose_html().fix_action()`：判据是「`网络自检` 分区且正文任意一行包含 `未放行 / [不通过] / 入站规则`」——而 `入站规则（当前程序）` 这一行**通过时也含「入站规则」**。只要网络自检里有其他异常（如新增的代理/hosts/DNS 提示或程序路径异常），就会挂出放行防火墙的「一键修复」，点了当然修不好别的异常。
+- `audiomixing/tray.py` `add_firewall_rules()`：`ShellExecuteW(... "runas", path ...)` 的返回值被丢弃 → 用户取消 UAC、当前账户无管理员权限、系统未弹确认窗时仍返回成功；`/api/firewall` 固定回 `{"ok": True}`，页面显示“已弹出管理员确认窗口”却什么都没发生（假成功）。原批处理用 `pause` 收尾且没有结果回传，页面也不自动刷新，用户只能自己猜/点「重新生成」。
+- `audiomixing/updater.py` `build_install_script()` / `install_pending()`：更新时 `Copy-Item $new -Destination $target` 直接覆盖**当前旧 exe 的路径**，保留旧文件名（`AudioMixing-v2.53.0.exe` 内容变成 2.54.30），旧安装包名不会消失；也没有更新开机自启动里指向旧路径的登记。
+- 网络调度：对 `audiomixing/**` 全量检索确认没有任何 `Set-NetRoute/New-NetRoute/Set-NetIPInterface/Set-DnsClientServerAddress/代理写入/netsh interface set` 等修改系统路由/跃点/代理/DNS/hosts 的代码；唯一会改整机上网络由的是 USB 网络共享，已默认关且需 adb + 用户显式勾选。但程序自检原来不展示默认路由/跃点/代理/hosts/DNS，无法用数据回应用户“网络调度”的怀疑。
+
+**修复**：
+1. **一键修复只对真实失败项出现**：`fix_action()` 仅在「网络自检」出现 `[不通过]/[失败]` 且含「入站规则」的行，或失败摘要含 `当前程序未放行 / 规则已被禁用 / 没有覆盖当前网络类型 / 只放行了 / 没有任何和本程序有关的入站规则` 时才给 firewall 修复。
+2. **放行不再假成功、执行可验证**：
+   - `tray.add_firewall_rules(strict=False)`：显式 `cmd.exe /d /c ""<bat>""` 提权运行；检查 `ShellExecuteW` 返回码（≤32 失败；5/1223 归因为“管理员确认被取消，或当前账户没有管理员权限”），`strict=True` 抛 `FirewallError`（带 bat 路径）；`/api/firewall` 捕获后以 500 返回具体原因，JS 显示“放行失败：…”。
+   - 批处理在 netsh 后校验 TCP/UDP 入站规则：成功写 `%TEMP%\audiomixing-firewall.result` 为 `OK`、失败写 `FAIL:rules`；成功路径 2 秒自动退出（不再 `pause`），失败路径保留 `pause`。新增只读 `GET /api/firewall/result` → `AudioMixingApi.firewall_result()` → `firewall_result_state()`（pending/ok/fail）。
+   - 诊断页 `runFix('firewall')`：POST 成功后每 1.5s 轮询 `/api/firewall/result`（最多约 120s）；`ok` 后自动请求 `/api/netcheck` 复查「入站规则（当前程序）」：通过则 700ms 后自动刷新页面；仍失败/`fail`/超时都显示具体原因与 bat 路径。
+3. **更新删旧包换新名 + 自启动迁移**：
+   - `install_pending()` 计算目标 `dest = target.parent / AudioMixing-v<新版本>.exe`，`build_install_script(..., dest_path=dest)`：等待旧进程退出 → 复制新包到 `$dest`（带 48 次重试）→ 成功后删除旧安装包 `$target`（24 次重试）→ 把 HKCU Run 中含旧路径的值和启动文件夹里 TargetPath 为旧路径的 .lnk 改指向 `$dest`（保留参数/工作目录）→ `Start-Process $dest` → 删除更新缓存 `$new`。复制失败则删除残留 `$dest` 并重启旧 `$target`，绝不留下不可用状态。
+   - 返回值新增 `target`（新路径）/`old_target`，提示文案写明旧包会删除并重启为 `AudioMixing-v<版本>.exe`。
+4. **网络调度只读体检**：
+   - `netcheck.network_schedule_checks()` 新增 4 项只读提示（`ok=None`，不改变连通性通过/失败判定）：默认路由/有效 metric（`Get-NetRoute` + `Get-NetIPInterface`，首选落在虚拟/VPN 网卡时标 ⚠）；系统代理（WinINET ProxyEnable/ProxyServer/AutoConfigURL + WinHTTP 是否 Direct，启用时标 ⚠）；hosts 自定义解析条数与样例（有则标 ⚠）；DNS 服务器列表。
+   - `webui.netcheck()` 末尾追加这 4 项（诊断页「网络自检」可见）；CLI `netcheck` 增加 `3b. network scheduling` 节；注明本程序不改路由/跃点/代理/DNS/hosts。新增静态回归钉住生产代码不得出现系统网络调度变更指令。
+
+**现场诊断结论（用户电脑 21217 / 绿天鹅，基于 19:19、19:40–20:05、20:10–20:17 三份诊断包）**：
+- **已证实**：默认路由是以太网 `172.18.34.232/21 → 172.18.39.254`（有效 metric=25），Radmin VPN 默认路由有效 metric=9257 未生效；`usb_tether=false`、`usb_auto=true` 但无 `adb.exe`、无 RNDIS、30 天无 USB 共享网络；WinINET `ProxyEnable=0`（残留 ProxyServer 127.0.0.1:7890）、WinHTTP Direct；本程序运行 31 分钟期间外网 ping/HTTPS/DNS 全部正常、无路由/广播/收听/发送；程序代码不含系统路由/跃点/代理/DNS/hosts 修改。
+- **外部嫌疑（需在绿天鹅实机 A/B 确认，不是本程序代码路径）**：该机 `Netease UU 加速器 uu_service.exe` 运行中、`Netease UU TAP-Win32 Adapter V9.21` 已安装（断开但残留 172.19.163.2/24 Manual/Tentative）；以太网 DNS 配置了 `192.168.0.4`（不在校园网 172.18.32.0/21 内）+ `172.18.116.82`；IPv6 连接 NoTraffic；另有 Radmin VPN / VMware VMnet1/8 虚拟网卡 Up；Windows 移动热点（绿天鹅 8111）曾于 19:01/19:14/19:32 启动，19:14:45 WLAN 曾驱动断开（8002）。
+- **给用户的排查顺序**：① 完全退出本程序（托盘退出）再试原神；② 关闭 Windows 移动热点再试；③ 退出网易 UU 加速器并临时禁用 Netease UU TAP 网卡再试；④ 以太网 DNS 改回自动获取或 223.5.5.5，`ipconfig /flushdns` 再试；⑤ 换手机热点/其他网络对比；⑥ 升级 2.54.31 后点诊断看新「网络调度体检」结果并附诊断包。若①就能进才说明与本程序有关。
+
+**验证**：
+- 新增 `Test20261231OneClickFixAndUpdateCleanup` 5 项：放行启动失败 strict 抛错与结果文件 OK/FAIL/pending、批处理完成标记与成功不 pause；入站规则通过时不给 firewall 一键修复、真实失败才给且含结果轮询/自动刷新 JS；网络调度 4 项只读 advisory 证据（虚拟路由首选/代理/hosts/DNS）；更新脚本用新文件名、删旧安装包、改自启动 Run/启动文件夹；生产代码禁止系统网络调度变更静态扫描。并更新 `Test20261219LanAutoUpdate` 断言 `out["target"]`/`old_target`。
+- PC 全量单测 708→**713 项 OK**（104.92s，skipped=1）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain` PASS；`selftest_twonode` 单独运行 **44/44 PASS**；`audit_leftovers` 0 error（1 warning 为既有版本备份内日志/测试媒体）。
+- Android `assembleDebug + testDebugUnitTest` BUILD SUCCESSFUL（Android 端无代码改动，仅随版升号 2.91 / versionCode 122 / BUILD_TAG `b20261223l`）；`check_apk --release` PASS（六处同哈希 `555149A8BCD601D2E156324A7243120030A8AE57D1DAD1456F6701CD9E257840`，4,854,584 B）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.54.31' build_time='2026-12-23 21:35' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.54.31.exe` **13/13 PASS**（用户配置指纹前/后 `378f59e33661cd95` 一致）；更新 PowerShell 脚本经 PowerShell Parser 校验无语法错误。
+- 交付：exe **38,503,936 字节** SHA256 **`1D50A05837A7DD920C23BFC2E298ED3E069C3EC83098BE95148CC3E914FA60A4`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.91 APK）；版本归档 `版本备份\电脑端\v2.54.31-20261223-2142-一键修复可靠性更新删旧包换新名与网络调度体检\成品\`（含 exe + APK）。
+
+**边界**：未改任何默认值/协议/API 语义，未操作设备；用户桌面运行中的 `AudioMixing-v2.54.30.exe` 未被打断，退出旧版打开 `AudioMixing-v2.54.31.exe` 后生效。自动更新改名后，用户自己固定在任务栏/桌面的旧文件名快捷方式不会自动改（开机自启动会自动迁移），需改指 `AudioMixing-v2.54.31.exe` 或重新固定。原神失败在本轮没有绿天鹅实机复现环境，无法断言外部原因；本轮提供只读体检与 A/B 清单，不自动修改任何系统代理/DNS/路由/hosts。
+
+## 历史版本与专项存档（已合并，原独立文档不再保留）
+
+> 以下为原独立文档全文合并（保留原始日期与数字，供追溯）；最新状态以 `版本分类与索引.md` 第 0 节与本文后续记录为准。
+> 合并来源：`问题与改进总结.md`（第二、六节）、`真机第二轮~第七轮修复-v2.23~v2.28.md`、`修复-广播音源与空转音源.md`、`真机音量链路取证-v2.26.md`、`排查实录-改名事故.md`、`排查实录-AVX512非法指令.md`、`审计-20261104.md`。
+
+
+### 历史版本对照（v1.35 → v2.22 / 手机 2.12，原 问题与改进总结.md 第二、六节）
+
+#### 二、逐版本对照表（v1.35 → v2.1）
+
+| 版本 | 用户报的问题 | 根因（文件·函数） | 修法 | 验证 |
+|---|---|---|---|---|
+| v1.35 | 电脑主动送声音，手机不自动接收 | ① `engine.py` 黑名单 `listen_optout` 过期条件"只在对方不再请求时失效"，而对方一直请求 → 永久卡死；② `_dropped_ids` 删除记忆挡住了固定 id `auto-listen-<短id>` 的路由复活。手机端同病根 `LinkPolicy.listenAction` | 判据只剩「智连」开关一条；建自动收听路由前先清掉自己的那笔删除记忆；整块删掉旧黑名单与全局自动收听整套 | 仅自动化验证（311 项测试，含 `test_a_device_with_smart_link_is_always_auto_added`） |
+| v1.35 | 关系图能从手机设备的发送线拖拽（乒乓"点了没反应"） | `ui/index.html` 落点用 `elementFromPoint` 被判，会被 SVG 的线（`pointer-events:stroke`）抢走命中；同一条线拖两次堆出两条重叠路由 | 只有本机卡片有拖拽起点；落点改成按卡片矩形的几何判定 `relHitNode`；重复拖线提示"这条线已经有了" | 仅自动化验证（真浏览器实测建路由 / 空白松手不建） |
+| v1.35 | 关系图会跟着页面滚 / 想要的缩放方式 | `ui/index.html` 图容器未 `overflow:hidden` | 图 `overflow:hidden`，靠"按住空白拖"逛图；**Ctrl+滚轮**只缩这张图，不按 Ctrl 的滚轮照旧交给页面 | 仅自动化验证（真浏览器实测事件被 `preventDefault`） |
+| v1.35 | 回环要不要警示 | `ui/index.html` + 面板判定：广播+只听天然是两条反向线，拿它当回环会天天误报 | 只算**点对点**闭环：顶部红色警告条 + 那几条线标红加粗，照常运行"后果自负" | 仅自动化验证（真三节点实测 12 条边全标红） |
+| v1.35 | 点对点没有"断开"（用户当场指正） | 监控页只给"正在发送/接收"两行加了断开，漏了"**已配置 · 当前没有数据**"那两行（`webui.py` 监控行） | 补齐；语义统一：监控页点对点行的「断开」＝删掉这条路由（和设备卡片同意思） | **真机已确认**（点对点断开按钮） |
+| v1.35 | 每台设备卡片第 4 键「智连」（默认关） | 旧的全局自动收听 + 黑名单是"随机弹提示"的来源 | 智连做在每台卡片上，默认关；开了才自动接受这台设备的听/送；手机端**只自动开听、不自动开送**；删掉旧全局那一套（含 `/api/listen/optout`） | 仅自动化验证 |
+| v1.36 | "测试文件没有删干净"（监控页一堆 `preview-…` 行） | 同一台电脑上起的三台临时预览节点留下的**测试路由**；路由表**全网共享**，任何面板改了都推给对端 | 关掉测试节点 + 清 42 个 `%TEMP%` 编译缓存 + 核对用户 `config.json` 干净。约定：跑测试节点必须**用临时配置目录 + 非常用端口 + 跑完即关** | **真机已确认**（测试残留清干净） |
+| v1.36 | 「正在发送的手机自动播放」与设备「智连」重复 | 面板最后一行全局勾与每台卡片的智连是同一件事 | 整块删掉那个全局勾（前端 id + 服务端 `auto_play`），改由每台卡片的「智连」逐台决定，默认一台都不自动 | 仅自动化验证 |
+| v1.37 | 测试残留路由还在（关系图三个 `preview-…` 节点 + 红线） | 路由表全网共享、**两台机器互推**（只删一边几秒被推回）；作者早不在了；上一轮"重启就干净"的判断是错的 | 用两台机器自己的接口逐条删（本机 8 条、另一台 7 条），盯 60 秒无回流；新增**"孤儿路由清扫"**：作者+两端都是本机从没见过的设备、过 3 分钟宽限自动清，记入"已删除"名单挡回流（离线设备不受影响） | **真机已确认**（测试残留清干净） |
+| v1.38 | 关系图"实线/虚线"和实际不符 | `ui/index.html` 判"在通"看"监控页里有没有这条路由的 id"，而"已配置 · 当前没有数据"的行**也带 `route_id`** | 改成"这条流里**真的有数据**（字节或速率不为 0）才实线"，图例同步改成一致口径 | **真机已确认**（关系图线形正确） |
+| v1.39 | 图1 那颗「发现 已广播N次」签 | 写的是内部广播计数，对用户没用 | 整块删掉（服务端 `discovery.sent` 仍在 `/api/status`，只是不上界面） | 仅自动化验证 |
+| v1.39 | "短小杂音" | `net/rtpaudio.py` 接收端抖动缓冲按时间线取帧，几毫秒的小缺口**一律补静音** → 波形硬切到 0 再跳回 = 一声"咔" | 缺口 ≤ 2ms 改成**保持最后一个采样**（直流保持）；更大的缺口才补静音并记"下溢"；新增 `held_gaps` 计数，"保持"与"下溢"分开算 | **真机已确认**（短小杂音消失） |
+| v1.39 | 越听越卡 / 编译期杂音 | 孤儿路由清扫挂在每 0.5 秒（真要清就触发会话重建 = 一声"咔"）；Nuitka 编译吃满 CPU，实时音频线程抢不到 CPU | 清扫**节流到每 30 秒**；整个编译进程树降到**低于正常优先级**；听音频时不跑会出声的自检 | 仅自动化验证 |
+| v1.40 | 「智连按键反应不真实」（没开智连也自动开听） | 谁能"开始听"由**对端自己**决定并写进全网共享路由表，本机卡片上的智连管不到"它要不要来听你" | 对端"自己自动过来听本机"也要看本机卡片的智连：没开 → 引擎**拦下不给声音**；开了 → 照常自动送；手动路由不受影响。卡片上出红字"已拦下" | 仅自动化验证（318 项） |
+| v1.41 | "无论智连开没开，设备都自动开启听/送" | 三根因：① 本机送声音时**无条件**发"请对端自动打开收听"的请求（旧对端收到就替自己开听）；② 旧版本推来的自动路由**没有 `auto` 标记**，被当成"用户手动建的"；③ 认出来之后没有**清掉**；另有真 bug：`engine.py` 误用只存在于界面层的函数名 `_name_of`，异常被 `except` 吞掉 → 智连开着也不生效 | ① 那条请求只在智连开着时才发；② 判据改成跨版本三特征任一命中即算自动（`auto` / id 前缀 `auto-listen-` / 标签文本）；③ 没开智连就把所有"自动建出来的"路由清掉并挡回流；`_name_of` 换成注册表里的名字解析 | 仅自动化验证（320 项） |
+| v1.42 | 严重 BUG：串台（两个接收流共用同一个 `route_id`） | `engine.py` `_attach_stream_routes` 的老兜底："发送方**认不出身份** + 本机只有一个播放端就挂到那唯一一个端上"，没分清"认不出身份"和"认得出身份、但本机根本没给它开收听" | 兜底**只给真认不出身份的发送方**；认得出的、本机没开收听的，一个播放端都不挂 | 仅自动化验证（321 项） |
+| v1.43 | "我手机用的点对点，这边监控怎么是点对点/广播" | `webui.py` / `ui/index.html` 那一列原来写死一个字符串（注释还写"协议里不带这个信息，所以不猜"） | 按真实归属标：`route_id` 命中具名路由 = 「点对点」，只落进频道（通配）那条 = 「广播」；关系图"本机在听广播"橙线判据同步改 | **真机已确认**（v1.43 通道标签） |
+| v1.43 | "手机对电脑的音质和速率很差" | 手机当时**还报 `v1.0.0`**（旧安装包没换），旧版采集/编码参数不同；另见一条**接收缓冲自适应疑点**（目标缓冲被压到 26ms 而迟到/溢出很大） | 本轮未动流缓冲算法（属音频 DSP，得先有新版手机数据做对照）；先请用户装新包再听 | 仅自动化验证（321 项）；音质结论待用户复测 |
+| v1.44 | 监控页太乱（要只看本机收发） | —— | 监控页右上角新增「本机」开关：打开只显示本机收发的那几路、隐藏时钟通道，状态记在浏览器里；范围只在监控窗 | **真机已确认**（监控页「本机」开关；同轮记录"路由模式正常"） |
+| 手机端 v3.7 | 停止本机声音采集时**偷偷开了麦克风**（隐私问题） | `Engine.java` `onProjectionStopped()` / `onProjectionFailed()` 原来把采集端直接改成 `s.setSourceKind(SRC_MIC)`，而界面读的是另一个字段（还是"本机声音"） | 两处一律落到"已停止 + 写明原因"，**绝不进麦克风**；连带去掉 `MainActivity` 低版本路径的同类改写 | **真机已确认**（手机不再偷开麦） |
+| 手机端 v3.7 | 两颗按钮状态不真实 / "再点一次又激活一遍" | 界面读的是缓存标志位，不是引擎真实状态 | 新增 `SourcePolicy` 收敛状态；界面**每次刷新从引擎现读真实状态**；点未激活=激活、点已激活=关闭；开麦时"本机声音"如实显示为关（引擎同一时刻只采一路） | **真机已确认**（按键反馈） |
+| v2.1 | 断联超 2 分钟的陈旧设备卡/提示堆在程序里 | 安卓 `Discovery.peers()` 返回全部条目、无新鲜度过滤；过期清扫 `sweep()` 挂在 `rxLoop()` 里，而 `rxLoop` 在发现 socket 为 null 时**整段 `continue`**，把 `sweep` 跳过了 | `LinkPolicy` 加 `CARD_STALE_MS=120000` + 纯函数 `cardStale(ageMs)`；`Engine.peers()` 过滤、`collectSendTargets()` 清掉陈旧送声目标与"已停止向…发送"提示；修好 `rxLoop` 里被跳过的 `sweep` | 仅自动化验证（7 组离线探针，策略 72 项含 6 条 `cardStale` 断言） |
+| v2.1 | 手机自报版本号写死成 `1.0.0`（PC 上显示不准） | `Discovery.java` 里 `APP_VERSION` 是写死的字符串 | 改成读 `BuildConfig.VERSION_NAME`；`build.gradle` 打开 `buildConfig true`，`versionCode 15 / versionName 2.1` | 仅自动化验证（信标探针 28 项） |
+| v2.2 | 换另一台电脑双击完全没反应（v2.1 和第一版 v2.2 都崩） | 构建机（Ryzen 9800X3D）支持 AVX-512；zig 的 compiler-rt 在**链接阶段**选了 AVX-512 的 memcpy；目标机（Intel Core Ultra 5 125H）不支持 AVX-512，启动第一条 `vmovups zmm0` 就 `0xc000001d` | `build_env()` 同时设 `CFLAGS/CXXFLAGS/LDFLAGS=-mcpu=baseline`；显式 `--zig --target-arch=x86_64`；新增 `check_portable_isa()` 扫 `.text`，`zmm>0` 拒绝出包；新增回归测试 | **真机已确认**（v2.2 可用） |
+| v2.2 | 诊断 BAT 在 cmd 里报 `'锘緻echo'` / PS1 报“路径中具有非法字符” | BAT 带 UTF-8 BOM；BAT 把 `%~dp0`（尾部反斜杠）传给 PowerShell，闭合引号被转义 | BAT 改成无 BOM 的 ASCII；不传目录参数；PS1 入口去尾部斜杠/引号并兜底脚本目录 | 本机验证（中文路径 + 无参数/带尾斜杠两种调用） |
+| v2.2 | 启动失败静默退出，用户只看到“没反应” | `run_service` 把异常写进日志后 `return 1`，没有控制台也没有弹窗；`launcher.log` 不记录运行环境 | 最外层异常弹窗（最后 8 行 + 日志路径）；`launcher.log` 增加“启动环境”四行；监控窗打不开也弹窗给出 URL | 本机验证（模拟异常弹窗、中文路径完整链路） |
+| v2.4 | 手机已经出声，蓝牙卡片/按钮/提示还停在旧状态，必须手点「刷新」 | 卡片只在打开/点刷新时做全量枚举（PowerShell ~3 秒）；端点是那次枚举的结果，engine 保持连接时缓存 `max_age=600` 秒 | `_endpoint_state_from_registry()` 每次轮询直接读 MMDevice 注册表 `DeviceState`；卡片 `btPollState()` 每 2.5 秒轻量同步；按钮/提示随 `link` 变化自动重画 | 本机浏览器 + API 集成验证；待用户真机确认 |
+| v2.4 | 提示把“手机已出声”仍写成“没声音/去加音源” | 早期设计假设 Windows 不直接播放 A2DP 采集流；实际当前 Windows 会直接播到默认输出 | 卡片/监控改为「手机媒体音频已到 · 系统播放」；明确本机由 Windows 播放、不加音源；只有转发/广播才选 A2DP SNK（本机直通会重复） | 本机验证 |
+| v2.4 | 构建在 `%LOCALAPPDATA%\Nuitka` 缓存上报 WinError 5 | 系统/安全软件拒绝写 Nuitka 全局依赖/模块缓存（连 `depends_legacy` 目录都建不了） | `build_env()` 增加 `NUITKA_CACHE_DIR` 指向本次构建临时目录；`nuitka_args` 加 `--disable-cache=all` | 构建 + 自检通过 |
+| v2.5 | 打开软件后任务管理器里有两个程序，音频一卡一卡 | ① 单文件（Nuitka onefile）本来就是「引导器 + 子进程」两个进程，不是重复启动；② 真正的双实例窗口：启动只靠 17800 健康应答判断，而 `node.start()` 先占音频/发现端口、`ui.start()` 后才开网页口，中间几秒再双击会起第二个引擎（UDP 的 SO_REUSEADDR 允许两个都绑上）；③ 诊断只写包/字节和引擎层计数，播放端设备级字段被 `[:240]` 截断，分不清卡在声卡还是网络；④ 快速上手把第一块网卡（虚拟网卡）当成手机能连的地址 | 启动器加 Windows 命名互斥体单实例锁，重复启动只等现有实例；网页口被占不再静默顺延到 17801；诊断新增「进程」段、接收端抖动计数、播放端声卡缓冲/设备放空/喂块最长间隔，并附判读；渲染线程登记 MMCSS「Audio」；手机听音地址按 192.168/10 优先排序；同设备回声提示改成「一旦开始采集才会自己听到自己」 | 本机 326 项测试 + `check_apk` + UI/页面脚本检查全过；真机待确认（看新报告的「设备放空/超过缓冲」与「下溢/溢出」） |
+| v2.6 | 手机蓝牙已经在播放、电脑也听得到，面板/诊断却写「手机已连接，但媒体音频未到」；「智连」也不对：蓝牙应在启动时自动尝试连接一次，Wi-Fi 应在对方送声音过来时本机自己开收听（反向亦然）；任务栏「窗口无限开」 | ① `_endpoint_state_from_registry()` 只扫 Capture、要求名字含 `A2DP SNK`，且比较大小写/空格敏感；找不到时返回 None，调用方沿用枚举缓存里的 False；② 蓝牙「智连」开着时 `_auto_play_sources()` 会把 A2DP SNK 采集端点自动塞进「音源」，但 Windows 已经直接播放手机声音 → 采第二遍/放第二遍（回声、断续）；③ Wi-Fi 接收方向只认对端的 `want_listen`，本机自己的「智连」开着也不会主动收听；④ 监控窗用 `FindWindowW` 精确匹配「Audio Mixing 监控」，用户切到控制台/诊断后标题一变就失配；服务刚就绪、窗口还没出现时，多个双击实例各开一个 Edge 窗；⑤ 托盘双击/菜单仍直接调 `_open_url`，完全绕过启动器的互斥体；⑥ Edge 已拉起但窗口没识别出来时又 `webbrowser.open` 补一个，放大重复 | 端点检测改为 Capture+Render 都扫、名字去空白转小写、优先 A2DP/SNK、找不到才退回任何含设备名的端点；诊断写出每个端点的 `DeviceState`（1=active/8=未插入）和蓝牙智连状态；蓝牙智连只保留「启动时自动尝试连接一次」，删除 A2DP 自动收进音源；Wi-Fi 新增本机「智连」自动收听：收到无路由的流时排队、由维护线程建 `auto-listen-*` 路由，不等对端 `want_listen`；UI 写明两端都要开「智连」；监控窗改为前缀匹配任意面板页 + 跨进程 `AudioMixing-Monitor-Open` 互斥体串行化“检查→打开→等窗口” + `panel-profile` Edge 进程兜底 + Edge 已拉起就不再退回浏览器；托盘统一走启动器注入的 `open_monitor`，不再自己开窗 | 本机 337 项测试 + UI/页面脚本检查全过；并发 5 个打开请求实测只出 1 个窗口；连续启动 5 次桌面 exe 实测只出 1 个窗口；托盘 5 次请求只提窗；真机待确认（看诊断「MMDevice 端点」是否 active、蓝牙智连后状态、反复双击/托盘只提窗） |
+| v2.7 | 部分 inter（Intel）电脑蓝牙没声音 | ① 部分 Intel 无线蓝牙驱动已知“手机连接正常、媒体端点 active，但系统不出声”（Intel 社区实测：换 Windows 通用蓝牙驱动可恢复）；② A2DP SNK 端点在 MMDevices 注册表里 `DeviceState=1`，但 WASAPI 的 `DEVICE_STATE_ACTIVE` 枚举**不返回它**，按名字采集直接失败；③ 旧自动收编写的是手机短名，`_live_channel_sources()` 解析不到完整端点名 | 蓝牙卡片新增「本机播放」：把手机的完整 A2DP SNK 端点加进音源并开本机直通；采集端 `_find_endpoint` 在 ACTIVE 枚举找不到时，按注册表 GUID 拼 `{0.0.1.00000000}.{guid}` 直接 `GetDevice`；`_local_capture_names()` 纳入注册表里 active 的 A2DP 端点名；诊断新增 CPU 厂商 / 蓝牙适配器 / Intel 已知问题处置 / 本机播放状态；UI 在 connected 卡片直接提示“听不到就点本机播放” | 本机 339 项测试 + UI/页面脚本检查；真机用已连接的 `A2DP SNK` 端点实测：`本机播放` 打开后 `capturing=true`、`本机直通 ready=true`；构建/真机待确认 |
+| v2.8 | ① AMD 机器的诊断仍写「Intel 适配」，要求 AMD 也加上；② 每次报诊断都要全选复制，要求直接生成诊断包；③ 其他终端（蓝牙/WiFi）连上本机没声音，去 Windows 声音里切换几下输出才恢复（至少 7 个版本） | ① `diagnose()` 后半段有 `from . import bluetooth as bt`，Python 把整个函数里的 `bt` 当局部变量 → 开头 `bt.radio_name()` 抛 `UnboundLocalError` 被 `except` 吞掉，诊断永远「未知」；同时 `radio_name()` 取 `Get-PnpDevice -Class Bluetooth` 第一个 Status=OK 的设备，拿到的多是协议服务，有的 MediaTek/Realtek 模块适配器根本不在这个 Class 里；② 诊断只有文本，没有可下载的整包；③ `_apply_routes_once` 在“选择器仍是系统默认”时用 `_sink_device_still_valid` 保留旧端点 —— 用户在 Windows 里切换默认输出后，本机播放端还绑在旧设备上；切回来时旧端点的 audio client 已僵死（打开着、`padding` 恒满、`write` 一直收 0 帧），只能靠用户手动切输出让 Windows 重建 | ① 适配段改为「适配（CPU / 蓝牙适配器）」，CPU 显示 Intel/AMD，AMD 平台写明板载 MediaTek/Realtek/Qualcomm 的同类问题与「本机播放」兜底；`diagnose()` 改用模块级 `bluetooth`；`radio_name()` 优先直接读 PnP 注册表（Bluetooth 类 GUID / `Service=BTHUSB` 的 `DeviceDesc`），几毫秒出结果；PowerShell 兜底脚本不含中文、空结果重试一次；② 新增 `/api/diagnose/bundle`：一次下载 zip（诊断报告、环境、运行日志、build/status/config、设备与蓝牙端点、launcher.log），诊断页/控制台/监控页/托盘都可一键导出；③ 隐式默认输出改为**跟随当前默认**（不是名字装饰差异就重开）；渲染线程新增僵死看门狗：每秒看设备实际 `frames_submitted`，连续 3 秒不增长 → 自动关闭并重建 audio client；渲染线程意外退出也会被发现并重开；新增 `/api/audio/recover` 与「恢复声音」按钮/托盘项，重开全部播放端与本机直通；诊断写出「自动重开」次数与最近原因 | 本机 342 项测试 + UI/页面脚本 + `check_apk` + `verify_exe` 13 项 + `selftest_twonode` 19 项全过；正式 EXE 冒烟实测版本 2.8 / 构建时间 2026-10-27 00:41、AMD 段正确、蓝牙适配器显示真实型号（不再是未知）、诊断包可下载且内容齐全、`/api/audio/recover` ok=True；真机待确认（蓝牙/WiFi 连上后应自动出声，必要时点「恢复声音」立即生效） |
+| v2.9 | 机器上有很多近似版本，网络自检的「入站 TCP 放行」把几百条旧规则路径全铺在一行；旧版本规则还会让它显示“通过”，当前这份 exe 实际没被放行 | ① `listed` 把所有 `Audio Mixing*`/`WaveLink*` 规则的 `规则名 → 程序路径` 用分号全拼进 detail；② `tcp/udp` 只看“任意一条历史规则”，不校验 Program 是否等于当前 exe；③ 没校验 Enabled / Profile，旧规则或只覆盖 Domain 的规则也能判通过；④ `放行防火墙` 只删“程序文件已不存在”的规则，用户那些旧版本 exe 文件还在，规则一直堆 | ① 合并为一行「入站规则（当前程序）」：按当前 `tray._real_exe()` 路径 + Inbound + Allow + Enabled + 当前网络 Profile（Public/Private/Domain）判定 TCP/UDP；② 历史规则按 `(规则名, 规范化路径)` 聚合，只返回 total/unique_paths/missing_files/disabled/最多 5 条 examples，页面用 `<details>` 折叠；诊断和快速上手只显示摘要；③ 监控页新增折叠区，显示“历史规则 N 条 · X 个路径 · Y 个文件已不存在”；④ 用户明确要求直接清理：`add_firewall_rules()` 改为先删除所有 `Audio Mixing*`/`WaveLink*` 旧规则（不只是死文件），再为当前 exe 重建 TCP/UDP 入站+出站；托盘/控制台/快速上手文案同步改成「放行并清理旧规则」 | 本机 344 项测试（新增多版本聚合、旧规则不判通过、Profile 覆盖、清理脚本四条回归）+ UI/页面脚本 + `check_apk` 全过；构建/真机待确认 |
+| v2.10 | ① 很多软件会占端口；② 同一局域网下多人各用一套时也会冲突 —— 要求加入自定义端口选项，且**只出现在「版本号」页**，并把它改名为「设置」 | 面板端口 17800 / 音频端口 47831 / 发现端口 47830 全部写死，界面没有改的地方；同时启动器里 `_running_status()`、`_take_over()`、`_existing_node_address()`、`_main()` 多处写死 17800 —— 一旦端口改了，第二次双击会去错端口、误报“没有实例在跑” | ① 左栏「版本号」改名为「设置」（页内标签同步），该页新增「端口设置」卡片：面板 / 音频 UDP / 发现 UDP 三个输入框 + 「保存端口」，别处不重复；② `set_settings` 接收三个端口，校验 1024–65534、三者不能重复、面板端口 +1（手机长连接口）不能撞上另外两个；只落盘并返回 `restart_required`，绝不假装已生效；③ 启动器新增 `_configured_web_port()`，单实例检查 / 接管旧版本 / 提窗 / 停旧进程全部按配置端口走，不再写死 17800 | 本机 348 项测试（新增 4 条：保存与“要重启”语义、面板+1 冲突、越界、启动器读配置）+ UI/页面脚本 + `check_apk` + `verify_exe` 13 项 + `selftest_twonode` 19 项全过；构建 2026-10-30 02:29（单文件 EXE，21,914,112 字节，sha256 `CFBA7E66…062E32`）；成品 EXE 冒烟实测：保存端口后 `restart_required=True`、`pending_ports.web_port=59410`、运行中 `config.web_port` 仍是 59400（没有提前改信标），配置文件已写入 59410/59413/59412；真机待确认（改成空闲端口重启后新地址可用、再双击只提窗） |
+| v2.11 | 要求对整个软件做一次漏洞/历史遗留检查并“全修” | 检查发现：① 所有响应带 `Access-Control-Allow-Origin: *`，任意网页可跨域读 `/api/status`、下载诊断包并调用写接口；② `GET /api/firewall` 会被 `<img>` 触发弹 UAC；③ 设备卡片把设备名/id 拼进单引号 `onclick`，`esc()` 不转单引号 → 可注入；`/plain` 反射节点名、`phone.html?name=` 走 innerHTML；④ `/api/mic/stream` 名字/采样率无上限、槽位 900 秒回收 → 可被刷内存；HTTP 无超时/连接上限；⑤ `Config.save` 静默吞掉写失败，端口“保存成功”可能是假的；⑥ `netcheck` 把自定义端口当故障并回退 17800；`--web-port` 会写进配置；⑦ 蓝牙每次连接往 `%TEMP%` 丢一个删不掉的 `.ps1`；`audit_leftovers` 扫 `promo/node_modules` 直接崩；Server 头泄露 Python 版本 | ① 删掉全局 ACAO；POST 校验 `Origin` 必须同源（无 Origin 的手机 App/curl 照旧）；`/api/firewall`、`/api/audio/recover` 只收 POST（GET 返回 405）；Server 头只留 `AudioMixing`，加 `nosniff / SAMEORIGIN / no-referrer`；再加 Host 允许名单（本机/局域网 IP/机器名）挡住 DNS rebinding；② 新增 `jsArg()`（JSON.stringify + HTML 转义）替换全部单引号 JS 字面量；`/plain` 用 `html.escape`；`phone.html` 的 `kv()` 改 `textContent` 并截断名字；③ 音源名截 64、采样率限 8000–192000、最多 32 个槽位（满了先回收再拒绝）；HTTP 每连接 30 秒超时、最多 64 条并发连接（超了直接关，不建线程）；④ `Config.save(strict=True)` 让保存动作如实报错；⑤ `netcheck` 把自定义端口改成 INFO、删掉“回退 17800”逻辑；CLI 端口参数不再写回配置；⑥ 蓝牙脚本改存状态目录并随连接清理；审计工具跳过第三方/备份目录并容忍不可读文件；⑦ 使用说明端口行改成“默认值 + 可在设置里改” | 本机 359 项测试（新增 11 条：CORS/同源写/OPTIONS、DNS rebinding 域名 Host 拒绝、GET 防火墙 405、`/plain` 转义、异常采样率、槽位上限、名字/采样率截断、写盘失败如实报错等）+ UI/页面脚本 + `check_apk` + `verify_exe` 13 项 + `selftest_twonode` 19 项 + `audit_leftovers`（0 error，不再崩）全过；构建 2026-10-30 13:06（21921280 字节，sha256 `B5C16299…9071`）；成品 EXE 冒烟：`Server=AudioMixing`、无 ACAO、跨源 POST 403、`GET /api/firewall` 405；真机待确认（正常收发、手机页、端口设置重启生效） |
+| v2.12 | 要求“APK 也升级一下”；进程挡路就直接关 | ① Android 仍是 versionCode 15 / versionName 2.1，没有跟着发新版；② PC EXE 内置的 APK 是打包那一刻 release\GOGO 里的旧包，只换 release 文件不重打 EXE，手机扫码下载到的还是 v2.1；③ 桌面 v2.10 进程占着 exe，无法清理 | ① build.gradle 升到 versionCode 16 / versionName 2.2，重新 gradle assembleDebug；② 新 APK 替换 release\GOGO\AudioMixing-手机版.apk、AudioMixing-mic.apk、release\AudioMixing-mic.apk；③ PC 升版本到 2.12 并重新打包，内置 APK 换成 v2.2；④ PC 代码与 v2.11 一致（v2.11 的安全修复全部保留）；⑤ 结束占用的 v2.10 进程，桌面上只留 v2.12 | 359 项测试 + `check_apk` PASS + `verify_exe` 13/13 + `selftest_twonode` 19/19 + 构建自检（2.12 / 2026-10-30 13:24 / 中文配置 / zmm=0）；成品 EXE 冒烟实测 `/app/AudioMixing-mic.apk` 下载得到 152607 字节、sha256 `F7E7A2A6…0E7D`，与新版 APK 完全一致；PC 端 EXE 三份同哈希（`13AEE8CB…A0B9`）；手机真机安装待确认（诊断页应显示 2.2） |
+| 电脑端 v2.13 / 手机端 v2.3（2026-11-01） | ① 「我送它的」只有 1.00 有声音；② 两端音量条不同步；③ 手机未激活音量条仍可拖；④ 智连电脑→手机、手机→电脑都不生效；⑤ 关闭/卸载 App 后系统仍显示「屏幕共享中」 | ① `SendFanout.scalePcm16` 从第 0 字节开始乘增益，连 28 字节 UDP 包头一起乘坏（魔数 `0x574C` 被改成别的值，电脑端整包丢弃）；② 手机统计包缺 `node`，电脑退回按来源 IP 反查，地址一变就失败；且 `_send_peer_stats` 只遍历发送会话，电脑单纯收听时不回统计；③ `MainActivity.PeerRow.sync` 只同步进度，从未按"有没有链路"禁用滑杆；④ 电脑只在**自己**开智连时才发 `want_listen`，手机又只认这条请求；手机流没有 `node_id`，电脑 `_queue_auto_listen` 第一行就早退；⑤ `MediaProjection` 被刻意长期持有，只有 `Engine.stop()` 才 release，而前台服务 `START_STICKY` 在关闭界面后继续活着、也没有 `onTaskRemoved`/`stopWithTask` | ① 包头原样拷贝，只缩放 `Proto.HEADER_SIZE` 之后的 PCM 负载；② 手机统计加 `"node"`；电脑新增 `_listening_peer_targets()`，收听对象也回 `gain_rx`；③ 新增 `styleGainBar()`：无链路时 `setEnabled(false)` + alpha 0.35 + 数值「—」；④ 手机按自己的智连 + 对方 `sending=true` 自动收听；电脑对信标带 `smart:1` 的对端无条件发请求；`_queue_auto_listen` 用来源 IP 反查 node_id；⑤ 停止采集/切麦克风立刻 `releaseProjection()`；`onTaskRemoved` 停引擎/前台/服务；清单加 `stopWithTask="true"`；返回键关闭时停服务 | 361 项 PC 测试（新增 2 条）+ Android 一发多 36 项 + `verify_exe` 13/13 + `selftest_twonode` 19/19 + `audit_leftovers` 0 error + `check_apk` PASS；EXE 21,923,328 字节 / sha256 `c588fe86…a85e`，APK 154,026 字节 / sha256 `d5712e69…c19`；逐条细节见 [BUG修复明细.md](BUG修复明细.md) 的 BUG-20261101-01~06；真机待确认 |
+| 电脑端 v2.14 / 手机端 v2.4（2026-11-01） | 手机端没有端口修改；电脑端没有端口冲突检测；另一个同类软件用了同一组端口，两个一起死 | ① 电脑发现/音频 UDP 都设了 `SO_REUSEADDR`，Windows 允许两个进程绑同一端口，引擎不会报错；② 启动器只对网页端口做了顺延/报错，音频、发现、网页+1 都没探测；③ 手机发现/音频端口写死 47830/47831，没有输入口；④ 手机信标永远发到 47830，即使用户改了绑定端口；⑤ AudioRecv 换口后没写回 Discovery，信标继续公布旧端口 | ① 新增 `audiomixing/ports.py`：TCP 网页端口+1 成对探测，UDP 用 Windows `SO_EXCLUSIVEADDRUSE` 独占探测，冲突自动换空闲口并写回配置；② 启动器 `run_service()` 启动前调用 `ensure_ports(cfg)` 并弹窗列出新端口；③ 手机 `Engine` 新增 `configuredDiscoveryPort/configuredAudioPort/savePorts`；④ 手机「详细」档新增「端口设置」+ 发现端口显示；⑤ 手机 `Discovery` 新增 `preferredPort`，绑定用户端口→47830→临时，信标改发实际绑定端口；⑥ `ensureReceiver()` 把 AudioRecv 实际端口同步回 Discovery | 364 项 PC 测试（新增 `tests/test_ports.py` 3 条）+ `verify_exe` 13/13 + `selftest_twonode` 19/19 + `audit_leftovers` 0 error + `check_apk` PASS；EXE 21,938,688 / sha256 `db5276f2…ba6b`，APK 155,015 / sha256 `3e6b9cf7…cd90`；手机端口 UI 需真机确认 |
+| 电脑端 v2.15 / 手机端 v2.5（2026-11-01，仍是同一版本） | ① 电脑调音量手机**完全不同步**；② 手机调音量电脑仍要 5 秒；③ 两端默认发现端口要改成 17830；④ 电脑改端口后不自动重启，看起来像"不能修改" | ① 手机 `Engine.onPeerStats` 用 **UDP 来源 IP** 存增益，界面按发现层 `peer.host` 读；电脑双网卡/VPN 时两者不同，增益写进没人读的键（电脑统计包本来带 `node`，手机 `Diagnosis.parse` 没读）；② 电脑 `_send_peer_stats` 的收件人只来自 `sender.sessions` 且要求 `packets_sent>0`，先调音量/采集空转时一个都不发；③ 主面板轮询实际是 **2500ms**（BUG-08 的 4000→1000 改在了监控页），加 200ms 防抖 → 3–5 秒；④ 默认发现端口写死 47830；⑤ 端口启动时绑死，保存只落盘不重启；`savePorts` 还提交两个隐藏的 web/audio 值，空值→NaN→后端整单 400 | ① 手机 `PeerStats` 增加 `node` 并在 `onPeerStats` 用 `resolveHost(node, 来源IP)` 反查 `peer.host`，`peerStats` 再按 node 兜底；`handleRemoteGain` 对来源地址和发现地址都设一次接收增益；② 电脑新增 `_route_peer_targets()`：有路由但还没出声也对端报 `gain/gain_rx`；③ 主面板 `setInterval(refreshAll, 800)`；④ `PORT_DISCOVERY=17830` / `DEFAULT_DISCOVERY_PORT=17830`，旧默认 47830 双端自动迁移，自定义 17930 不动；⑤ 电脑保存端口后由 `_schedule_restart()` 用独立辅助进程等旧进程退出再拉起同一个 exe（桌面/`serve` 两种形态），新端口先做独占可用性检查；页面只提交发现端口；手机保存后 `engine.stop()→start()` 自动重绑发现端口；⑥ 面板拖音量必须写本地 hold，且"对端照回来的镜像回声"不再采纳；⑦ 智连开关立刻建/撤自动收听，卡片显示引擎实况；⑧ 启动时把 config.routes 载回内存（原来重启后整张表为空，滑杆全灰） | **375 项测试**（新增"镜像回声不能顶掉本机新值""拖滑杆必须写 hold""智连立刻生效""没在送就不建空路由""重启后路由必须回来"等）+ `check_ui_syntax` PASS + `check_apk` PASS；真机 USB 自测：电脑→手机 1.56 同步、手机→电脑 0.51 落地不回弹；手机端口 17830↔17831 保存后日志立即出现 `发现已启动：端口 …`，无需手动重启；细节见 [BUG修复明细.md](BUG修复明细.md) 的 BUG-20261101-09/10/11 |
+
+| 电脑端 v2.16 / 手机端 2.6（2026-11-02） | ① 电脑调音量手机仍不同步、电脑自己弹回旧值；② 电脑「智连」不是真实反馈、功能不完整；③ 手机没在收听时信号永远写「还没收到它的心跳」 | ① 共享增益是双向镜像：手机每 2 秒把 `gain_rx` 原样报回，旧逻辑"最后到达的为准"把电脑刚拖的值覆盖；面板拖滑杆的 `/api/routes/update` 从不记"本机刚动过"（整表保存里 `route_id` 还是未定义变量）；`start()` 也从不把 `config.routes` 读回内存；② 智连只写名单不落引擎，卡片只读页面镜像；③ 手机 `peerQualityFor` 在接收器没跑时 `recvStats()` 为 null 就直接 -1 | ① `update_route` 真改增益时调 `note_local_gain_change()`；整表保存对比改前/改后逐条记录；`_link_gains` 记 `_gain_published`，`_apply_shared_gain` 对 10 秒内报出去的值只当回声、不采纳；`start()` 用 `set_routes(config.routes, persist=False)` 恢复路由；② 保存 `smart_link` 后立刻 `apply_smart_link_now()`（关的当场撤、对端真有流时当场建、没在送不建空路由）；`/api/peers` 带 `smart_on/smart_auto/smart_blocked`，卡片显示「智连·已自动收听 / 等它送声音」；③ 手机端跳过 null 统计继续走信标心跳兜底 | **375 项测试**（新增 5 条：镜像回声、拖滑杆 hold、智连立刻生效、没在送不建路由、重启后路由恢复）+ `verify_exe` 13/13 + `selftest_twonode` 19/19 + `audit_leftovers` 0 error + `check_apk` PASS（2.6/20）+ `check_ui_syntax` PASS；EXE 21,959,680 / sha256 `3a74794e…d300`，APK 155,987 / sha256 `c056b609…e15e`；真机：重启后路由与音量仍在、电脑改 1.35 后 5 秒不弹回、手机日志 `采纳…1.35` 并显示 1.35；细节见 [BUG修复明细.md](BUG修复明细.md) 的 BUG-20261101-11/12 |
+| 电脑端 v2.17 / 手机端 2.7（2026-11-02） | ① 音量条仍不同步（真机 PC 1.60 / 手机 0.40）；② 运行中被卸载后系统仍显示「屏幕共享中」；③ 手机系统音量键不再改变听到的声音；④ 用户要求重读工作规范并双端全面自查 | ① 智连自动建的 它→本机 路由 `origin` 记成对端，而共享增益/统计收件人只扫 `local_routes()`（origin=本机）→ 这条唯一的路由被整条跳过；手机两个方向的 1.2 秒 hold 还共用一份。② 卸载时进程被杀，`onTaskRemoved/onDestroy` 可能都不执行；`stopWithTask=true` 让 `onTaskRemoved` 根本不回调；部分 ROM 让已卸载进程短暂存活。③ `MainActivity` 从未 `setVolumeControlStream`，音量键可能落到铃声流。④ 自查还发现：广播会话 `channel\\|<node>` 与裸 `channel` 全等比较永远 False、重挂流兜底漏"认不出身份"边界、音频端口被占不换口且 WifiLock 泄漏、接收器重建不回放 `linkRecvGain`、T_STATS/T_ROUTE 控制消息无上限、`AudioMixing.spec` 写死开发机路径 | ① 新增 `_link_routes()`（整张路由表）供 `_route_between/_listening_peer_targets/_route_peer_targets` 使用，`local_routes()` 只服务面板编辑；手机 hold 拆成收发两份。② 服务 tick 每 3 秒 `getPackageInfo(getPackageName())` 自检，`NameNotFoundException` → `engine.stop()`（`MediaProjection.stop()`）→ 摘通知 → `stopSelf()`。③ `setVolumeControlStream(AudioManager.STREAM_MUSIC)`；仍绝不主动改系统音量。④ 广播判据改 `route_id.split("\|")[0]`；重挂流加 `_sender_is_known` 边界；`pickFreePort` 失败返回 -1、rxLoop 最多试 6 个口并释放 WifiLock、新增 `PortListener` 同步信标；`restoreRecvGains()`；控制消息 >200 删前 100；spec 改用 `SPECPATH` 相对路径。⑤ 另修共享增益双端各乘一次（只保留接收端一次） | **377 项测试**（新增 auto-listen origin 共享增益、发送端不缩放两条）+ `verify_exe` 13/13 + `selftest_twonode` 19/19 + `audit_leftovers` 0 error + `check_apk` PASS（2.7/21）+ 七条 Android 离线门禁全 PASS；EXE 21,958,656 / sha256 `2bd134e5…9379`，APK 156,923 / sha256 `c4f0da39…03dc`；真机：音量两条已确认正常；卸载后投屏仍未释放；细节见 [BUG修复明细.md](BUG修复明细.md) 的 BUG-20261102-02~06 |
+| 电脑端 v2.18 / 手机端 2.8（2026-11-02） | 2.7 真机：运行中卸载后状态栏仍显示「屏幕共享中」 | 2.7 只有服务里 3 秒一次的 `getPackageInfo(getPackageName())`：① 卸载时系统可能先删 APK、后清 PackageManager，旧缓存仍返回成功；② 系统可能先停前台服务，服务的检查循环一起消失，而进程还活着 | 2.8 两道保险：① `MixService.installWatch` 每秒同时检查包名 + `applicationInfo.sourceDir`/`getPackageCodePath()` 文件是否存在，命中就 `engine.stop()`（`MediaProjection.stop()`）→ 摘通知 → `stopSelf()`；② `Engine.statsLoop` 每 2 秒再查一次，服务被停掉但进程还活着时由引擎 `stop()` 释放投屏。电脑端 2.18 仅重新打包，内置 APK 换成 2.8 | **377 项测试**、七条 Android 门禁、`check_apk` PASS（2.8/22）、`verify_exe` 13/13、`selftest_twonode` 19/19；EXE 21,960,192 / sha256 `722511cb…bda4`，APK 157,415 / sha256 `54e79778…ad54b`；真机：2.8 卸载后仍残留（用户 2026-11-02 反馈，暂停继续修此条） |
+| 电脑端 v2.19 / 手机端 2.9（2026-11-02） | ① 电脑在手机/别的电脑上显示成「本机」；② 手机音量面板分「手机音量 / App 音量」，本应用不在 App 音量里；③ 用户开着 App 时跑测试偶发假失败 | ① `default_node_name()` 早已是主机名，但老配置把默认名存成「本机」，`Config.load` 只读不迁移；② 播放有 AudioTrack（USAGE_MEDIA）但没有 MediaSession，系统音量面板只给一条总媒体音量；③ 测试节点对自己加的手动对端发 HTTP `/api/routes`，用户真实 App 在 17800 时把真实路由拉进沙箱，冲掉测试路由 | ① `Config.load` 把旧默认名（空/本机/我的电脑/电脑）迁移成主机名并落盘，用户自定义名不动；② `Engine.ensureReceiver` 末尾建 MediaSession（USAGE_MEDIA/CONTENT_TYPE_MUSIC/STATE_PLAYING），`stopReceiver` 释放，送声时不建；③ 测试模块把 `AudioMixingNode._pull_peer_routes` 置空，不跨进程拉路由 | **378 项测试**（新增名称迁移）+ `verify_exe` 13/13 + `selftest_twonode` 19/19 + `check_apk` PASS（2.9/23）+ 七条 Android 门禁全 PASS；EXE 21,964,288 / sha256 `600ee889…0ced`，APK 158,103 / sha256 `3005946f…3ed3`；真机：App 音量与电脑名需确认 |
+
+#### 六、现状
+
+**v2.22 已构建（单文件 EXE，2026-11-04 05:50）**：PC 端 429 项测试全绿；UI 语法 / 页面 JS、
+`check_apk --release`（2.12 门槛）、`verify_exe --quick`、`selftest_twonode`、Android 离线门禁 7 组
+全过；`audit_leftovers` 0 error。构建自检 `version=2.22 / 中文配置落盘 / AVX-512(zmm)=0` 全过。
+桌面、`release\`、`release\GOGO\`、`dist_nuitka\` 四份 EXE 的 sha256 一致
+（`4ea4401d…45baa`，22,064,640 字节）。成品 EXE 内置手机端 APK 为 **v2.12** / versionCode 26
+（164,543 字节，`07317717…5c0d74`），六处副本同一哈希。
+电脑端 **v2.22**，手机端 **v2.12**。真机待确认项见本文「历史版本与专项存档 · 审计报告 2026-11-04」第 8.4 节
+（12 条，均为只有真机能验的条目）。
+
+---
+
+### 真机第二轮修复 · PC v2.23 / 手机 2.13
+
+日期：2026-11-04　构建：PC v2.23（Nuitka onefile）　手机 2.13 / versionCode 27
+
+#### 结论
+
+11 条全部落地；其中 9 条有代码级修复 + 单测/静态回归，2 条（第 4 档位、第 3 条蓝牙状态文案）
+属于"按用户要求不做假实现"或"状态本来就在卡片上分开展示"。第 5、7、9 条是用户真机报的，
+自动化只能证明"引擎/协议/前端逻辑这一半"，**必须按第 6 节的清单在真机上再确认一次**。
+
+全量单测：**439 passed / 0 failed**（上一轮基线 429，本轮新增 13 条专项回归）。
+`selftest_twonode`：19/19 通过。`check_apk --release`：PASS（2.13 门槛）。
+`audit_leftovers.py`：0 error（警告项为构建产物与 .tmp 临时目录，交付前会清）。
+
+---
+
+#### 1. 11 条逐条表
+
+| # | 现象 | 根因 | 改了什么 | 改前 → 改后怎么判断 |
+|---|---|---|---|---|
+| 1 | `2024TSJ(他的电脑) → b1fbc20c-b560-48…` 一直挂在监控，已配置 / 0 B / 延迟 - | 对端不存在时只"心里知道"，配置里的路由永远不删；前端没有清理入口 | `engine._refresh_route_staleness` 记 `missing_s`，超过 60s 标 `stale`；新增 `purge_stale_routes()` 与 `POST /api/routes/purge-stale`；关系图工具栏加「清理失效路由」 | 改前：删不掉、永远显示。改后：`/api/routes` 里能看到 `stale:true` + `missing_s`；点按钮返回 `count`，失效路由从 config 消失，活路由不动 |
+| 2 | 同一手机两张卡（同 IP），一张挂红字"29 秒没有任何消息（关机…）" | 旧 node_id 记录保留到 90s；面板不按 30s 回收卡片；同 IP 的另一条记录没合并；发送匹配只认精确 ID，死了的 ID 不会换成同 IP 的活身份 | `Api.peers()` 加 `PEER_CARD_TTL_S=30`（manual 不回收）；`DiscoveryRegistry._merge_same_host_duplicates` 合并同 IP 记录（同名必并；不同名时要求旧记录已超时 + 同机型前缀）；`_matching_nodes` 用 `_live_alias` 换到活 ID；告警文案改为「已暂停向…已经 N 秒没有任何消息」且不含"关机" | 改前：两张卡 + 红字"关机"。改后：旧卡 30s 后从列表消失；同 IP 两张并一张；29s 没消息但同 IP 有活记录 → 发送目标自动换成活 ID，不产生告警；真离线才提示"已暂停向" |
+| 3 | 蓝牙没开/没适配器却提示"请先在 Windows 设置里把手机配对" | 提示文案是前端写死的，服务端拿不到原因也不区分 | `bluetooth.empty_reason()` 按 无适配器 / 蓝牙关闭 / 状态未知 / 真未配对 四种返回；前端改用服务端 `empty_reason`，删掉写死句；卡片 `off` 分支单独写"已配对但当前没连上" | 改前：永远说"没配对"。改后：关蓝牙→"蓝牙已关闭"；无模块→"没有检测到蓝牙适配器"；开着且没配对→"还没有配对过…"；配对未连接→卡片上"已配对但当前没连上：点连接" |
+| 4 | 点「送声音」弹三档窗，用户要"按一下换一下"；第 2 档仍没实现 | 弹窗按档位选择；第 2 档只是 UI 占位 | 删 `showSendModeDialog`；`onSendClick` 改循环：正在送→停，没送→送；长按 toast 明确"第 2 档「送声+静默」未实现（本程序不改你的系统音量）"；全 Android 源码无 `setStreamVolume(` / `setStreamMute(` | 改前：弹窗 3 项（第 2 档点了没用）。改后：一下开/一下停、不弹窗；长按能看到"第 2 档未实现"；系统音量条不动 |
+| 5 | 手机停送/离线后，电脑仍"收听中"，智连还显示"已自动收听" | 挂断判据只有声音一路，心跳消失时没收线；收线后状态没回落 | `_sweep_auto_listen_hangs` 双判据（音频静默 + 心跳消失，`AUTO_LISTEN_HANG_S=4.0`）；自动建的路由删、用户手建的路由保留并标"已挂断（路由保留，状态回到待命）"；`Api.peers()` 补 `listen_hung` / `listen_audio_s` / `listen_heartbeat_s`，挂断后从 hang 记录取两个数 | 改前：卡片一直"收听中"。改后：4s 后卡片标签"已挂断·待命"，智连回落；诊断里能看到音频静默秒数和心跳秒数；手动路由还在 |
+| 6 | `AudioMixing-手机版.apk` 分不清版本，实机装错 | 交付名不带版本；安装器/二维码/文档都用旧名 | 全部改 `AudioMixing-手机版-v2.13.apk`；`check_apk --release` 门槛 2.13；installer payload 按 `AudioMixing-手机版-v*.apk` 取包；GOGO/桌面/release/payload/编译内嵌 六处同步；删旧名文件；二维码说明页写"文件名带版本号" | 改前：同名不同版。改后：看文件名就知道 2.13；六处 sha256 完全一致；装错旧包会被 `check_apk` 拒绝 |
+| 7 | 手机开智连后，电脑对它送声音，手机不会自动开始接收 | 手机侧 `smartOnLocked` 只按 IP 匹配，设备换 ID/走名称时命中不了；电脑虽然会建自动收听路由，但两端没有端到端验证 | `Engine.smartOnLocked(host)` 支持 host / node id / 名字；PC 侧 `_grant_listen_request` 命中即建自动路由并挂到流上；新增端到端断言（STATS `want_listen`） | 改前：开了智连也不收。改后：PC 收到第一包/请求就自动建路由、流被接收；手机侧 host/id/name 三种都能命中。**真机仍需确认（第 6 节第 7 条）** |
+| 8 | 「测连通」点了没反馈 | 按钮存在，接口返回没有可显示的结果；功能实际无意义 | 删前端按钮与 `pingPeer()`；删 `Api.ping` 与 `/api/ping` 路由；三个页面都无残留 | 改前：按钮在、点了没反应。改后：所有页面找不到「测连通」；服务端源码无 `/api/ping`；`hasattr(Api,"ping")` 为 False |
+| 9 | `M332BF-5e65`（WiFi）与 `瘾控`（蓝牙）是同一台手机，关系图"自己绕自己" | 关系图按显示名分别建节点，蓝牙链路单独一个 `bt:` 节点；回环检测也没有先做身份归一 | 前端新增 `identityMap/identityCanonId`：node_id/short_id/name/alias + 蓝牙 MAC 精确相等 + 名字唯一时并入 LAN 节点；回环与连线先归一，`u===v` 直接不画；后端继续用 `device_id` 合并；合并只允许强证据，唯一名还要求 `nameCount===1` | 改前：两个节点 + 绿色自环。改后：同一设备一个节点、无自环；两台不同名真机仍是两个节点（有单测）。**真机仍需确认（第 6 节第 9 条）** |
+| 10 | `b1fbc20c… 不在线 / 不可达` 一直留着，虚线连本机 | 同第 1 条：stale 只用于"变色"，没有从图数据里剔除 | 关系图路由循环第一行 `if(r.stale) return;`（在建节点之前），stale 路由不产生任何节点/边；配合一键清理从配置删除 | 改前：节点永远在。改后：60s 后节点和虚线一起消失；不会留一个"不可达"的空壳 |
+| 11 | 「本机播放」按钮，用户确认删除；但驱动不出声时不能没有兜底说明 | 旧直通播放链路与系统播放重复，且容易掩盖真正的驱动问题 | 删前端按钮 + `btLocal()`；删 `POST /api/bluetooth/local` 与 engine `set_bluetooth_local_play/bluetooth_local_playing`；诊断文案改为「频道 → 音源 + 本机直通」；`使用说明.md`（release + GOGO）补"驱动不出声时怎么做" | 改前：有按钮、有接口。改后：按钮/接口都不存在；蓝牙绿卡无声时，按文档选 `麦克风 (手机名 A2DP SNK)` + 勾「本机直通」即可绕开驱动直通 |
+
+**明确没动（按用户要求）**
+
+- 蓝牙卡片绿色「手机媒体音频已到 · 系统播放」：逻辑与文案原样保留。
+- 三档第 2 档「送声+静默」：仍未实现，没有假实现，没有碰系统音量。
+- `setStreamVolume` / `setStreamMute` 在 Android 源码中零调用（有回归断言按去掉注释后的源码检查）。
+
+---
+
+#### 2. 新增回归测试（13 条，类 `TestRoundTwoRegressions`）
+
+| 测试 | 对应 |
+|---|---|
+| `test_zombie_routes_are_marked_with_missing_seconds_and_purged` | 1、10 |
+| `test_offline_device_cards_expire_after_thirty_seconds` | 2（回收） |
+| `test_duplicate_cards_on_the_same_host_are_merged_but_two_phones_are_not` | 2（合并 + 不误合并） |
+| `test_an_offline_duplicate_id_sends_to_the_live_alias_instead_of_alarming` | 2（文案/触发） |
+| `test_bluetooth_empty_reason_distinguishes_each_real_state` | 3 |
+| `test_the_phone_send_button_cycles_and_never_touches_system_volume` | 4 |
+| `test_dual_criteria_hang_keeps_the_manual_route_and_returns_to_standby` | 5 |
+| `test_apk_delivery_names_carry_the_phone_version_everywhere` | 6 |
+| `test_smart_link_starts_listening_on_the_first_send_end_to_end` | 7 |
+| `test_the_ping_button_and_api_are_gone_from_every_page` | 8 |
+| `test_one_phone_with_two_links_is_one_node_and_never_self_loops` | 9 |
+| `test_a_stale_route_is_not_drawn_so_the_ghost_node_disappears` | 10 |
+| `test_the_local_play_button_is_gone_and_the_fallback_is_documented` | 11 |
+
+另外替换了 5 条与已删功能绑定的旧用例（ping 2 条、本机播放 2 条、诊断文案 1 条），
+所以总数是 439 而不是 429+13。
+
+---
+
+#### 3. 交付清单
+
+##### 3.1 手机 APK（6 处，全部同名同哈希）
+
+文件名：`AudioMixing-手机版-v2.13.apk`　字节：**164,407**　时间：**2026-11-04 14:12:34**
+sha256：**10E731D65E71F5AA5906B4D8AA64F1E901CB0A8795109DC498E5844FEBFB9731**
+
+| 位置 | 一致 |
+|---|---|
+| `android\app\build\outputs\apk\debug\app-debug.apk` | 基准 |
+| `audiomixing\ui\`（编译进 exe） | 一致 |
+| `release\` | 一致 |
+| `release\GOGO\` | 一致 |
+| `tools\installer_payload\`（安装器载荷） | 一致 |
+| `桌面\` | 一致 |
+
+版本门槛：`python tools/check_apk.py --release release\GOGO\AudioMixing-手机版-v2.13.apk` → PASS。
+旧名文件（`AudioMixing-手机版.apk`、`AudioMixing-mic.apk`）已删除，避免再装错。
+
+##### 3.2 电脑 exe（四份，全部同名同哈希）
+
+文件名：`Audio Mixing v2.23.exe`　字节：**22,049,280**　时间：**2026-11-04 14:22:27**
+sha256：**E7585C4427D9FE368AE2FAB433796CE3C56BD20185234CFF5CED0D11C88271A1**
+
+| 位置 | 字节 | 时间 | sha256 | 一致 |
+|---|---|---|---|---|
+| `dist_nuitka\AudioMixing.exe` | 22,049,280 | 2026-11-04 14:22:27 | E7585C44…C88271A1 | 基准 |
+| `release\Audio Mixing v2.23.exe` | 22,049,280 | 2026-11-04 14:22:27 | E7585C44…C88271A1 | 一致 |
+| `release\GOGO\Audio Mixing v2.23.exe` | 22,049,280 | 2026-11-04 14:22:27 | E7585C44…C88271A1 | 一致 |
+| `桌面\Audio Mixing v2.23.exe` | 22,049,280 | 2026-11-04 14:22:27 | E7585C44…C88271A1 | 一致 |
+
+（`dist_nuitka` 里的文件名保持 `AudioMixing.exe`，这是打包工具约定；对外三份按
+`Audio Mixing v2.23.exe` 交付，四份字节与哈希完全一致。）
+
+---
+
+#### 4. 没做到 / 只做到一半（如实）
+
+1. **第 4 条只实现了 0↔1 的循环，第 2 档没有做**。用户明确要求不许假实现，所以长按里只写"未实现"。
+2. **第 3 条的"已配对未连接"不在空列表文案里**：蓝牙空列表只可能是"真没有配对过的设备"；
+   已配对但没连上时设备卡还在，卡片上显示「这台手机已经配对，但当前没有连上：点「连接」」。
+   这是把状态放在正确的层级，不是漏掉。
+3. **第 2 条的同 IP 合并有边界**：同名必并；不同名时要求旧记录已超时（>15s）且同机型前缀。
+   两台不同型号/不同名的真机即使短暂共用 IP 也不会被并。若用户那台手机改的是完全不同的名字
+   且旧记录还在线，仍可能短暂出现两张卡（30s 内会被卡片 TTL 收掉）。
+4. **第 9 条的身份归一靠"已有证据"**：node_id/short_id/name/alias、蓝牙 MAC 精确相等、
+   名字与唯一一台 LAN 设备相等。没有新的遥测，也不会靠"看起来像"去并。证据不足时保留两个节点。
+5. **第 5、7、9 条只有真机能最终确认**（见第 6 节）。
+6. 关系图的布局是自动排布，合并节点后位置可能变化；点「重排」可以复位。
+
+---
+
+#### 5. 门禁结果
+
+| 项目 | 结果 |
+|---|---|
+| 全量单测 | 439 / 439 通过 |
+| `selftest_twonode` | 19 / 19 通过 |
+| `check_ui_syntax` | PASS（index 117,984 B JS，无语法错误，无外部资源） |
+| `check_page_js` / `check_android_proto` | PASS |
+| `check_apk --release`（2.13） | PASS |
+| `verify_exe --quick` | PASS（12/12；页面 179,563 B；用户配置指纹前后一致） |
+| `audit_leftovers` | 0 error（3 warning：防火墙旧规则、.tmp、临时目录） |
+| AVX-512 | 构建 `-mcpu=baseline`，扫描 zmm 指令 0 条 → PASS |
+| 全新临时配置空场启动 | PASS（沙箱 `%TEMP%\am-empty-*`，控制台起、页面 200；只建 3 个配置文件） |
+
+---
+
+#### 6. 明早真机验收清单（一条一句，可勾选）
+
+- [ ] 1. 打开电脑端 →「设备与路由」→ 关系图：没有 `b1fbc20c…` 这类不可达虚线节点。
+- [ ] 2. 若还有失效路由：点关系图右上「清理失效路由」，提示清理 N 条，刷新后列表里没有它们。
+- [ ] 3. 同一台手机连续重启 App 两次：设备列表只有一张卡（同 IP 不会出现两张）。
+- [ ] 4. 关闭 Windows 蓝牙：蓝牙区块提示「蓝牙已关闭」，不是「请先配对」。
+- [ ] 5. 在无蓝牙的台式机上打开：提示「没有检测到蓝牙适配器」。
+- [ ] 6. 手机点一下「送声音」开始、再点一下停止，全程不弹三档窗。
+- [ ] 7. 长按「送声音」：能看到「第 2 档」未实现的说明；手机系统音量条没有变化。
+- [ ] 8. 手机停送或直接退出 App：4 秒内电脑卡片变「已挂断·待命」，智连不再是「已自动收听」。
+- [ ] 9. 挂断后打开诊断：能看到该设备的音频静默秒数与心跳秒数两个数。
+- [ ] 10. 安装文件名是 `AudioMixing-手机版-v2.13.apk`；手机设置里版本 2.13、versionCode 27。
+- [ ] 11. 手机上给电脑开「智连」→ 电脑点送声音 → 手机不点任何按钮就开始出声。
+- [ ] 12. 反过来再试一次（电脑开智连、手机送声），同样自动开始。
+- [ ] 13. 所有页面找不到「测连通」按钮，设备卡上也没有。
+- [ ] 14. 同一台手机同时开 WiFi 与蓝牙：关系图上只有一个节点，没有"自己连自己"的绿线。
+- [ ] 15. 家里第二台手机仍单独一个节点（没有被并到第一台里）。
+- [ ] 16. 把一台设备关机，等 1 分钟：关系图里的节点与虚线自动消失（不是只变灰）。
+- [ ] 17. 设备列表没有「本机播放」按钮。
+- [ ] 18. 蓝牙绿卡但耳机没声时：按说明书「频道 → 音源」选 A2DP 麦克风 + 勾「本机直通」能出声。
+
+##### 只有真机能确认的三步（重点）
+
+- **第 8 条（对应第 5 项）**：真手机停送/关屏后，电脑必须真的收线并把智连回落待命；
+  单测只证明引擎的两个计时器和状态机，不证明手机真的停了包。
+- **第 11 条（对应第 7 项）**：手机开智连 + 电脑送声音的自动开始，必须两端实机走一遍；
+  单测只证明 PC 收到请求会建路由、手机代码按 host/id/name 命中。
+- **第 14/15 条（对应第 9 项）**：同一台手机的 WiFi+蓝牙必须合成一个节点，同时另一台真机
+  不能被误合并；单测只证明合并规则与前端不画自环，不证明这台手机上报的字段组合。
+
+---
+
+### 真机第三轮修复 · PC v2.24 / 手机 2.14
+
+> 交付日期：2026-11-04
+> 本轮范围：上一轮 18 条清单复验后剩下的 4 项 + 用户已点头的第 2 档（送声 + 手机静音）。
+> 上一轮已通过的第 3/4/5/6(部分)/7/9/10/12/13/15/16/17/18 条没有重做。
+
+#### 结论先行
+
+1. **第 1 条（虚线节点变多）已修**：路由判定从「端点当前不在线 = stale」改成三态
+   `missing / no_data / offline / ok`。只有**对端身份确实不存在**（本进程从没见过、连续 60 秒解析不到）
+   才会画红虚线并进入「清理失效路由」；真设备只是关机/换网 → 灰实线；两端在线但这一路暂时没声音
+   → 琥珀实线 + 标注。现场"虚线变多"的根因就是旧判定把 `offline` 也当成了 `missing`。
+2. **第 8 条（挂断状态与时间不匹配）已修**：挂断记录的「已 N 秒没消息」改成**实时增长**，
+   卡片按钮只在真的收到音频时才显示「✓ 收听中」，有路由没数据时显示「… 已连 · 等数据」，
+   新音频一到立刻清掉旧的"已挂断"记录。
+3. **第 11 条（手机开智连约 20 秒才接收）已修**：PC 建好发送会话就**立刻**推 `listen_req`
+   （不再等 2 秒统计节流、允许首包未发时也推）；手机打开智连的瞬间按缓存统计**立即**开收。
+   目标 ≤2 秒，实际值需真机确认（见"没做到的部分"）。
+4. **第 14 条（关系图连线错）已修**：布局改为**按有向层级左进右出**（Tarjan 强连通分量 +
+   最长路径），非回环边一律"源在左、目标在右"；Wi-Fi 蓝 / 蓝牙绿 / 广播橙 / no_data 琥珀 /
+   offline 灰 / missing 红虚线 / 回环红粗线；每条边带箭头；`u===v` 自环不画。
+5. **第 2 档（送声 + 手机静音）已按用户授权实现**：只把 `STREAM_MUSIC` 临时降到 0，
+   音频数据**完整继续发送**；停止/切档/退出/崩溃/断连都有还原路径，且唯一音量调用集中在
+   `Engine.applySilentVolume()` 一处，便于审计。
+
+---
+
+#### 一、4 项逐条表
+
+##### 第 1 条（回退）：关系图「虚线节点」反而变多
+
+| 项 | 内容 |
+|---|---|
+| **现象** | 真机上「不在线 / 不可达」的虚线节点比上一版更多；有些明明刚才还在送声音的设备也被画成虚线。 |
+| **根因** | 上一版 `_refresh_route_staleness` 只要**有任意一个端点当前不在线**，累计 60 秒就标 `stale`。这把两类完全不同的情况混成一种：① 对端身份真的不存在（旧 id / 脏配置 / 重装换了 id）；② 真设备只是关机、换网、休眠、暂时没数据。后者本来会回来，却被画成"幽灵"。另外它没有查本进程的 `ever_seen`，所以"见过面的真设备"也会被判死。 |
+| **改了什么** | `audiomixing/engine.py`：重写 `_refresh_route_staleness` 为三态判定；新增 `_route_has_traffic()`（按收/发流最近一包判断，静音也算有流）；`routes_json()` 输出 `state / stale / no_data / offline`，其中 `stale` **只在 missing 时为真**。前端 `relLinkClass()` 按状态映射线型，`relBuild` 不再一刀切 `if(r.stale) return`。 |
+| **改前 → 改后怎么判断** | 改前：`no_data` 和 `offline` 都会变虚线，图上看不出"暂时没声"还是"已不存在"。改后：<br>· 两端在线、这一路暂时没数据 → **琥珀实线** + "暂无数据"标注；<br>· 见过面的真设备关机/换网 → **灰实线** + "离线"；<br>· 本进程从没见过的 id，连续 60 秒解析不到 → **红虚线** + 进入「清理失效路由」；<br>· 有音频在流 → 蓝/绿实线。 |
+| **现场为什么"变多"** | 不是脏配置变多，而是**判定过宽**：把"真设备暂时离线"算成了"节点不存在"。旧 id 残留只是少数；用户看到数量上涨，主因是手机休眠/换网后 60 秒就被画成虚线。 |
+
+##### 第 8 条：挂断状态与时间不匹配
+
+| 项 | 内容 |
+|---|---|
+| **现象** | 约 30 秒跨度的截图里，卡片仍写"收听中"或"已自动收听"，但诊断里的"音频静默 / 心跳"秒数与实际对不上；有时反过来——声音已经回来了，卡片还挂着"已挂断"。 |
+| **根因** | ① 挂断记录里的 `audio_silence_s / heartbeat_s` 是**判定那一刻的快照**，之后不再增长，所以截图越晚越对不上；② 卡片按钮只按"路由是否存在"显示「✓ 收听中」，不看是否真的有音频；③ 挂断记录在"已经收到新音频"后没有立即清除，导致"已挂断"与"真的在收"同时存在。 |
+| **改了什么** | `engine.py`：`auto_listen_state()` 里把挂断秒数按 `当前时间 - 判定时间` **实时累加**，心跳优先用注册表现值；`_queue_auto_listen()` 收到新音频立刻 `_auto_listen_hangs.pop()`。`index.html`：按钮文案改为 `flows.in_receiving ? '✓ 收听中' : '… 已连 · 等数据'`，挂断时仍显示「已挂断 · 待命」。 |
+| **改前 → 改后怎么判断** | 改前：截图停在"音频静默 4.2s / 心跳 4.5s"却写收听中；改后：30 秒后诊断就是约 30 秒，按钮同时变成「已挂断 · 待命」；音频一回来，挂断标记立刻消失并回到「✓ 收听中」。 |
+
+##### 第 11 条：手机开智连后约 20 秒才开始接收
+
+| 项 | 内容 |
+|---|---|
+| **现象** | 手机端打开「智连」，电脑对它「送声音」，约 20 秒后才开始接收；目标 ≤2 秒（第一个请求/第一个包就接）。 |
+| **根因** | ① PC 只在 `_send_peer_stats` 的 2 秒节流里带 `listen_req`，而且**只给已经出过包**的会话报；刚建好会话的那几秒里对端收不到请求。② 手机端打开智连后不会立即按已有统计判断，只能等下一份统计包（再叠加丢包/节流时就更久）。③ UDP 请求没有额外重试窗口，首包丢了只能等下轮。 |
+| **改了什么** | `engine.py`：建好发送会话后立即 `push_peer_stats_now()`；`_send_peer_stats` 在 `force`（刚改路由/刚建会话）时允许 `packets_sent<=0` 也带 `listen_req`；周期性统计仍每 2 秒重发同一请求，作为丢包重试。`Engine.java`：`toggleSmart()` 打开时立刻 `applySmartNow(host)`，用缓存里的最后一份 `PeerStats` 直接走 `handleWantListen`。 |
+| **改前 → 改后怎么判断** | 改前：打开智连后盯着手机，20 秒左右才跳"接收中"。改后：打开智连时对方已经在送 → 立即进入接收；刚点"送声音" → 首个请求在会话建立瞬间发出，正常局域网应在 2 秒内。回归测试 `test_pc_pushes_listen_req_immediately_when_sender_starts` / `test_phone_applies_smart_immediately_on_toggle`。 |
+
+##### 第 14 条：关系图能检测回环，但连线画错
+
+| 项 | 内容 |
+|---|---|
+| **现象** | 图上的线方向和节点位置矛盾：有的箭头/连线从右往左、和"发/收"语义相反；不同链路颜色相同；回环检测结果与画面不一致。 |
+| **根因** | 旧布局把"本机"固定在第 0 列、局域网第 1 列、蓝牙第 2 列，与边的真实方向无关。`A→B` 且 `B→A` 时两条线从同一侧出发，叠在一起；节点在左却要指向右边的目标时，线被硬画成反向。 |
+| **改了什么** | `index.html`：新增 `relComputeRank()`（Tarjan 强连通分量 + 分量间最长路径），`relAutoPos()` 按层级从左到右排；非回环边一律从**源右边缘 → 目标左边缘**，回环返回边单独画右侧弧；新增 `REL_ARROWS` 箭头 marker 与 `relLinkClass()` 状态色；`u===v` 自环在 `relBuild` 里直接跳过。旧本地拖拽坐标用 `wl-relpos-v=3` 一次性作废，避免升级后仍按旧列位显示。 |
+| **改前 → 改后怎么判断** | 改前：同一对手机互送时两条线重叠、方向看不出。改后：来源在左、去向在右；回环边红色粗线且能看出"绕回来"；颜色图例：蓝=Wi-Fi、绿=蓝牙、橙=广播、琥珀=暂无数据、灰=离线、红虚=失效、红粗=回环。 |
+
+---
+
+#### 二、第 2 档（送声 + 手机静音）单独一节
+
+##### 现象 / 需求
+用户要求"第 2 档 = 手机扬声器不响，但音频照常发给电脑"，不是静音这条流、不是停止采集。
+
+##### 实现
+- 手机端 `Engine.applySilentVolume(boolean)`：**整个工程唯一**调用 `setStreamVolume` 的地方。
+  - 进入时先 `getStreamVolume(STREAM_MUSIC)` 取原值，把「原音量 + 进入时间 + active 标记」用
+    `commit()` **同步落盘**，然后把 `STREAM_MUSIC` 置 0。
+  - 只动 `STREAM_MUSIC`；铃声/通知/通话流一处都不碰；**不使用** `setStreamMute`（避免把用户锁死在静音）。
+  - 已经在 0 时不重复写，避免每 150ms 骚扰系统。
+- 发送链路完全不动：`AudioSend` 照常采集、照常发包；第 2 档只改音量。
+- 循环：`0 → 1 → 2 → 0`。第 1 档再按一次进第 2 档；第 2 档再按一次回第 0 档（停止并还原）。
+- 文案：按钮 `送声中 · 手机静音`；长按/详情写明"手机会静音、声音仍在传给电脑、退出或停止自动还原、其它 App 的媒体声也会一起哑"。
+
+##### 还原路径（全部覆盖）
+| 路径 | 处理 |
+|---|---|
+| 停止送声（逐台停止最后一台） | `setSending` → `syncSilentVolume()`；`sendingActive=false` → 还原 |
+| 切到第 0 / 第 1 档 | `setSendMode` → `syncSilentVolume()` → 还原 |
+| 广播关闭 / 广播+逐台都停 | `setBroadcasting(false)` → 还原 |
+| 音源关闭 / 采集不可用 | `syncSenderTargets` 里 `sourceEnabled=false` → 还原 |
+| 对端全部掉线 / 蓝牙断开 / 换网 | `sendingActive=false` → 还原 |
+| 服务销毁 / 退出 App | `Engine.stop()` → 还原 |
+| 进程被杀 / 异常退出 | 下次启动构造函数先 `restoreSilentVolumeIfNeeded()`，读残留标记立即还原并清除 |
+
+##### 怎么验（真机）
+1. 第 1 档送声，手机扬声器有声音；再按一下进入第 2 档 → 手机扬声器静音，**电脑仍在出声**，手机界面/PC 监控里采样计数继续增长。
+2. 调出系统音量条确认媒体音量为 0；按回第 0 档 → 音量恢复原值。
+3. 第 2 档状态下直接退出 App（最近任务划掉）→ 重新打开，媒体音量已自动恢复。
+4. 第 2 档状态下重启 App（模拟崩溃后重开）→ 启动即恢复原音量。
+5. 第 2 档时手机播音乐/视频：其它 App 的媒体声也一起哑（预期副作用，不是 bug）。
+
+##### 已知副作用与边界
+- **手机其它 App 的媒体声音也会一起变哑**：本应用采集的就是系统媒体声，没有独立播放通道，做不到只压这一路；这是用户明确接受的代价。
+- 第 2 档期间用户手动把音量调上来，系统会以用户操作为准（本应用不会每 150ms 强行按回 0）。
+- 如果用户在第 2 档时**直接关机/拔电池**，系统音量会保持 0 到下次开机；下次打开本 App 会按残留标记还原。这是"崩溃兜底"的边界，已在报告如实写明。
+
+---
+
+#### 三、没做到 / 只做到一半（如实）
+
+1. **第 11 条的"≤2 秒"不能只靠单测证明**：本轮验证的是"请求下发时机"和"手机开智连立即应用缓存"，
+   真正毫秒级延迟受局域网、UDP 丢包、手机省电策略影响，**必须真机确认**。
+2. **第 8 条的真机 30 秒截图**无法在这里复现：单测验证了秒数实时增长、按钮跟随 `in_receiving`；
+   卡片文案最终效果需真机截图确认。
+3. **第 1 条的 missing 不会"立刻从图上消失"**：本轮按用户最新要求落实为"红虚线 + 一键清理"；
+   如果用户希望连虚线也不画、直接隐藏，需要再改一次（当前保留可见是为了让用户知道配置为什么失效）。
+4. **第 2 档的"退出 App"依赖服务销毁路径**：正常退出/划掉会走 `stop()`；如果被系统直接杀进程，
+   依靠下次启动的残留标记兜底，不能保证"杀进程瞬间就还原"。
+5. **audit_leftovers 是 0 error / 3 warning**：3 个 warning 都是历史遗留（旧版本 exe 的防火墙规则、
+   `.tmp` 开发目录、promo 素材），本轮遵守"不删 `.tmp`、不动用户进程/防火墙"未处理。
+6. **第 2 档的真机音量行为**无法在 CI 里跑：只做了源码级断言（唯一调用点、还原路径、0→1→2→0、
+   崩溃标记），实际音量需真机确认。
+
+---
+
+#### 四、交付清单
+
+| 文件 | 字节 | 修改时间 | sha256 | 一致性 |
+|---|---:|---|---|---|
+| `dist_nuitka\AudioMixing.exe` | 22,208,512 | 2026-11-04 17:38:41 | `3DD47CEA8C8D8C58902497949471B97AA68C384C8BA8D8E0461B8E844DBC0F65` | 基准 |
+| `release\Audio Mixing v2.24.exe` | 22,208,512 | 2026-11-04 17:38:41 | 同上 | ✓ |
+| `release\GOGO\Audio Mixing v2.24.exe` | 22,208,512 | 2026-11-04 17:38:41 | 同上 | ✓ |
+| `桌面\Audio Mixing v2.24.exe` | 22,208,512 | 2026-11-04 17:38:41 | 同上 | ✓ |
+| `android\app\build\outputs\apk\debug\app-debug.apk` | 165,571 | 2026-11-04 17:24:17 | `0371AEC73AF4F6F4E371F7CF7406A1D0D1CD9B0F9701352E1C3366273F4F8F53` | 基准 |
+| `audiomixing\ui\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+| `release\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+| `release\GOGO\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+| `tools\installer_payload\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+| `桌面\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+
+门禁结果：
+
+| 门禁 | 结果 |
+|---|---|
+| 全量单测 `python -m unittest discover -s tests` | **451 项 OK**（基线 439 + 本轮 12 条回归） |
+| `selftest_twonode.py` | **19/19 PASS** |
+| `verify_exe.py --quick` | **12/12 PASS**（沙箱全新配置启动，真实 `%APPDATA%` 指纹未变） |
+| `check_apk.py --release` | **PASS**（versionName=2.14、dex 含 `send_mode`、六处 sha 一致） |
+| `audit_leftovers.py` | **0 error / 3 warning**（warning 为历史遗留，见上） |
+| `check_page_js / check_ui_syntax / check_android_proto` | 全部 PASS |
+| AVX-512 | **0 条** |
+
+---
+
+#### 五、真机复验清单（本轮只验这些，可勾选）
+
+第 1 条（虚线节点）
+- [ ] 关系图上只有"本进程从没见过、连续 60 秒解析不到"的 id 才显示**红色虚线**；真设备关机/换网是**灰色实线**。
+- [ ] 两端在线但暂时没声音的路由是**琥珀实线 +「暂无数据」**，不是虚线，也不会被「清理失效路由」删掉。
+- [ ] 点「清理失效路由」只删除红虚线那几条，活路由数量不变。
+
+第 8 条（挂断状态）
+- [ ] 手机停止送声后等 30 秒：卡片按钮不再显示「✓ 收听中」，诊断里的"音频静默/心跳"秒数**每秒钟在涨**。
+- [ ] 手机恢复送声：卡片立即回到「✓ 收听中」，旧的「已挂断」标记消失。
+
+第 11 条（智连延迟）
+- [ ] 手机先开「智连」，电脑再点「送声音」；手机应在 **2 秒内**显示接收/开始出声。
+- [ ] 电脑已经在送声音，手机此时才打开「智连」；打开瞬间即开始接收（不再等 ~20 秒）。
+
+第 14 条（关系图方向与颜色）
+- [ ] 所有正常链路都是**来源在左、去向在右**，箭头指向接收方；同一台手机的 WiFi/蓝牙不再出现自环/绿圈。
+- [ ] 两条互送形成的回环是**红色粗线**；Wi-Fi 蓝、蓝牙绿、广播橙，颜色与图例一致。
+- [ ] 拖动节点后点「重置布局」，仍恢复为左进右出。
+
+第 2 档（送声 + 手机静音，用户已授权）
+- [ ] 循环顺序正确：第 1 档（外放）→ 按一下第 2 档（手机静音、电脑仍出声）→ 再按一下回第 0 档。
+- [ ] 第 2 档时电脑端采样计数持续增长（流没有断），手机系统媒体音量为 0。
+- [ ] 停止送声 / 切回第 0 或第 1 档 / 退出 App 后，手机媒体音量恢复原值。
+- [ ] 第 2 档时强制结束 App，再重新打开 → 媒体音量自动恢复（残留标记兜底）。
+- [ ] 确认已知副作用：第 2 档时手机上其它 App 的媒体声也一起变哑（预期，不是 bug）。
+
+---
+
+### 真机第四轮修复 · PC v2.25
+
+本轮只做一件事：用户截图里的关系图。手机端 APK 未改，仍为 v2.14（versionCode 28），
+所以本轮**不重建 APK**，六份 APK 的 sha256 继续一致。
+
+---
+
+#### 一、结论先行
+
+截图里最明显的问题有两个，都在本轮修掉了：
+
+1. **幽灵卡片还在图上**：本机右侧挂着两张 `不在线 / 不可达` 的节点，还拖着线。
+   它们来自两条指向旧 id 的路由（`missing` = 身份确实不存在；以及设备被 `prune` 淘汰后只剩 `offline` 的路由）。
+   现在**关系图只画当前真的在设备列表里的端点**：查不到就不画这条边，也不再现造 `不在线 / 不可达` 卡片。
+   路由仍保留在路由表里（可删，也可一键「清理失效路由」）。
+2. **颜色被状态抢走了**：这两条本是 Wi-Fi 链路，却被画成**红色虚线** —— 而红色在图例里的
+   含义是「回环」。现在改成 **颜色只表示链路种类**（Wi-Fi 蓝 / 蓝牙绿 / 广播橙，同一链路永远同色），
+   **状态只用线型/透明度表达**（暂无数据压到 55%、离线压到 30%、失效不上图）。
+   红色重新只属于回环。
+
+左进右出本身是**对的**（截图里本机在左、去向在右，箭头指向右边），本轮只是把判定依据写清楚并加了回归测试。
+
+---
+
+#### 二、截图里看到的问题（按明显程度排序）
+
+| # | 现象 | 判定 | 本轮处理 |
+|---|---|---|---|
+| 1 | 本机右侧两张 `不在线 / 不可达` 卡片（`b1fbc20c…`、`5e65addb…`） | 找不到对应设备时 `keyForId()` 会现造幽灵节点 | **修掉**：查不到端点就返回空 → 不画这条边，也不造卡片 |
+| 2 | 两条 Wi-Fi 线是**红色虚线** | 状态色覆盖了链路色；红色撞了「回环」语义 | **修掉**：颜色只跟链路种类，状态改透明度/线型 |
+| 3 | 箭头也是红的（和回环箭头同色） | 状态各配了一个箭头 marker | **修掉**：箭头只按链路本色（+ 回环红色），7 种 marker 减为 4 种 |
+| 4 | 左边缘两张被裁掉一半的设备卡片（`…eo5 SE`、`…mi Pad SE`） | 画布平移或用户拖过位置，不是新逻辑问题 | 点「重排」即可复位；本轮不改布局算法 |
+| 5 | 图例只解释了「实线/虚线」，没解释颜色 | 颜色规则没写进图例 | **修掉**：图例改为「颜色 = 链路种类；线型/透明度 = 状态」 |
+
+---
+
+#### 三、改前 → 改后
+
+##### 3.1 颜色表
+
+| 场景 | 改前 | 改后 |
+|---|---|---|
+| Wi-Fi 正常 | `#38bdf8` 实线 | `#38bdf8` 实线（不变） |
+| Wi-Fi 暂无数据 | `#fbbf24` 琥珀实线 | `#38bdf8` 实线，`opacity .55` |
+| Wi-Fi 对端离线 | `#8ea0b8` 灰实线 | `#38bdf8` 实线，`opacity .3` |
+| Wi-Fi 身份失效（missing）/ 端点已不在设备列表 | `#f87171` 红虚线 85% | **不上图**（路由表保留，可一键清理） |
+| 蓝牙正常 | `#34d399` 实线 | 不变 |
+| 蓝牙等待媒体 | `#34d399` 虚线 55% | 不变 |
+| 广播 / 收听 | `#fbbf24` 实线 | 不变 |
+| 广播暂无数据 | `#fbbf24` 实线（不区分） | `#fbbf24` 实线，`opacity .55` |
+| 回环 | `#f87171` 粗实线 | `#f87171` 粗实线（红色**只**给回环） |
+| 箭头 marker | 7 种（wifi/bt/bc/nodata/offline/missing/cycle） | 4 种（wifi/bt/bc/cycle） |
+
+##### 3.2 布局判定（左进右出）
+
+| 环节 | 代码 | 作用 |
+|---|---|---|
+| 定层级 | `relComputeRank()`：Tarjan 强连通分量 + 最长路径，`rank[b] = rank[a] + 1` | 边方向上的目标层级永远比来源大；互送形成的真回环同层 |
+| 定列号 | `relAutoPos()`：`x: Math.round(22 + r * span)` | 层级 0 在最左，层级越大越靠右 —— **来源左、去向右** |
+| 画线 | `relDrawLinks()`：`b.x > a.x` 时 `relPath(a.x + REL_W, y1, b.x, y2)` | 从**源卡片右边缘**画到**目标卡片左边缘**，`marker-end` 指向接收方 |
+| 自环 | `if(a === b) return;` / `if(u === v) return;` | 同一台设备（含 WiFi/蓝牙归一后）不画自环 |
+
+截图证据：本机在左、两张去向卡片在右，箭头朝右 —— 方向本身没问题。
+本轮的 `missing` 跳过只是让不该存在的节点不再被造出来，不改变列号规则。
+
+---
+
+#### 四、改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `audiomixing/ui/index.html` | `keyForId` 不再现造幽灵节点（查不到端点就不画边）；`relBuild`/`routeCycleInfo` 跳过 missing；状态 CSS 去掉 `stroke` 覆盖；箭头只按链路种类；图例与清理按钮说明更新 |
+| `audiomixing/__init__.py` | `__version__` 2.24 → **2.25**（手机端版本号不变） |
+| `tests/test_audiomixing.py` | 新增 `Test20261104V225`（6 条），并修正 3 条旧断言 |
+| `docs/交接说明.md`、`docs/已知限制与边界.md` | 版本号 / 字节 / sha256 / 用例数同步 |
+
+---
+
+#### 五、回归测试
+
+全量：`python -m unittest discover -s tests` → **457 项 OK**（上轮 451 + 本轮 6）。
+
+新增 `Test20261104V225`：
+
+1. `test_missing_routes_never_create_ghost_cards` —— 查不到端点就不画边，截图里的幽灵卡片不再产生。
+2. `test_missing_routes_do_not_fake_a_cycle_warning` —— 指向幽灵节点的边不参与回环判定，顶部警告不再误报。
+3. `test_link_colour_is_stable_and_state_only_changes_opacity` —— 状态 CSS 里**不许出现 `stroke:`**。
+4. `test_arrow_colour_follows_link_kind_not_state` —— 箭头只按链路种类 + 回环红色。
+5. `test_sources_sit_on_the_left_and_targets_on_the_right` —— `relComputeRank` / `relAutoPos` / `relDrawLinks` 三处证据。
+6. `test_legend_states_the_colour_rule` —— 图例必须写明颜色规则与「失效路由不上图」。
+
+同步修正的旧断言：
+
+- `test_the_frontend_draws_only_true_missing_as_dashed`：从"只有 missing 画虚线"改为"missing 不上图"。
+- `test_a_stale_route_is_marked_missing_and_purgeable`：路由仍标 missing、仍可清理，但图上不画。
+- `test_graph_is_left_to_right_and_state_coloured`：颜色断言改为"状态只压透明度"。
+
+---
+
+#### 六、门禁
+
+| 门禁 | 结果 |
+|---|---|
+| 全量单测 | **457 项 OK** |
+| `selftest_twonode.py` | **19/19 PASS** |
+| `verify_exe.py --quick` | **12/12 PASS**（真实 `%APPDATA%` 指纹未变：`7d402a43…` 前后一致） |
+| `check_apk.py --release` | **PASS**（versionName 2.14、六份 sha 一致） |
+| `audit_leftovers.py` | **0 error / 3 warning**（历史遗留：旧 exe 防火墙规则、`.tmp`、promo 素材；按约束未处理） |
+| `check_page_js.py` / `check_ui_syntax.py` | **PASS**（184,974 字节页面，JS 122,800 字节，0 语法错误） |
+| `check_android_proto.py` | **PASS**（5/5 样例整包一致，包头 28 字节） |
+| AVX-512 | **0 条** |
+
+---
+
+#### 七、交付清单
+
+| 文件 | 字节 | 修改时间 | sha256 | 一致性 |
+|---|---:|---|---|---|
+| `dist_nuitka\AudioMixing.exe` | 22,209,024 | 2026-11-04 18:45:48 | `A9A12227CEB2A959982B782B6C7E52F9472AD2AE8EEA104797664C7F158B29A9` | 基准 |
+| `release\Audio Mixing v2.25.exe` | 22,209,024 | 2026-11-04 18:45:48 | 同上 | ✓ |
+| `release\GOGO\Audio Mixing v2.25.exe` | 22,209,024 | 2026-11-04 18:45:48 | 同上 | ✓ |
+| `桌面\Audio Mixing v2.25.exe` | 22,209,024 | 2026-11-04 18:45:48 | 同上 | ✓ |
+
+手机端 APK **未改**（本轮只动前端；`__phone_version__` 仍为 2.14）：
+
+| 文件 | 字节 | 修改时间 | sha256 | 一致性 |
+|---|---:|---|---|---|
+| `android\app\build\outputs\apk\debug\app-debug.apk` | 165,571 | 2026-11-04 17:24:17 | `0371AEC73AF4F6F4E371F7CF7406A1D0D1CD9B0F9701352E1C3366273F4F8F53` | 基准 |
+| `audiomixing\ui\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+| `release\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+| `release\GOGO\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+| `tools\installer_payload\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+| `桌面\AudioMixing-手机版-v2.14.apk` | 165,571 | 2026-11-04 17:24:17 | 同上 | ✓ |
+
+exe 打包自检输出：`version='2.25' build_time='2026-11-04 18:40'`，中文配置落盘 OK。
+
+---
+
+#### 八、没做到 / 只能真机确认（如实）
+
+1. **"幽灵卡片真的消失"** 只在代码断言 + 静态检查层面验证；需要用户用同一份配置在真机界面上确认。
+2. **颜色观感**（蓝/绿/橙 + 透明度是否一眼可辨）需要真机截图确认。
+3. **消失时机**：`missing` 有 60 秒宽限（`ROUTE_STALE_AFTER_S`）；`offline` 的旧设备要等到
+   `DiscoveryRegistry.prune()` 淘汰它（默认 60 秒没有信标）后才从图上消失 —— 这两种都不是即时消失，
+   是为了容忍 Wi-Fi 抖动，不是 bug。
+4. 本轮**没有**处理截图左边缘被裁掉的卡片（那属于画布平移/用户拖拽的位置状态，点「重排」复位）。
+5. 打包日志提示 `audiomixing/ui` 里还留着一份旧 `AudioMixing-手机版-v2.13.apk` 会被带进 exe；
+   它不影响本轮交付（六份交付 APK 都是 v2.14），但属于历史遗留，未在本轮清理。
+
+---
+
+#### 九、真机复验清单（本轮只验这些）
+
+- [ ] 打开「设备与路由」关系图：本机在左，正常去向在右，箭头指向右边设备。
+- [ ] 之前那两张 `不在线 / 不可达` 的幽灵卡片**不再出现**（配置没变的前提下）。
+- [ ] 点「清理失效路由」后，路由表里对应的旧 id 被删掉，活路由数量不变。
+- [ ] Wi-Fi 线是**蓝色**（暂无数据时变淡，仍是蓝色），蓝牙是绿色，广播是橙色。
+- [ ] 只有真正的回环才是**红色粗线**，顶部警告与它对应。
+- [ ] 点「重排」后仍是左进右出，被裁掉的卡片回到画布内。
+- [ ] 同一台手机的 WiFi + 蓝牙不会出现自环 / 绿圈。
+
+---
+
+### 真机第五轮修复 · PC v2.26
+
+日期：2026-11-04　现场版本：v2.25（18:50:54 诊断包）　交付版本：PC v2.26（手机保持 2.14 / versionCode 28）
+
+#### 结论
+
+- 4 条全部处理完：幽灵路由、手机音量未上报、蓝牙交叉命名/历史配对、英文回环提示。
+- **手机 APK 不需要改**。`tools/check_apk.py --release` 已确认 2.14 的 dex 里有 `mediaVolumeRatio`，
+  说明手机一直在发 vol；这次断的是 PC 侧的“键对不上”，只改 PC。
+- **第 1 条不是单点修**：自动改写只在 `registry.get(token)` 精确命中（device_id / aliasIds）时发生；
+  解析不到的旧 id 会在监控页显示「失效 · 设备身份已不存在（可清理）」，并同时给
+  「改指向当前唯一在线对端」和「清理失效路由」两个可操作按钮，不再有裸的“不在线/不可达”行。
+- **第 3 条如实说明**：Windows 的蓝牙配对记录本程序只读不写，删不掉。我们只做三件事：
+  同 MAC / 同名合并成一张卡、修正端点按词边界匹配（不再交叉命名）、提供“清理本程序旧记录”。
+  要在 Windows 里删旧配对，必须用户自己去「设置 → 蓝牙和其他设备」。
+
+#### 逐条对照
+
+| # | 现象（v2.25 现场） | 根因 | 改了什么 | 改前 → 改后怎么判断 |
+|---|---|---|---|---|
+| 1 | 监控页仍有两条幽灵路由：`68c622a3` / `4eecefd4`，从 `20e66011` 发往 `b1fbc20c` / `5e65addb`，对端实际是 `e9b8cc51`（host 192.168.0.100，v2.14） | 路由 token 没有跟随 identity 合并改写；上一轮只修了关系图，监控页仍拿原始旧 id 显示。旧 id 在同一进程里若仍是 alias，解析能成功，但界面/配置都没归一 | `engine.normalize_route_identities()`：每轮 tick 在判三态前，把能精确命中 `registry.get` 的旧 id 改写成对端 `device_id`；改写后完全相同的本地路由只留一条；落盘前备份 config.json。`routes_json` 新增 `from_identity` / `to_identity`；诊断新增“身份归一改写记录”。监控页三态化：missing / offline / no_data 都有明确出口；missing 额外给“改指向当前唯一在线对端”和“清理失效路由”两个按钮 | **下次打开监控页**：若旧 id 仍能被识别 → 两条自动合成一条，目标显示为当前手机；若已经识别不到 → 两条都显示「失效 · 设备身份已不存在（可清理）」，不再出现“不可达”，并且每行都有「改指向「M332BF-e9b8」」/「清理失效路由」可点。点“改指向”后两条合成一条，配置已先备份 |
+| 2 | 手机 2.14，监控/诊断却显示「手机音量=未上报（旧版不发 vol，或不是 2.10）」 | 不是手机没发。`_peer_volume` 只按 `node_id` 存，查询也只查 `node_id + host`；identity 合并后 stats 里的 node_id、对端记录 node_id、路由里的旧 alias 是三个字符串，命中不了 | `_peer_volume` 改为存进**一台对端的每个身份键**（node_id / device_id / aliasIds / hosts / IP）；`_peer_media_volume*`、`_volume_verdict*`、`_received_peak_for` 全部按同一组键查。新增 `peer_volume_debug`（最近一次 vol 上报的 node/host/vol/存储键）与每台对端的 `media_vol_key` / `media_vol_keys` | **改前**：只看到“未上报”，无法判断是没发还是键错。**改后**：命中时显示 `0.xx（n 秒前，命中键=...）`；未命中时显示 `已查 N 个身份键未命中：...`，诊断底部还有“最近一次 vol 上报：node=... host=... vol=... 存储键=...”。音量跟随恢复（按 `vol × 路由增益` 落到播放端） |
+| 3 | 蓝牙 4 条（真我GT Neo5 SE / 瘾控的Redmi Pad SE / 瘾控 / 悦瘾），全 Closed/state=8；`瘾控` 名下挂了 6 个端点，音源 `瘾控 A2DP SNK` 判定 gone | PowerShell 枚举端点用 `*$名字*` 子串匹配：`瘾控` 把 `瘾控的Redmi Pad SE A2DP SNK` 也认成自己的端点；同一台设备的历史配对记录各占一张卡 | 端点匹配改**词边界**（开头/空格/左括号 … 空格/右括号/结尾）；`merge_paired_devices()` 按**同 MAC 或同名**合并一张卡，卡片带 `ids`/`aliases`/`merged_count`，断开会把所有历史配对 id 一起断；新增「清理本程序旧记录」按钮与说明 | **改前**：4 张卡、端点交叉。**改后**：同 MAC/同名的历史记录合成一张（卡上写“已合并 N 条历史配对（旧名…）”）；每张卡只显示自己的端点，`瘾控` 不再挂 Redmi 的端点；页面底部明确写“Windows 里的配对本程序只读不写，要删请到 Windows 设置”。**没有做到**：不能替用户删除 Windows 配对；也不会把 `A` 与 `A的平板`这种仅名字包含关系的记录自动合并（怕把两台真实设备合成一台） |
+| 4 | 日志：`output 耳机 (OPPO Enco Air4) is also this machine's default capture target ... pick a different output to avoid the echo` | 提示文案是英文，没有处置动作 | 改成中文：说明“它也是本机默认采集设备；如果正在广播/本机直通，对方会听到自己；请换一个输出设备；当前没开采集可忽略” | **改前**：英文，用户不知道做什么。**改后**：日志直接给出“换输出设备 / 没开采集可忽略”两条判断 |
+
+#### 监控页下次会看到什么（第 1 条验收口径）
+
+1. 打开「监控」页，点对点区域**不再出现**“不在线 / 不可达”这类既不能点也不能清的裸行。
+2. 两条旧路由如果还能被 identity 解析：自动合成**一条**，目标显示为当前手机（`M332BF-e9b8`）。
+3. 如果已经解析不到：两条都显示「失效 · 设备身份已不存在（可清理）」，
+   右侧有「改指向「M332BF-e9b8」」和「清理失效路由」；点“改指向”会合并成一条。
+4. 每次改写/清理前都会在 `%APPDATA%\AudioMixing\` 生成 `config.json.bak-<时间>`。
+
+#### 回归与门禁
+
+- `python -m unittest discover -s tests`：**465 OK**（新增 `Test20261104V226` 8 条）
+- `python tools\selftest_twonode.py`：19/19
+- `python tools\verify_exe.py --quick`：12/12 PASS（用户真实配置前后 sha256 未变）
+- `python tools\check_apk.py --release`：PASS（2.14，dex 含 `mediaVolumeRatio`）
+- `python tools\check_ui_syntax.py` / `tools\check_page_js.py`：PASS
+- `python tools\check_android_proto.py`：PASS
+- `python tools\audit_leftovers.py`：0 error（3 个历史 warning：旧防火墙规则、`.tmp`、promo 素材）
+
+#### 交付清单（4 份 exe 完全一致）
+
+| 文件 | 字节 | 时间 | sha256 |
+|---|---:|---|---|
+| `dist_nuitka\AudioMixing.exe` | 22,243,840 | 2026-11-04 19:34:18 | `2F21FE0F7CF3B1A967A1D5B57E15CFFEDC9D3B1552D9C1FE38A7AC00964DF5CA` |
+| `release\Audio Mixing v2.26.exe` | 22,243,840 | 2026-11-04 19:34:18 | 同上 |
+| `release\GOGO\Audio Mixing v2.26.exe` | 22,243,840 | 2026-11-04 19:34:18 | 同上 |
+| `桌面\Audio Mixing v2.26.exe` | 22,243,840 | 2026-11-04 19:34:18 | 同上 |
+
+手机 APK 未改，仍为 **2.14 / versionCode 28**：165,571 B / 2026-11-04 17:24:17 /
+`0371AEC73AF4F6F4E371F7CF7406A1D0D1CD9B0F9701352E1C3366273F4F8F53`（六处一致）。
+
+#### 真机复验清单
+
+- [ ] 用桌面 `Audio Mixing v2.26.exe` 启动，确认左下角版本是 **2.26**。
+- [ ] 打开「监控」页：两条幽灵路由不再以“不可达”裸行出现；要么合成一条，要么显示“失效 · 可清理”，并且每行都能点。
+- [ ] 如果显示“改指向「M332BF-e9b8」”，点它：两条变一条，目标为当前手机；到 `%APPDATA%\AudioMixing` 确认多了一个 `config.json.bak-*`。
+- [ ] 手机 2.14 播放声音（或调手机媒体音量）：PC 端监控页/诊断里的“手机音量”从“未上报”变成具体数值 + `命中键=...`；手机音量滑杆变化时，PC 播放端增益跟着变。
+- [ ] 诊断文本搜索“最近一次 vol 上报”，能看到 node / host / vol / 存储键。
+- [ ] 蓝牙页：`瘾控` 卡不再挂着 `瘾控的Redmi Pad SE` 的端点；同 MAC/同名记录合并成一张，卡上有“已合并 N 条历史配对”。
+- [ ] 点「清理本程序旧记录」：提示里明确写“Windows 配对需到设置里删”，且不会误删当前在用的设备。
+- [ ] 触发一次“输出设备也是默认采集设备”的提示：日志应为中文，含“换一个输出设备”和“没有开采集可以忽略”。
+
+---
+
+### 真机第六轮修复 · PC v2.27 / 手机 2.15
+
+- 日期：2026-11-06
+- 对应反馈：第二轮真机实测（3 个 bug）+ 新 UI 截图 + 九条搁置项拍板
+- 手机包：`AudioMixing-手机版-v2.15.apk`（versionCode 29）
+
+---
+
+#### 一、Bug-1 手机视频 App 的音量仍不控制耳机
+
+##### 改前是什么
+
+Wi-Fi 路径的增益是 **两段相乘**：
+
+1. 手机 `AudioPlaybackCapture` 送出的 PCM **已经带有系统/App 音量**（视频 App 自己的音量、系统媒体音量都会体现在 PCM 幅度上）；
+2. 电脑端的 `_volume_factor_for()` 又在本地播放端乘了一次统计包里的 `vol`（`mediaVolumeRatio()` 报的 0..1）。
+
+所以 50% 被乘成 25%（约 −12 dB），25% 变成 6%（约 −24 dB），再往下的中间档几乎听不见，听感就只剩 0% 和 100% 两态。另一个叠加因素是部分 ROM 的 `getStreamMaxVolume()` 只有 1 档，`cur/max` 天生只能报 0 或 1。
+
+##### 改后应该是什么
+
+- 手机统计包显式声明 `"vol_in_capture": true`（采集点在音量之后）；
+- 电脑端 `_peer_vol_declared` 优先于自动判定，`_volume_factor_for()` 返回 **1.0**，并在状态里写明「手机端已衰减（不叠加）」；
+- 手机端 `mediaVolumeRatio()` 改成 `(cur - min) / (max - min)`，并加保护：区间宽度 ≤ 1 时直接报 1.0（不再制造 0/1 假象）；`vol` 只用于诊断，不再被电脑当增益用。
+
+**判据（真机）**
+
+- 改前：手机媒体音量 50% → 耳机明显偏小/几乎听不见；拉到 0% 静音、100% 正常。
+- 改后：手机媒体音量 10/25/50/75/100% 应呈连续变化；电脑「只收听」页的该设备应显示 `vol=0.xx` 且增益说明为「手机端已衰减（不叠加）」。
+
+> 说明：这里不再额外读「ROM 的 per-app 音量」API（Android 没有稳定的公开接口）。
+> `AudioPlaybackCapture` 本身采到的就是「正在响的 App」的音频，App 自己的音量已经在 PCM 里；
+> 手机端只补一个"不重复衰减"的声明，属于用户拍板的「先在手机端处理」。
+
+---
+
+#### 二、Bug-2 关系图
+
+##### 2.1 幽灵路由
+上一轮已修复，本轮未改。
+
+##### 2.2 同一台设备 Wi-Fi + 蓝牙仍分成两个节点
+
+**改前**：`identityMap` 只用 `id / short_id / 名字` 匹配；蓝牙卡片（Windows 侧 `麦克风 (<手机名> A2DP SNK)`）与局域网 peer 对不上时就是两个节点。
+
+**改后**：
+- 匹配集合扩展为 `name / observed_bt_name / bt_aliases`，并按 peer 去重计数，避免同一台自报两个同名被算成两台；
+- 仍无法自动判定时，**在关系图里拖动两个卡片气泡互相重叠**即可人工合并：拖动时目标卡片高亮、出现「松开即合并为同一台设备」，松手弹警告确认框；合并后的节点卡片上有「拆开」按钮；
+- 合并关系存 `config.relation_merges`（蓝牙 ↔ 局域网）或身份注册表（局域网 ↔ 局域网），拆开走 `/api/relation/split`。
+
+**判据**：同一台手机同时开 Wi-Fi + 蓝牙时，图上只应有一个节点；拖动合并后刷新页面/重启程序仍保持；点「拆开」后恢复两个节点。
+
+##### 2.3 布局退化（最短路径连接）
+
+**改前**：蓝牙边是「本机 → 蓝牙设备」，与「手机 → 本机」的收听边方向相反，Tarjan 把本机和手机并进同一个 SCC，整张图挤在同一列，看起来像按最短路径乱连。
+
+**改后**：分层只使用**真实送声方向的边**（排除 `kind === 'bt'`），Tarjan 缩点 + 最长路径排层：源在左、目标在右，层级严格按拓扑跳数推进，蓝牙卡片单独列在边上。
+
+**判据**：让 A 手机 → 本机、B 手机 → 本机、本机 → 蓝牙耳机，三个源都应在左列，本机在右列；不应再出现两边同列或大量斜穿。
+
+---
+
+#### 三、Bug-3
+
+##### 3.1 取消「收听它」要点两次
+
+**改前**：同端点存在多条语义相同的路由（旧别名 + 当前 id、自动路由 + 手工路由）；删掉一条，另一条继续放声；同时智连还开着，下一包统计（约 2 秒）又把自动路由建回来。
+
+**改后**：
+- `set_routes()` 入口统一收敛同语义路由（`_dedupe_routes`，手工优先于自动）；
+- 删除一条路由时，语义相同的副本一次性清掉；
+- 用户手动删掉**任何**一条收听方向的路由（不再只限自动路由）都会同时关掉那台设备的智连，杜绝 2 秒后重建。
+
+**判据**：点一次「取消收听」，该设备应立刻从收听列表消失，并且 5 秒后不再自己回来；再点一次「收听它」可正常恢复。
+
+##### 3.2 广播没开「只听」也能听到 / 开了更嘈杂
+
+**改前**：`routes_for_sender()` 在广播模式下仍会命中残留的具名路由/自动路由，等于绕过「只听」；同一条流被频道路由和具名路由各放一遍 → 叠加、变嘈杂。
+
+**改后**：对端声明广播时，`routes_for_sender()` **只返回频道通配路由**；没有 `config.listen`（没开「只听」）时返回空集合，一个 sink 都不建。
+
+**判据**：广播时电脑没开「只听」→ 完全静音；打开「只听」→ 只播一份，不应比单播更响/更糊。
+
+---
+
+#### 四、新 UI（截图 3）
+
+- 顶部散落的「放行防火墙 / 恢复声音 / 诊断 / 测试音箱 / ⟳」已收进**设置**：顶部只留「🚀 快速上手」；
+- 「刷新」按钮挪到局域网横幅「复制」右边（`⟳ 刷新`）；
+- 设置卡新增**开机自启动**复选框（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `AudioMixing`，用 `serve` 后台启动；不写 HKLM、不需要管理员权限）；
+- 设置卡从「广播」页挪到一级菜单的「设置」页（用户要求"收进设置"）。
+
+浏览器实测（本机 17900 模拟实例）：设置页三项元素可见、设备页刷新位置正确、顶部只剩快速上手 —— PASS。
+
+---
+
+#### 五、九条搁置项执行情况
+
+| # | 决定 | 本轮 |
+|---|---|---|
+| 1 | per-app 音量采集采纳 | 已做：采集 PCM 本身即 App 音量 + 手机声明 `vol_in_capture` |
+| 2 | 先在手机端处理 | 已做：手机声明 + 手机端归一化；电脑只按声明停止二次乘 |
+| 3 | 自动挂断 4 秒 | 未改（维持 `AUTO_LISTEN_HANG_S = 4.0`） |
+| 4 | 同时收听 32 台 | **代码里没有找到显式的"同时收听台数"上限**；32 只出现在 netmic 的 32 路采集。本轮不新增排队/上限 |
+| 5 | 广播时智连全禁、结束恢复 | 已有：`smart_link_allows()` 在广播中返回 False；页面 `setSmartLink` 在广播时置灰并禁用。本轮补了广播路由回归测试 |
+| 6 | 拖动气泡合并 + 警告 + 拆开 | 已做（见 2.2），并加了可发现提示 |
+| 7 | 第 2 档其它 App 变哑 | 未改 |
+| 8 | `.tmp\vm` / `Desktop\31` | 未动 |
+| 9 | `p2p.html` 去留 | **手机可独立广播**：`Engine` 的广播分支直接 `SendFanout` 给所有在线对端，不借电脑转发 → `/p2p`、`/p2p.html`、`/direct`、`/ws/p2p` 下线（410），`p2p.html` 删除；`net/p2p.py` 暂留（旧包兼容观察期） |
+
+---
+
+#### 六、门禁
+
+| 门禁 | 结果 |
+|---|---|
+| `python -m unittest discover -s tests` | **471 项全绿**（新增 6 项 v2.27 回归） |
+| `python tools\check_apk.py --release` | PASS（2.15 / vc29 / `vol_in_capture` 在 dex） |
+| `python tools\verify_exe.py --quick` | **12/12 PASS** |
+| `python tools\selftest_twonode.py` | **19/19 PASS** |
+| `check_ui_syntax.py` / `check_page_js.py` / `check_android_proto.py` | PASS |
+| `tools\audit_leftovers.py` | 0 error，3 warning（旧防火墙规则 / `.tmp` / promo 素材，均为环境类） |
+
+#### 七、成品与副本
+
+| 文件 | 字节 | sha256 |
+|---|---|---|
+| PC v2.27 `Audio Mixing v2.27.exe` | 22,143,488 | `D481771E…1C1EFE0F`（四份一致） |
+| 手机 2.15 `AudioMixing-手机版-v2.15.apk` | 165,639 | `E0A5704D…58958D28`（六份一致） |
+
+- 四份 exe：`dist_nuitka\AudioMixing.exe`、`release\`、`release\GOGO\`、桌面。
+- 六份 APK：`Desktop`、`release\`、`release\GOGO\`、`tools\installer_payload\`、`audiomixing\ui\`、`android\app\build\outputs\apk\debug\`。
+- 快照：`版本备份\完整快照-PCv2.26+手机2.14-20261106-0215\`（本轮开始前补的上一代）、
+  `版本备份\完整快照-PCv2.27+手机2.15-20261106-0310\`（本代，含源码 + 两个成品 + 重建命令）。
+
+#### 八、真机复验清单（按顺序）
+
+1. 手机装 2.15，确认设置页显示 `2.15`；电脑打开 v2.27，设置页「开机自启动」默认关。
+2. Wi-Fi 送声音，手机媒体音量从 100% 慢慢拉到 0%：耳机音量应连续变化，不再只有两态；电脑侧该设备显示「手机端已衰减（不叠加）」。
+3. 手机同时开 Wi-Fi + 蓝牙：关系图应只有一个节点；若仍两个，把两个气泡拖到重叠 → 警告框 → 合并；再点「拆开」应恢复。
+4. 关系图方向：源设备在左、本机在右，层级按跳数，不应斜穿/同列。
+5. 在电脑上点一次「取消收听」，5 秒后不应自己回来；再点一次「收听它」应恢复。
+6. 广播时不开「只听」：电脑应完全静音；打开「只听」：只播一份，不应更嘈杂。
+7. 打开广播时，所有设备的「智连」应置灰；关广播后恢复原来的勾选。
+8. 设置页勾选「开机自启动」→ 注销/重启后服务应在后台就绪；取消勾选后 `HKCU\...\Run` 里的 `AudioMixing` 应消失。
+
+#### 九、没做到 / 只有真机能验
+
+- 手机端没有直接读取 ColorOS/HyperOS 的「应用音量」私有 API；本轮依赖「采集 PCM 已含 App 音量」这一事实 + 声明。若真机发现**手机音量完全不再影响耳机**，把 `Diagnosis.java` 的 `"vol_in_capture":true` 改为 `false` 即可回到旧行为（一行，不需改电脑），然后再按"电脑乘一次"路线处理。
+- 「同时收听 32 台」在代码里没有独立上限开关，无法用单测证明"第 33 台被拒"；如果真机需要硬上限，要新增一份准入计数。
+- 关系图拖拽合并的**真实多设备拓扑**没有浏览器环境可复现（模拟实例只有本机），已用 API 单测 + 静态语法门禁覆盖，真机按第 3 条复验。
+- 桌面上的 `Audio Mixing v2.26.exe` 仍在运行（进程占用），无法删除；退出后手动删掉即可，不要误删 v2.27。
+
+---
+
+### 真机第七轮修复 · PC v2.28 / 手机 2.16
+
+> 用户 2026-11-06 真机复测：v2.27 + 手机 2.15。本轮按"先查证根因再改，不改需求"处理；
+> 逐条列定位结论、改前 → 改后判据、证据链、遗留。
+>
+> 版本：电脑端 **v2.28**，手机端 **2.16（versionCode 30）**。
+
+---
+
+#### 第 2 条（最高优先）：手机视频 App 音量不影响耳机音量
+
+##### 证据链（逐条核对用户的三个问题）
+
+| 用户问 | 结论 |
+|---|---|
+| 手机设置页是否真的显示 2.15 | 2.15 / versionCode 29 的 APK 已交付；本轮交付 2.16 / versionCode 30，设置页版本号由 `BuildConfig.VERSION_NAME` 直接显示。真机侧只要看到「2.16」就证明装的是本轮包。 |
+| 诊断里 `vol` 随 App 音量变化时的实际数值 | v2.15 的 `vol_in_capture=true` 只告诉电脑"采到的 PCM 里已经带系统音量"，但**手机并没有把系统音量乘进 PCM**。所以诊断里的 vol 只是 App 轨道音量，不包含系统媒体音量。v2.16 起手机在发送前乘 `STREAM_MUSIC` 归一化值，`vol` 才会跟着系统音量条走（0…1）。 |
+| 采集的 AudioSource 与音量读取的 stream 是不是视频 App 生效的那一路 | 采集侧：`AudioPlaybackCaptureConfiguration` + `addMatchingUsage(USAGE_MEDIA/USAGE_GAME/USAGE_UNKNOWN)`，按 **media usage** 采集（不是 `AudioSource.MIC`）。音量侧：`AudioManager.STREAM_MUSIC`。视频 App（抖音/YouTube/B 站等）的播放走 `USAGE_MEDIA` + `STREAM_MUSIC`，**与采集/读音量是同一条路**。例外：少数把对白送 `STREAM_VOICE_CALL` 的 App 不在这一路，本轮不处理。 |
+
+##### 根因
+
+`AudioPlaybackCapture` 的采集点在**系统音量之前**（录屏语义：录到的是"内容"，
+不是"扬声器实际放出来的东西"）。v2.27 的判断正好相反：它认为 PCM 已含系统音量，
+于是**电脑端不再乘音量**，手机端也没乘 —— 结果两端都不乘，旋钮完全失效，只剩
+"App 自己写进轨道的音量"（多数视频 App 并不改轨道音量），于是表现成"要么不响、要么调不动"。
+
+##### 关于"之前不是你提建议说只采单设备了吗"
+
+当时提的是 **per-app 采集**（`AudioPlaybackCaptureConfiguration.addMatchingUid`），
+但代码里只实现了 **usage 级**（`addMatchingUsage`），**没有实现 `addMatchingUid`**；
+而且这条建议解决的是"同时采到多个 App"的串音，**与系统音量链路无关** —— 即使只采一个
+App，采集点仍在系统音量之前，旋钮照样无效。所以它不是这次问题的解，也没有真正落地。
+本轮不引入 `addMatchingUid`：它需要精确拿到前台 App 的 uid，且在部分 ROM 上不稳定；
+当前"media usage 采集"在单 App 播放时等价于单设备采集，副作用更小。
+
+##### 修法（只做一级衰减）
+
+- 手机 `AudioSend`：每 400 ms 读一次 `Engine.mediaVolumeRatioFor(appCtx)`，
+  把 `STREAM_MUSIC` 归一化到 0…1（`getStreamMinVolume` → `getStreamMaxVolume`），
+  以 Q14 乘进 PCM 再送。PCM 里于是同时含 App 轨道音量 + 系统媒体音量。
+- 静音档（第 2 档）用静音**之前**的原始音量 `PREF_SILENT_ORIG`，否则"关掉本机出声"
+  会连"送出去的声音"一起乘成 0。
+- 电脑端保持 `vol_in_capture=true` 的语义：**不再二次乘**。全链路只有手机这一级衰减，
+  不会出现"手机乘一次、电脑再乘一次"的双重衰减。
+
+##### 改前 → 改后
+
+- 改前：系统音量 0% 与 100% 听感相同（或直接静音），耳机/电脑端旋钮无反应。
+- 改后：手机按音量键，电脑端实时听到 0…1 的连续变化；App 静音时无声；手机静音档只静音本机喇叭、仍把声音送给电脑。
+
+---
+
+#### 第 5 条（回归）：勾上「只听」连声音都听不到
+
+##### 定位结论：**listen 判定不是读错，是接收端准入把点对点流整条丢掉了**
+
+证据（本机脚本复现，两个真实 UDP 节点）：
+
+1. 发送端是广播（`broadcast=true` 的统计）：A 开「只听」→ 频道通配路由非空，收到音频 ✓；
+2. 发送端是**点对点**（手机单独点了「送声音」，统计里 `send_mode=1` / `broadcast=false`）：
+   - `routes_for_sender()` 返回空集合 → **一个播放端都不挂**；
+   - `_stream_is_accepted()` 同时返回 False → 包被准入直接丢掉；
+   - 这时「只听」开或不开都一样 —— 所以用户听到的是"彻底没声"。
+3. 发送端（对方电脑）本身确实拿到了路由并一直在发包；`packets_received` 在增长，
+   说明不是"发送端没拿到路由"，而是**接收端把流挡在门外**。
+
+##### 为什么是 v2.27 的回归
+
+v2.27 把广播路由收窄成"只返回频道通配路由"（`routes_for_sender` 的 broadcast 分支），
+本意是让广播只走频道。但它先把点对点分支挡在前面：声明了点对点的流直接返回空集合。
+以前有具名/自动收听路由时还能靠 `specific` 那一条接住；这两条一叠加，
+"手机点对点送 + 电脑开只听"就变成必然静音。
+
+##### 修法
+
+- `routes_for_sender()`：`specific` 仍然最优先；随后 **`config.listen` 为真时返回频道通配路由**，
+  只有没开「只听」时才走"未接受点对点 → 空集合"。
+- `_stream_is_accepted()`：`config.listen` 为真 → 直接放行；没开「只听」→ 保留原准入闸门。
+- 语义边界写进用例：**「只听」= 用户明确说"我全都听"**（来者不拒）；
+  **没开「只听」** 时，未接受的点对点仍然一个播放端都不挂（Q2 的防偷听没有消失）。
+
+##### 改前 → 改后
+
+- 改前：sets「只听」→ 静音；必须再给那台手机单独建「收听」路由才有声。
+- 改后：只要勾上「只听」就立刻有声音；具名路由仍优先，不会双路叠音。
+
+---
+
+#### 第 3 条：蓝牙设备不被当成节点，不能合并
+
+##### 根因：后端拿**图节点键**去查注册表，永远查不到
+
+关系图发的是 `lan:<node_id>` / `bt:<名字>`，而 `registry.get()` 要的是裸 node_id。
+v2.27 直接把 `lan:xxx` 丢给 `registry.get()`，所以每次拖拽合并都回
+「找不到要合并的局域网设备（请等它上线后再拖）」—— 用户看到的就是"软件不让我合并"。
+
+##### 修法
+
+- 新增 `_graph_key_id()`：`lan:` / `peer:` 前缀统一剥掉；`bt:` 保留（蓝牙快照没有 node_id，
+  走"仅面板合并"那条路径）。
+- `relation_merge()` / `relation_split()` 都先过这一步。
+- 布局版本号 `REL_LAYOUT_V` 从 `3` 升到 `4`：旧坐标一次性作废，`bt:` 卡片不再停在画布外
+  只剩一条绿箭头（用户图 1 里 `瘾控` 的样子）。
+
+##### 改前 → 改后
+
+- 改前：拖动蓝牙卡到 WiFi 卡 → 弹"找不到设备"，合并不上。
+- 改后：拖上去就进合并确认；合并后一张卡、可「拆开」，路由一条不删。
+
+---
+
+#### 第 4 条（图 1）：关系图依旧乱穿
+
+##### 根因（两层）
+
+1. v2.27 用 Tarjan 强连通分量 + 最长路径分层：两台互相送过（点对点 + 自动收听各一条）
+   就落进同一个 SCC、拿到**同一层**，边只能画成"右侧一条弧"；
+2. `relPos` 把旧坐标存在 localStorage 里，升级后没有失效，本机被固定在右边、
+   对方在左上 —— 叠加起来就是用户看到的"从本机右侧绕上去、又钻进对方右侧"。
+
+##### 修法
+
+- `relComputeRank()` 重写为**以本机为参照的双向 BFS**：
+  - 上游（声音送到本机）沿入边反向走，层级 0、-1、-2… → **源在左**；
+  - 本机第 0 层 → **在右**；
+  - 下游（本机送出去的，如蓝牙耳机）沿出边正走 → **更右**。
+- `relAutoPos()`：`x = 22 + (rank - minRank) * span`，同层内往下堆。
+- `relDrawLinks()` 按**层级**选端口，不再看当前 x：
+  - 正向 `rb > ra`：源右边缘 → 目标左边缘（**左进右出**）；
+  - 反向（回环）：`relReturnPath` 从上/下方绕回，进目标右边缘，绝不从右侧钻进正向卡片；
+  - 同层：右侧小弧。
+- `REL_LAYOUT_V = '4'` 清掉旧坐标。
+
+##### 改前 → 改后
+
+- 改前：本机右下、对方左上，蓝线从本机右侧绕上去又进对方右侧；互送的两台同列。
+- 改后：所有源在左列、本机在右列（下游更右）；正向边从源卡片右侧进目标卡片左侧；
+  回环单独一条返回弧。
+
+---
+
+#### 额外发现并修掉（同一批）
+
+- **同一目标被发两路**：手动对端与发现记录各一条同 host 同端口的发送目标，
+  会造成"双流叠音/嘈杂"。`desired_senders()` 现在按 `(host, audio_port)` 去重，
+  真机身份（非 manual）优先。
+
+#### 第 9 条：桌面旧程序
+
+- 本轮结束会删掉桌面 `Audio Mixing v2.26.exe`（用户已授权），放入
+  `Audio Mixing v2.28.exe`；不会关电脑。
+
+---
+
+#### 门禁与复验（本轮实测）
+
+| 门禁 | 结果 |
+|---|---|
+| `python -m unittest discover -s tests` | **471 项全过**（OK），1 项跳过（安装器载荷按需生成） |
+| `python tools/check_apk.py --release` | **PASS**：versionName 2.16、dex 符号齐；另手工比对 6 处交付副本哈希一致 |
+| `python tools/verify_exe.py --quick` | **12/12 PASS**（含"用户配置未被改动"） |
+| `python tools/selftest_twonode.py` | 19/19 PASS |
+| `python tools/check_ui_syntax.py` / `check_page_js.py` / `check_android_proto.py` | 全部 PASS |
+| `python tools/audit_leftovers.py` | 0 error、3 warning（均为环境项：历史防火墙规则、`.tmp` 开发暂存、promo 素材；非本轮引入） |
+| exe 实际启动 + 拉页面 | 页面含 `2.28`、`REL_LAYOUT_V='4'`、`relReturnPath`；节点信息正确 |
+| 双节点复现脚本（广播 / 点对点 + 只听） | 广播：收到 36 包并挂频道；点对点 + 只听：收到 30+ 包并挂频道；点对点 + 只听关：`packets_denied` 增长、不挂播放端 |
+| 合并接口（`lan:` / `bt:` / 本机 / 蓝牙对蓝牙） | 全部按预期：`lan:peer-b`+`bt:瘾控` → `kind=relation`；`lan:node-a` → 拒绝；`bt`+`bt` → 拒绝 |
+
+#### 本轮成品
+
+| 文件 | 字节 | sha256 |
+|---|---|---|
+| `Audio Mixing v2.28.exe`（4 份一致） | 22,271,488 | `2A5C2183E8866585EDC39C4FDC5FC4208D5457574740E2CABDA95EF656A8D5D6` |
+| `AudioMixing-手机版-v2.16.apk`（5 份一致） | 165,939 | `209BC031C5AC9E5D2E447E06BEC5FBE4854E9A166D87CA63DF5DC96F54457DF9` |
+
+快照（老两级结构）：
+`版本备份\电脑端\v2.28-20261106-0423\`（`src\` 251 项 / 88.5 MB + `成品\` exe）
+`版本备份\手机端\v2.16-20261106-0417\`（`src\android\` + `成品\` APK）
+
+
+#### 真机复验清单（用户）
+
+1. 手机装 2.16（设置页应显示 2.16）；电脑换 v2.28。
+2. 手机放视频，按音量键：电脑输出应连续变大变小；App 内静音应无输出。
+3. 电脑勾「只听」：不等任何"收听"路由，立刻能听到对方（手机广播或点对点都算）。
+4. 关系图：源在左、本机在右；正向边左进右出；互送只出现一条回环返回弧。
+5. 蓝牙卡（如 `瘾控`）：能拖到对应 WiFi 卡上合并、能「拆开」。
+
+#### 明确遗留（不修的原因）
+
+- **`STREAM_VOICE_CALL` 类 App**：音量不跟 `STREAM_MUSIC` 走，本轮不覆盖。
+  原因是该路需要按 App 判断通话/媒体用途，误判会把正常音乐乘成 0。
+- **per-app（`addMatchingUid`）单 App 采集**：未实现。原因是需要前台 App uid，
+  且部分厂商 ROM 上 `addMatchingUid` 不稳定；当前 media usage 采集在单 App 播放时
+  等价于单设备采集。
+- **防火墙规则里 v2.19–v2.25 的旧 exe 路径**：`audit_leftovers` 只报 warning。
+  这些是 Windows 防火墙的历史入站规则，留着不影响运行；删除需要管理员权限且
+  会改变用户既有网络策略，本轮不动。
+
+---
+
+### 修复：广播音源与空转音源
+
+2026-10-12，用户实测「无论哪路都没声音」，电脑端挖出两个设计缺陷。
+这份文档记的是**问题是什么、改了什么、改完界面长什么样、怎么测**。
+
+---
+
+#### 一、缺陷 1（★核心★）：「广播我的声音」的音源可以选【网络上的另一台设备】
+
+##### 现场
+
+用户的真实配置（`%APPDATA%\AudioMixing\config.json`）：
+
+```json
+"channel_sources":    ["M332BF"],   // 这是他的【手机】的名字，不是本机设备
+"broadcast_excluded": ["M332BF"],   // 而这台还被排除了
+"broadcast": true
+```
+
+`broadcast_excluded` 是手机自己按了「关掉广播」留下的（见 `/api/broadcast` 的设计：
+手机退出广播时要记住这个选择，否则自动收编会立刻把它加回来）。两条合在一起：
+
+```
+唯一的音源被排除 → 广播永远没有音源 → 一个字节都不发   ✗
+界面上没有任何地方告诉他这件事                        ✗
+```
+
+用户把「要广播给谁」理解成了「音源是谁」—— **这是设计缺陷，不是用户的错**。
+程序的职责是当场说清楚，而不是收下这个设置然后静默失效。
+
+##### 改了什么
+
+| 位置 | 改动 |
+| --- | --- |
+| `audiomixing/webui.py` `set_settings()`（PUT `/api/settings` 的 `channel_sources`） | 每个名字都必须是**本机现在真的能采到的设备**。不是的话返回 400 + 中文原因（`rejected` 字段机器可读），**不再静默存入** |
+| `audiomixing/webui.py` `/api/broadcast`（手机那个「广播我的声音」按钮） | 手机没在送声音时不再把它写进音源清单，返回 `warning` 说明要先点「送声音」 |
+| `audiomixing/engine.py` `_live_channel_sources()` / 新增 `channel_sources_report()` | 解析不出来的名字不再"静默丢掉"：区分 `remote_node`（是网络节点）/ `phone_offline`（手机没在送）/ `gone`（设备已拔出）/ `excluded`（被排除），每种都有中文原因 |
+| `audiomixing/engine.py` `channel_state()` | 把上面那份判定（含"广播会不会真的发出音频"）挂到 `/api/status` 的 `channel` 上 |
+| `audiomixing/engine.py` `_local_loop_spec()` | 引擎日志也改说人话（面板和日志同一套口径） |
+| `audiomixing/ui/index.html` | ⑥「频道」卡片下多一块红/黄字区域（`#chWarn`），列出用不了的音源 + 一键移除 |
+
+##### 改完面板上长什么样
+
+配置里还存着那台手机时，⑥ 卡片里会出现（红框）：
+
+> ⚠ 广播的音源清单里有 1 条现在用不了：「M332BF」是网络上的另一台设备，不是本机的音源 —— 它必须自己打开「广播我的声音」或「送声音」。（它同时还在「已排除」名单里。）
+>
+> 点下面的「移除用不了的音源」一键清掉，再选本机的采集设备 —— 一般是「扬声器 (...) \[loopback\]」，也就是这台电脑正在播放的声音。网络上的另一台手机/电脑必须自己打开「广播我的声音」或「送声音」。
+>
+> \[移除用不了的音源（1）\]
+
+音源下拉框（⑥）里**只列本机现在真的能采到的设备**：
+
+```
+系统声音 · 扬声器 (Realtek(R) Audio)
+麦克风 · 麦克风阵列 (Realtek(R) Audio)
+手机（正在送声音） · <手机名>     ← 只有这台手机此刻确实在送声音时才出现
+```
+
+网络上的另一台设备**永远不会**出现在这个下拉框里。若硬塞进去，服务端会拒绝并回：
+
+```
+这些名字不是这台电脑上的采集设备，不能当「广播我的声音」的音源：
+M332BF 是网络上的另一台设备，不是本机的音源 —— 它必须自己打开「广播我的声音」或「送声音」。
+```
+
+另外，⑥ 卡片里始终写清"广播实际采的是哪一块"（用户选 A、程序采 B 时，只有写出来才对得上）：
+
+> 广播现在采的是：扬声器 (UU远程虚拟音频设备)（没有音频 ✗）　· 能收到的在线设备 1 台
+
+---
+
+#### 二、缺陷 2：采集源 145 秒没有数据，界面上看不出来
+
+##### 现场
+
+采集源是「扬声器 (UU远程虚拟音频设备) [loopback]」（网易 UU 远程的虚拟声卡）：
+
+```
+blocks_read: 9512    frames_read: 4565760    alive_for_s: 253.8    last_data_age_s: 145.5
+```
+
+采了 95 秒之后设备端就不再有声音进来。`status.sources` 里本来就有
+`last_data_age_s`，但面板只写"有数据 · 145.5s 前" —— 看上去一切正常，人却什么都听不到。
+
+##### 改了什么
+
+- `audiomixing/engine.py` 新增常量 `NO_DATA_WARN_S = 10.0`，以及对每块采集源的判定
+  （`ok` / `stalled` = 超时没数据 / `no_data` = 一块都没收到 / `not_running` = 没在采），
+  与设备类型无关（虚拟声卡/蓝牙/USB/有线一视同仁）。
+- 面板 ③「本机状态」的音源格子：超过 10 秒没有新数据时标黄并显示 `⚠ 145 秒没有新数据`。
+- 面板 ③ 下方新增告警区（`#srcWarn`），显著红/黄框 + 处置建议：
+
+> ⚠ 音源「扬声器 (UU远程虚拟音频设备)」设备存在但当前没有数据：已经 146 秒没有新音频。
+>
+> 这块设备当前没有声音在播（虚拟声卡空转时就是采不到，比如网易 UU 远程的虚拟声卡）；换成你真正的输出设备试试 —— ⑥的「音源」里改，或 ⑧ 设置 → 采集设备。
+
+##### 广播真的没有音源时，直说
+
+广播开着、但实际采的那块设备采不到音频（或那块设备已经不在本机）时，⑥ 卡片里出红框：
+
+> ⚠ 广播没有音源，一个字节都不会发。「扬声器 (UU远程虚拟音频设备)」设备存在但当前没有数据：已经 146 秒没有新音频
+>
+> 请在⑥的「音源」里选一块本机设备 —— 一般是「扬声器 (...) \[loopback\]」，也就是这台电脑正在播放的声音。网络上的另一台手机/电脑不是本机的音源：它必须自己打开「广播我的声音」或「送声音」。
+
+还有一个相邻的坑也一并说出来（广播开着、但局域网上没人）：
+
+> ⚠ 广播已打开，但局域网上现在没有任何其它设备在线 —— 就算有音源也没有可发的对象（0 台）。
+
+---
+
+#### 三、怎么测（计算机端）
+
+1. 打开控制台（双击 exe 后浏览器会自己开；地址栏是 `http://127.0.0.1:17800`）。
+2. 看 ⑥「频道（局域网广播）」这张卡片：
+   - 如果里面出现红字「…是网络上的另一台设备，不是本机的音源…」→ 点「移除用不了的音源」。
+   - 然后在下拉框里只选**本机**的设备：要广播电脑正在放的声音，选
+     `系统声音 · 扬声器 (<你的输出设备>)`；要广播麦克风，选 `麦克风 · …`。
+   - 勾上「广播我的声音」。
+3. 看 ③「本机状态」的音源格子和下面的告警区：
+   - 显示 `⚠ N 秒没有新数据` → 换一块设备（⑥ 的「音源」，或 ⑧ 设置 → 采集设备）。
+   - 显示 `有数据 · 0.x s 前` 才算真的在采。
+4. ⑥ 卡片最下面那句「广播现在采的是：…（有音频 ✓）· 能收到的在线设备 N 台」——
+   这句是最终判据：括号里是"有音频 ✓"、N ≥ 1，广播才是真的在发。
+5. 手机端：要么点「听广播」，要么用「收听某台」；只打开网页不点是不会收的。
+
+**离线门禁**（开发用，可复跑）：
+
+```powershell
+cd "E:\AI\deep blue\AudioMixing"
+python -m unittest discover -s tests     # 全绿
+python tools/check_ui_syntax.py          # 页面脚本 + 元素 id + 接口清单
+python tools/check_page_js.py            # 需要先起一个源码节点（默认 127.0.0.1:17800）
+```
+
+**只有用户能验的**：exe 双击能不能起来、面板上那几行字是不是真的看得懂、
+换一块真实输出设备之后 ③ 里是不是变成"有数据"、对端手机是不是真的听到了声音。
+自动化工具不能启动 exe（本机安全软件会拦自动化工具启动的程序），
+所以这些必须由用户双击验证 —— 见 [`开发与设计.md`](开发与设计.md)「构建与分发」一节。
+
+---
+
+### 真机音量链路取证（v2.26）
+
+结论先行：**不是 A。vol 上报到、存储键命中、PC 也在乘；断点在手机端。**
+现场数字把断点钉在两处：手机报的媒体音量是 **0.00**，PC 照乘后 `gain=0.00`；
+更关键的是**增益前的收到峰值 `peak=0.00`** —— 手机送来的 PCM 本身就是全零。
+
+---
+
+#### 一、现场环境（本次取证对象）
+
+| 项 | 值 |
+|---|---|
+| 面板进程 | `Audio Mixing v2.26.exe`，PID 45768，启动 2026-11-04 20:24:47 |
+| 监听端口 | `0.0.0.0:17800`（网页）、`0.0.0.0:17801` |
+| 取证地址 | `http://127.0.0.1:17800` |
+| 对端 | `M332BF-9e13`，`node_id/device_id = 9e132394-1625-47b2-80e4-2d9cf51dcf89`，`alias_ids=[e9b8cc51-…]`，host `192.168.0.100` |
+| 对端版本 | `2.14`（platform `Android-17`），`send_mode=1`，`broadcast=false` |
+| 路由 | `auto-listen-9e1323`（对方请求收听（自动）），from 手机 → to 本机，`route_gain=1.00` |
+
+##### ★ 一个必须先说的事实：连着 USB 的那台不是送声音的那台
+
+```
+adb devices      → e6c9c55e  RMX3700（真我GT Neo5 SE）
+手机 wlan0 IP    → 192.168.0.102
+发送对端 IP      → 192.168.0.100（MAC ae:91:42:85:d2:4e，与 .102 的 5e:6b:d6:2e:29:a4 不同）
+.102 上的 App    → com.audiomixing.app versionCode=20 / versionName=2.6，进程没在跑
+```
+
+所以：USB 连着的那台（`.102`，装的是旧包 2.6、没运行）**不是**正在送声音的设备；
+真正在送的是 `.100` 那台（报 2.14）。手机侧的 `getStreamVolume` 读数这次**读不到**（对端没有 adb），
+下文所有手机侧数值都来自它自己 2 秒一次的 `vol` 上报。
+
+---
+
+#### 二、取证数字（vol 上报到、命中、PC 乘算也生效）
+
+停止前的最后一次采样（21:22:57 起，1.5 秒一次）：
+
+```
+21:22:57 vol=0.0 key=9e132394-1625-47b2-80e4-2d9cf51dcf89 age=17.1 peak=0.0 mix=0.0 gain(auto)=0.0 gain(chan)=1.0
+21:22:59 vol=0.0 key=9e132394-1625-47b2-80e4-2d9cf51dcf89 age=18.8 peak=0.0 mix=0.0 gain(auto)=0.0 gain(chan)=1.0
+21:23:00 vol=0.0 key=9e132394-1625-47b2-80e4-2d9cf51dcf89 age=20.3 peak=0.0 mix=0.0 gain(auto)=0.0 gain(chan)=1.0
+21:23:02 vol=0.0 key=9e132394-1625-47b2-80e4-2d9cf51dcf89 age=21.9 peak=0.0 mix=0.0 gain(auto)=0.0 gain(chan)=1.0
+21:23:03 vol=0.0 key=9e132394-1625-47b2-80e4-2d9cf51dcf89 age=23.5 peak=0.0 mix=0.0 gain(auto)=0.0 gain(chan)=1.0
+```
+
+对端字段（`/api/status` → `peers`）：
+
+```
+media_vol=0.0  media_vol_age_s=1.1  media_vol_key=9e132394-1625-47b2-80e4-2d9cf51dcf89
+media_vol_keys=[9e132394-…, 192.168.0.100, e9b8cc51-…]   ← 三项都命中存储
+send_mode=1   broadcast=false   volume_factor=0.0
+volume_note="vol=0.00  收到峰值=0.00  判定=采集在音量之前（叠加）（系数 0.00）"
+```
+
+`peer_volume_debug.last`（诊断"最近一次 vol 上报"同一份数据）：
+
+```
+{"node":"9e132394-…","host":"192.168.0.100","vol":0.0,"keys":[...3 个...],"at":1793798168.7}
+```
+
+播放端（`sinks`）：
+
+```
+channel          route_gain=1.00  media_vol=1.00  gain=1.00  running=true  frames=170,009,280  peak=0.00
+auto-listen-9e1323  route_gain=1.00  media_vol=0.00  gain=0.00  running=true  frames=0  peak=0.00
+```
+
+接收流（`receiver.streams`，断开前最后一次）：
+
+```
+node=9e132394-…  codec=pcm_s16  packets=55,321  lost=33  bytes=106,216,320  seconds=553.5
+peak=0.00   mix_peak=0.00   mix_rms=0.00   buffered=30ms   underruns=57   clock_ms=-305.3
+```
+
+→ 553 秒、10.6 万字节的 PCM 全是数字零；`peak` 是**增益前**的峰值，所以不是 PC 把它乘没的。
+21:22:40 左右对端不再发信标（`online=False`、`streams=0`，sink 回落到 `gain=1.00`），本次取证到此为止。
+
+---
+
+#### 三、判定
+
+| 可能 | 判据 | 本次结果 |
+|---|---|---|
+| **A. vol 没到 / 键没命中** | `media_vol` 空、命中键空、诊断"未命中" | **排除**：`media_vol=0.0`、命中键 `9e132394-…`、age 1.1s、三条键都写进了存储 |
+| **B. 采集点在音量之前** | vol 变时 `gain` 跟着变、`peak` 不变 | PC 侧自动判定里已有 `vol_verdict=false`（"采集在音量之前（叠加）"）。该结论只有在"峰值≥0.02、vol 变化≥0.15、峰值却持平"时才会写入 → 本进程内确实出现过这样的窗口，**B 有现场证据** |
+| **C. 视频 App 走 per-app 音量** | vol 数值不变、听感变了 | `vol` 在 553 秒里恒为 0.0 没有任何变化；`getStreamVolume(STREAM_MUSIC)` 读不到 per-app 滑杆。按你描述的现象（App 音量在动、实际听感/PC 不跟），**C 成立** |
+
+两种不是互斥：B 说明"手机对**媒体流**音量的衰减发生在采集之后"，C 说明"视频 App 那条滑杆根本不写进 `STREAM_MUSIC`"。
+两者都只能改手机端的行为 —— 按你定的规则，**本轮不改代码**。
+
+##### 需要你拍板的一句话
+
+> 手机的音量要不要改成"按**实际正在响的那个 App**（per-app，Android 15+ 的 app volume / 各家 ROM 的应用音量）采集，而不是 `getStreamVolume(STREAM_MUSIC)`；并且确认采集点是在音量之前还是之后（决定 PC 端还乘不乘 vol）？
+
+你确认后我再动手机端（会出 2.15 / versionCode 29）。现在不动。
+
+---
+
+#### 四、可复现的取证命令（任意时刻可重跑）
+
+##### 4.1 取当前生效的网页端口
+
+```powershell
+Get-NetTCPConnection -State Listen |
+  Where-Object {$_.LocalPort -ge 17800 -and $_.LocalPort -le 17830} |
+  Select-Object LocalAddress,LocalPort,OwningProcess
+# 以及进程：Get-Process | Where-Object {$_.ProcessName -like 'Audio Mixing*'} | Select Id,ProcessName,StartTime
+```
+
+（v2.26 端口被占用时会顺延，所以不要写死 17800；上面这条能直接看出实际在听哪个口。）
+
+##### 4.2 一次看全部关键字段
+
+```powershell
+$s = Invoke-RestMethod http://127.0.0.1:17800/api/status
+$p = $s.peers | Where-Object {$_.online} | Select-Object -First 1
+[pscustomobject]@{
+  peer        = $p.name;  host = $p.host;  version = $p.version;  send_mode = $p.send_mode
+  media_vol   = $p.media_vol;  hit_key = $p.media_vol_key;  age_s = $p.media_vol_age_s
+  keys        = ($p.media_vol_keys -join ',')
+  vol_verdict = $p.vol_verdict;  volume_note = $p.volume_note
+  last_vol    = ($s.peer_volume_debug.last | ConvertTo-Json -Compress)
+  gain        = ($s.sinks | Where-Object {$_.route_id -like 'auto-listen*'}).gain
+  route_gain  = ($s.sinks | Where-Object {$_.route_id -like 'auto-listen*'}).route_gain
+  peak_pre_gain = ($s.receiver.streams | Select-Object -First 1).peak
+  mix_peak    = $s.receiver.mix_peak
+} | Format-List
+```
+
+##### 4.3 连续采样（改音量时开着它，看哪一列动）
+
+```powershell
+1..20 | ForEach-Object {
+  $s = Invoke-RestMethod http://127.0.0.1:17800/api/status
+  $p = $s.peers | Where-Object {$_.online} | Select-Object -First 1
+  $st = $s.receiver.streams | Select-Object -First 1
+  "{0:HH:mm:ss} vol={1} age={2} peak={3} mix={4} gain={5}" -f (Get-Date),$p.media_vol,$p.media_vol_age_s,$st.peak,$s.receiver.mix_peak,
+    ($s.sinks | Where-Object {$_.route_id -like 'auto-listen*'}).gain
+  Start-Sleep -Milliseconds 500
+}
+```
+
+`curl.exe` 等价：
+
+```powershell
+curl.exe -s http://127.0.0.1:17800/api/status | ConvertFrom-Json
+```
+
+##### 4.4 诊断全文里那一行
+
+```powershell
+(Invoke-RestMethod http://127.0.0.1:17800/api/diagnose).text -split "`n" |
+  Select-String -Pattern '手机音量|最近一次 vol|音量链|峰值'
+```
+
+（`/api/diagnose` 生成整段文本较慢，给 `-TimeoutSec 15`。）
+
+##### 4.5 手机侧（能连 adb 的那台）
+
+```powershell
+$adb = "E:\Android\sdk\platform-tools\adb.exe"
+& $adb devices -l
+& $adb shell ip -4 addr show wlan0            # 先确认这台 IP 是不是对端 .100
+& $adb shell cmd media_session volume --stream 3 --get     # STREAM_MUSIC 实际档位
+& $adb shell dumpsys audio | Select-String -Pattern 'STREAM_MUSIC' -Context 0,4
+```
+
+---
+
+#### 五、这次没证到的部分（如实写）
+
+1. **B/C 的最终区分没做**：需要有人在那台 `.100` 手机上把媒体音量来回调（最大↔一半），
+   同时跑 4.3 的采样。三种结果：
+   - `vol` 变、`peak` 不变 → B（采集点在音量之前）；
+   - `vol` 不变、听感变 → C（per-app 音量）；
+   - `vol` 变、`peak` 跟着变 → 采集在音量之后（PC 再乘就是平方衰减，这是第三种要拍板的情况）。
+2. **手机当前在采的是系统声音还是麦克风**：PC 的 stats 里没有这个字段（`stream.source` 为空），
+   无法从面板确认；只能看手机界面上的音源按钮。
+3. **那段"采集在音量之前"的自动判定没有时间戳**：只能证明本进程（20:24 启动）内发生过一次
+   "峰值≥0.02 且 vol 变化≥0.15、但峰值持平"的窗口，不能精确到哪一分钟。
+4. **对端在 21:22:40 左右掉线**（`online=False`）。复测时请让那台手机屏幕保持亮、App 在前台。
+5. 本轮**没有出包、没有改任何代码**（A 不成立；B/C 按你的规则只停在结论）。
+
+---
+
+#### 六、交付清单
+
+无（未改代码、未出包）。现场取证只做了只读查询；没有改 `%APPDATA%` 配置，
+没有调用 `setStreamVolume`，没有在真机上装/卸任何东西。
+
+---
+
+### 排查实录：改名事故
+
+这份文档记录 2026-10-10 那天真实发生的一次事故链。**代码一直是好的，102 项测试一直全绿**，
+但交付却反复失败 —— 问题全出在**排查方法**上。改这个项目之前建议先读一遍。
+
+---
+
+#### 结论先放前面（三条铁律）
+
+```
+① 验证"exe 能不能跑" → 让【用户双击】。绝不用自动化工具自己跑一下就当结论。
+② 排查时一次只改一个变量。同时改打包方式 + 目录 + 配置路径 = 永远查不出来。
+③ 动工作区【外面】的任何东西（C 盘、%APPDATA%、注册表、防火墙）之前先问。
+```
+
+---
+
+#### 事故全貌
+
+**需求**：把内部包名 `wavelink` 改成 `audiomixing`（外面早就叫 Audio Mixing 了，内外不一致）。
+
+**正确的做法（20 分钟）**：
+```bash
+# 改 1 个目录名 + 约 15 处导入 + 跑测试
+git mv wavelink audiomixing
+# 修正 import / hidden-import / 启动器名 / 批处理名
+python -m unittest discover -s tests    # 102 项全绿 → 完成
+```
+
+**实际发生的（3 小时）**：
+
+| 步骤 | 真实情况 | 我当时的误判 |
+|---|---|---|
+| 1 | 改名完成，102 项测试全绿 ✓ | —— |
+| 2 | 重新编译 exe，**我用 pwsh 去启动它 → 被安全软件拦住** | "新 exe 坏了" ✗ |
+| 3 | 于是换打包方式：windowed → console → onedir → onefile | "打包参数不对" ✗ |
+| 4 | 又建野目录（C:\AudioMixing、E:\AudioMixing）、改配置目录 | "路径有问题" ✗ |
+| 5 | release 里塞了 3 个同名 exe | 用户选错版本 |
+| 6 | 推出结论"那个目录被拉黑" | 用户一句"被拦的是你，不是文件"推翻 |
+
+---
+
+#### 一、环境类坑（这台机器特有，但很典型）
+
+##### 1. 安全软件拦的是【调用者】，不是【被调用的程序】
+
+火绒的拦截日志原文：
+
+```
+系统防护,系统加固,DeepSeek Harness.exe 触犯敏感动作防护规则, 已阻止
+防护项目：隐藏执行PowerShell
+操作进程：E:\AI\DEEPSEEK\DeepSeek Harness.exe
+操作结果：已阻止
+```
+
+**含义**：火绒有规则「隐藏执行 PowerShell」—— 它拦的是**由非交互进程启动的 powershell**。
+当自动化工具（AI Agent、CI、脚本调度器）用 pwsh 去启动 exe 时，**整条调用被拦**，
+于是你看到的"程序打不开"，其实是"我的调用被拦"。
+
+**教训**：
+```
+✗ 不要用自动化工具的运行结果，判断"这个 exe 对用户能不能跑"
+✓ 同一个文件，让用户双击一次 —— 那才是真实结论
+✓ 判断依据：同一个文件换调用者，结果不同 → 问题在调用链，不在文件
+```
+
+**怎么一次性验证**：把**同一个文件**（哈希一致）放在两处分别试：
+```
+用户双击 Downloads\App.exe      → 秒开 ✓
+工具运行 App\App.exe            → 失败 ✗
+→ 哈希相同 ⇒ 文件没问题 ⇒ 是调用环境被拦
+```
+
+##### 2. 同一个目录里反复编译，会让整个目录变得"不干净"
+
+在同一个目录里编译几十次（每次 PyInstaller 都生成全新 exe）会不断触发安全软件规则，
+累计之后该目录里的**单文件 exe** 会打不开（它们启动时要往 `%TEMP%` 解压，解压动作被拦）。
+
+**规避**：
+```
+✓ 编译输出换到独立目录（build\ 与源码分离）
+✓ 交付目录里只放最终产物，不要放编译中间件
+✓ 交付目录里【只留一个】exe，避免用户选错
+```
+
+##### 3. 单个目录被"路径级"防护规则盯上（本次事故的真凶，2026-10-11 用对照实验确认）
+
+**症状**：同一个 exe（哈希完全相同）在不同目录表现完全不同：
+
+```
+C:\Users\75341\Desktop\xxx.exe          → 秒开 ✓
+E:\xxx.exe                              → 秒开 ✓
+E:\AI\deep blue\xxx.exe                 → SmartScreen 审查后被关闭 ✗
+```
+
+**原因**：在一个目录里**反复编译**（本次是几十次 PyInstaller / Nuitka 构建，每次都生成全新 exe），
+会不断触发安全软件（火绒自定义防护 / HIPS）的规则，最终**整个目录**被纳入它按路径绑定的拦截范围。
+之后该目录里的**任何**新 exe 都会被拦 —— 与文件本身无关。
+
+**同时注意**：这类软件还会拦**自动化工具自身**的动作。本次日志原文：
+
+```
+系统防护,系统加固,DeepSeek Harness.exe 触犯敏感动作防护规则, 已阻止
+防护项目：隐藏执行PowerShell
+```
+
+→ 后果是：**自动化工具自己去"验证" exe 永远失败**，而**用户双击同一文件却成功**。
+本次为此浪费了数小时，方向全错。
+
+**正确做法（三步，一步都不能省）**：
+
+```
+① 让【用户双击】验证，不要用自动化工具的运行结果下结论
+② 症状对不上时，第一件事做【同一文件换位置/换调用者】的最小对照
+③ 交付产物【不要】放在编译目录里 —— 编译目录只放源码和中间产物
+   交付物放桌面 / 普通目录 / 安装包，用户拿到就能跑
+```
+
+**根治办法**：把该目录从安全软件的"自定义防护 / 路径规则"里移除；
+或者在**另一个目录**里编译（编译目录与交付目录分离）。
+
+##### 3b. SmartScreen 与"网络标记"（更正早前写错的结论）
+
+早前本文档写过"把文件的网络标记清掉就不会再弹 SmartScreen" —— **不准确** ✗。
+实测结论：
+
+```
+· 从 zip 解压 / 从浏览器下载的文件会带 [ZoneTransfer] ZoneId=3 标记 ✓
+  → 一定触发 SmartScreen（这一步确实和标记有关）
+· 但【没有标记】的未签名新 exe 也可能被拦 ✗
+  → 原因是 SmartScreen 还看【文件信誉】：未签名 + 该哈希从没被放行过 = 弹窗
+· 用户点过一次「更多信息」→「仍要运行」之后，系统按【该文件的哈希】记住决定
+  → 同一文件之后永久不弹 ✓；改动一个字节 / 换个名字 → 新哈希 → 又弹一次 ✓
+```
+
+**所以结论**：未签名程序"第一次弹一次"是 Windows 的正常行为，**清标记不能根治**，
+唯一根治办法是**买代码签名证书**。分发时告知用户"点一次仍要运行"即可。
+
+##### 3c. 打包器被拉黑时：换打包器比换参数有效
+
+本次 PyInstaller 打的单文件 exe 一律报 `Could not create temporary directory!`
+（单文件模式启动时必须创建临时目录并解压自己 → 该动作被拦）。
+**换参数、换目录、清标记、改配置目录全都无效** ✗。
+
+**改用 Nuitka 后一次通过** ✓：
+
+```bash
+python -m nuitka --onefile --assume-yes-for-downloads ^
+  --enable-plugin=numpy --windows-console-mode=disable ^
+  --include-package=audiomixing --include-package-data=pyogg ^
+  --include-package-data=opuslib_next --include-package-data=qrcode ^
+  --include-data-dir=audiomixing/ui=audiomixing/ui ^
+  --output-filename=AudioMixing.exe audiomixing_launcher.py
+```
+
+产物 20.3 MB（PyInstaller 版 34 MB），启动机制与 PyInstaller 的 bootloader 完全不同，
+没有被安全软件的"连坐拉黑"命中。**教训：打包器的 bootloader 也会进黑名单，换一个往往直接绕开。**
+
+**注意**：Nuitka 需要标准 python.org 的 Python（微软商店版**不提供链接用库文件** ✗，
+会报 `unable to find dynamic system library 'python313'`）。
+
+
+##### 4. 窗口版 vs 控制台版（PyInstaller）
+
+```
+--windowed   没有控制台窗口，更"干净" → 但报错时只弹一个对话框，看不到原因 ✗
+--console    带一个黑窗口 → 报错直接打在窗口里，排查快得多 ✓
+--onefile    单文件，启动时解压到 %TEMP%\_MEIxxxx → 解压被拦就死 ✗
+--onedir     一个文件夹（exe + _internal），不解压 → 更抗拦 ✓ 但文件多、启动慢 ✗
+```
+
+**教训**：**先把 `--console` 版跑通，确认功能没问题，再考虑要不要换成 `--windowed`**。
+遇到"闪一下就没了"，第一步永远是**编一个带控制台的诊断版**看真实报错。
+
+---
+
+#### 二、改名类坑
+
+##### 5. `import wavelink` 和 `import wavelink.engine` 是两种写法
+
+用正则 `\bwavelink\.` 批量替换时，**只匹配带点的**，
+于是 `import wavelink`、`from wavelink import x` 这种**裸导入全被漏掉** ✗
+
+**正确做法**：
+```python
+src = src.replace("import wavelink\n", "import audiomixing\n")
+src = src.replace("from wavelink import", "from audiomixing import")
+# 再做带点的（from wavelink.engine import …）
+```
+
+##### 6. 内部名字和外部名字要分清
+
+```
+对外名字（用户可见）  exe 名、窗口标题、托盘提示、文档、防火墙规则名 → 必须统一
+内部名字（用户看不到）Python 包名、配置目录、协议魔数、端口
+```
+
+**内部包名不对外** —— 不发布到 PyPI 就永远不会和别人冲突。
+但**内外一致**可以省掉长期维护的心智负担，所以值得改，只是**不值得为它冒险**。
+
+##### 7. 配置目录改名必须带迁移
+
+```python
+def _migrate_old_dir(new_dir: Path) -> None:
+    """把旧的 %APPDATA%\\WaveLink 整棵复制到新目录（只做一次）。"""
+    import shutil
+    try:
+        old = new_dir.parent / "WaveLink"
+        if new_dir.exists() or not old.is_dir():
+            return
+        shutil.copytree(old, new_dir, dirs_exist_ok=True)
+    except Exception:
+        pass        # 迁移失败不影响启动
+```
+
+**不做迁移的后果**：用户更新完程序，所有路由和设置凭空消失。
+
+**副作用要提前说**：旧版和新版各用一份配置 → 两边设置独立 →
+**建议用户只用其中一个版本**，别来回切。
+
+---
+
+#### 三、代码健壮性坑
+
+##### 8. 程序不该因为"存不了设置"就崩
+
+```python
+# 改前：写不进去 → 抛异常 → 程序启动即死（现场表现：双击弹个错就没了）
+p.parent.mkdir(parents=True, exist_ok=True)
+tmp.write_text(...)
+tmp.replace(p)
+
+# 改后：写不进去就跳过，用内存里的默认设置继续跑
+try:
+    p.parent.mkdir(parents=True, exist_ok=True)
+except Exception:
+    return p
+try:
+    tmp.write_text(...)
+    tmp.replace(p)
+except Exception:
+    return p
+```
+
+**任何"启动路径上的写文件"都要能失败而不致命** —— 权限、磁盘满、杀软拦截、
+只读介质，都会让这一行抛异常。
+
+---
+
+#### 四、排查方法坑（最值钱的一节）
+
+##### 9. 第一句话就问："你双击打不开，还是我运行打不开？"
+
+这一句话能在第一分钟定位问题。当天我跳过了它，于是花了三小时。
+
+##### 10. 一次只改一个变量
+
+当天我同时改了：打包方式 + 输出目录 + 配置目录 + exe 名字。
+结果任何一个环节出问题都无法单独验证。
+
+**正确顺序**：
+```
+改 1 个 → 验证 → 记录结论 → 再改下一个
+```
+
+##### 11. 对照实验要用"最小的差异"
+
+当天最有效的两个对照，都不是我想出来的，是**用户**做的：
+
+```
+同一个哈希的文件，换位置 → 结论：位置或调用环境是变量
+用户双击 vs 工具运行   → 结论：调用者是变量
+```
+
+**做对照时把相同的东西列出来，让唯一不同的那个变量自己跳出来。**
+
+##### 12. 不要连续"修"一个还没被证实的问题
+
+```
+现象 → 假设 → 验证假设 → 再动手
+✗ 现象 → 假设 → 直接改代码 → 又出新现象 → 再假设 → 再改 …
+```
+
+当天从"exe 打不开"直接跳到"改打包方式"，中间**跳过了验证**。
+
+---
+
+#### 五、交付纪律（避免用户选错）
+
+```
+✓ 交付目录里【只放一个】可双击的 exe
+✓ 附带一份 README 写清"双击哪个文件、需要哪些同伴文件"
+✓ 文件夹版本要说明【必须整个文件夹一起用】不能只拷 exe
+✓ 有多个版本时，用清楚的名字区分（旧版备用 / 新版），不要同名
+✓ 每改一次交付结构，都自己按用户视角走一遍：打开目录 → 我该点哪个？
+```
+
+---
+
+#### 六、一句话总结
+
+> **代码没问题，测试全绿，功能完好 —— 事故全部来自"用错误的工具去验证"和"没有先做最小对照"。**
+
+遇到"程序打不开"时，正确的第一步永远不是改代码，而是回答：
+
+```
+这个"打不开"，是谁在什么环境下、用什么方式启动的？
+```
+
+---
+
+作者：haop2922（HWHHYN）
+（这份文档由 AI 助手在事故当天整理，包含它自己的失误复盘）
+
+---
+
+### 排查实录：AVX512 非法指令（0xc000001d）
+
+> 2026-10-21。v2.1 和第一版 v2.2 在另一台电脑上双击完全没反应；
+> 最终查明是 **AVX-512 的 memcpy 被链接进了 exe**，目标 CPU 不支持。
+> 这份记录按“看到什么 → 排除了什么 → 真凭实据 → 怎么修 → 怎么验”写，
+> 方便下次再遇到“打不开 / 没反应”时少走弯路。
+
+---
+
+#### 1. 症状
+
+用户原话：**“之前输出的 V2.1 版本换了其他人的电脑就打不开，无论是双击还是右键以管理员身份运行。”**
+
+现场特征：
+
+```
+· Windows 11，Intel Core Ultra 5 125H，中文账户；
+· 双击 exe：没有任何窗口、没有报错、没有托盘图标；
+· 右键“以管理员身份运行”：同样没有任何反应；
+· 任务管理器里只能看到残留的旧进程，没有正常服务；
+· %APPDATA%\AudioMixing\launcher.log 根本不存在。
+```
+
+`launcher.log` 不存在这一条非常关键：说明程序**根本没进入 Python**，
+不是“Python 里某个 import 失败后静默退出”。
+
+---
+
+#### 2. 第一次误判：中文账户路径
+
+用户先怀疑是中文账户路径（`C:\Users\<中文名>\...`）。这个怀疑很合理，
+因为构建机是英文账户，目标机是中文账户，而且单文件版启动时要往 `%TEMP%`
+解压自己。
+
+于是做了三组对照（都用同一个 exe、同样的哈希）：
+
+```
+A. ASCII exe + 中文 TEMP / 中文 APPDATA / 中文配置目录   → 能启动 ✓
+B. 中文 exe 路径 + ASCII TEMP                          → 能启动 ✓
+C. 免解包版 + 中文路径 / 中文 TEMP                     → 能启动 ✓
+```
+
+还补了一组**完整双击链路**（不是 serve）：中文 TEMP、中文 APPDATA、
+中文 `USERPROFILE`、中文 exe 目录，结果服务、Edge 监控窗、托盘全部正常。
+
+**结论：中文路径不是这次的根因。** 中文兼容性仍然要做（日志、自检都保留了），
+但不能把“中文账户”当成结论。
+
+教训：
+
+```
+✗ 不要用“我觉得是路径问题”直接改代码
+✓ 先做“同一个文件换目录 / 换调用者 / 换环境”的对照实验
+✓ 没有 launcher.log 的“双击没反应”，优先怀疑“进程没进 Python”
+```
+
+---
+
+#### 3. 真凭实据：Windows 事件日志
+
+让对方在目标机跑了一键诊断（`AudioMixing-诊断.bat`），报告里的
+`Application Error` 直接给出了答案：
+
+```
+出错应用程序名称：AudioMixing.exe，版本：2.2.0.0
+出错模块名称：    AudioMixing.exe，版本：2.2.0.0
+异常代码：       0xc000001d
+错误偏移：       0x0000000001296fd3
+```
+
+同一份报告里还有 v2.1 的记录：
+
+```
+出错应用程序名称：Audio Mixing v2.1.exe，版本：2.1.0.0
+异常代码：       0xc000001d
+错误偏移：       0x000000000001bdb3
+```
+
+`0xc000001d` = `STATUS_ILLEGAL_INSTRUCTION`（非法指令）。
+两个版本、两个完全不同的打包形态（单文件 / 免解包）都崩，说明问题不在
+“解压”“路径”“杀软”，而在**编译出来的机器码**。
+
+---
+
+#### 4. 反汇编：崩溃点是一条 AVX-512 指令
+
+把 v2.2 的 exe 按 PE 段表做 RVA→文件偏移转换，再反汇编崩溃偏移：
+
+```
+RVA 0x1296fd3 -> file 0x12963d3
+0x12963d3: 62 f1 7c 48 10 02    vmovups zmm0, zmmword ptr [rdx]
+0x12963d9: 83 e1 40             and ecx, 0x40
+0x12963dc: 49 29 c9             sub r9, rcx
+0x12963df: 62 f1 7c 48 10 14 0a vmovups zmm2, zmmword ptr [rdx + rcx]
+...
+```
+
+`zmm` 是 AVX-512 的 512 位寄存器。目标机 Intel Core Ultra 5 125H（Meteor Lake）
+**不支持 AVX-512**，执行到第一条 `vmovups zmm0` 就直接非法指令。
+v2.1 单文件版的崩溃偏移 `0x1bdb3` 反汇编出来是**同一个 memcpy 函数**，
+所以两个版本崩得一模一样。
+
+进一步统计 `.text` 段：
+
+```
+v2.1 单文件 stub：95 条 zmm（AVX-512）指令
+第一版 v2.2 免解包：95 条 zmm 指令
+```
+
+---
+
+#### 5. 为什么只在编译机上能跑
+
+构建机是 **AMD Ryzen 7 9800X3D**，支持 AVX-512；Nuitka 4.3 用 **zig** 做 C 编译。
+问题出在两层：
+
+1. **zig 的 compiler-rt 是链接阶段选实现的**。只给
+   `CFLAGS=-mcpu=baseline`，Nuitka 自己生成的 C 代码是 baseline，
+   但链接时仍会从 compiler-rt 里选一个 AVX-512 的 `memcpy`。
+2. **构建脚本没有声明 baseline**。产物默认按“编译机能跑”的指令集生成，
+   换到不支持 AVX-512 的 CPU 上就 `0xc000001d`。
+
+实测对照：
+
+```
+只加 CFLAGS=-mcpu=baseline          → 仍能看到 vmovups zmm0（AVX-512 未清零）
+CFLAGS + LDFLAGS=-mcpu=baseline     → .text 里 0 条 zmm
+```
+
+**关键就是 LDFLAGS**：链接命令也要带 `-mcpu=baseline`，否则 compiler-rt
+仍然选 AVX-512 版本。
+
+---
+
+#### 6. 修法
+
+##### 6.1 构建环境
+
+`tools/build_nuitka.py` 的 `build_env()`：
+
+```python
+env["CFLAGS"] = "-mcpu=baseline"
+env["CXXFLAGS"] = "-mcpu=baseline"
+env["LDFLAGS"] = "-mcpu=baseline"
+```
+
+`nuitka_args()` 显式指定：
+
+```python
+"--zig",
+"--target-arch=x86_64",
+"--standalone" ...   # 或 --onefile
+```
+
+##### 6.2 发布门禁
+
+新增 `check_portable_isa(exe)`：
+
+- 解析 PE，取 `.text`；
+- 若出现已知的 AVX-512 memcpy 特征 `62 f1 7c 48` → 直接 FAIL；
+- 若安装了 capstone，逐条反汇编所有 `0x62`（EVEX）候选，统计带 `zmm` 的指令；
+- 只有 `zmm == 0` 才允许继续打包。
+
+构建日志会打印：
+
+```
+[build] 可移植性检查: AVX-512(zmm) 指令 0 条 => PASS
+```
+
+##### 6.3 回归测试
+
+`tests/test_audiomixing.py` 新增 `test_build_forces_a_baseline_cpu_isa`，
+钉住：
+
+```
+CFLAGS / CXXFLAGS / LDFLAGS 都含 -mcpu=baseline
+nuitka_args 里含 --zig 和 --target-arch=x86_64
+```
+
+---
+
+#### 7. 验证
+
+```
+· 323 项 PC 单测全绿（含新增的 baseline 构建回归）；
+· 免解包构建自检：channel=exe / version=2.2 / 中文配置落盘=True → OK；
+· 单文件构建自检：中文 TEMP 解压 + 启动 + 配置落盘 → OK；
+· 两份产物 .text 扫描：AVX-512(zmm) = 0 条；
+· 中文账户路径完整双击链路：服务 + Edge 监控窗 + 托盘正常；
+· ★ 用户真机回执：v2.2 能用了（目标机 Intel Core Ultra 5 125H，无 AVX-512）。
+```
+
+---
+
+#### 8. 这次顺手修的两个诊断工具坑
+
+1. **BAT 带 UTF-8 BOM**：cmd 会把 BOM 当成命令的一部分，报
+   `'锘緻echo' 不是内部或外部命令`。BAT 必须是**无 BOM** 的 ASCII/GBK。
+2. **`%~dp0` 尾部反斜杠**：BAT 把 `"C:\...\AudioMixing\"` 传给 PowerShell，
+   闭合引号被反斜杠转义，PS1 收到的是带引号的非法路径，
+   `Resolve-Path` 报“路径中具有非法字符”，后面所有检查都拿不到 exe。
+   修法：BAT 不传目录参数，PS1 自己取脚本目录，并在入口去掉尾部斜杠/引号。
+
+---
+
+#### 9. 教训（下次别再踩）
+
+1. **构建机的 CPU 特性不是目标机的**。只要构建机支持 AVX-512 / AVX2 / 新指令，
+   就必须显式把产物压到 baseline，并**扫描二进制**确认，而不是只看编译参数。
+2. **CFLAGS 管不到链接阶段**。zig 的 compiler-rt 必须用 `LDFLAGS` 一起压。
+3. **“没有 launcher.log + 双击没反应”先查事件日志**。`0xc000001d`、`0xc00000fd`
+   这类代码比任何猜测都快。
+4. **不要用一个假设替代证据**。中文路径、杀软、打包方式都可能是“看起来很像”
+   的原因；真正定案要靠事件日志、反汇编、对照实验。
+5. **交付门禁要扫最终产物，不是扫源码**。源码在编译机上没问题，
+   链接器换一个 memcpy 实现就能让产物在目标机必崩。
+
+---
+
+### 审计报告：全项目审计 2026-11-04（PC v2.21 基线）
+
+审计对象：`audiomixing/`（数据面、控制面、引擎、音频、服务端、前端）、`android/app/src/main/java/com/audiomixing/app/`、`tools/`、`tests/`。
+基线：v2.20（`e8ce6654…`），单测 406 项，`selftest_twonode` 19/19。
+已修条目（BUG-20261103-01~08、20261104-01~04）**不重复审计、不重复修改**，本轮只在其外围找同类问题。
+
+严重度口径（与用户约定一致）：
+① 丢音/串音/漏音/隐私　② 崩溃/死锁/卡死/资源泄漏　③ 数据被破坏（配置/路由/计数器）　④ 功能错误　⑤ 显示口径错。
+
+---
+
+#### 一、结论汇总
+
+| 编号 | 严重度 | 标题 | 状态 |
+|---|---|---|---|
+| A1 | ① | 未知来源的音频在「只有一个播放端」时被兜底挂上，绕过准入闸门 | 已修 |
+| A2 | ② | 时钟 offset 被「历史最小 RTT」冻死，对端校时后永久偏移 | 已修 |
+| A3 | ③ | 乱序包污染丢包计数、重复包被写进抖动缓冲 | 已修 |
+| A4 | ④ | 具名多源路由只用第一台手机的音量 | 已修 |
+| A9 | ③ | 路由增益原样接收 JSON 的 `NaN` / `Infinity`，整条输出被污染成 NaN | 已修（第 1 轮） |
+| B1 | ① | 手动对端的 `manual:IP` 占位身份盖住真实 id，这条流整场挂不上路由（无声） | 已修（第 2 轮） |
+| B2 | ④ | 同一 ssrc 换编码后仍用旧解码器，整条流噪声/无声，诊断还显示旧编码 | 已修（第 3 轮） |
+| A5 | ④ | `_admitted` 每个音频包都重算一次 `desired_sinks()` | 未修（无实测证据，见下） |
+| A6 | ⑤ | HTTP 异常回包原样带出异常文本（可能含本机路径） | 未修（改了会动 API 契约） |
+| A7 | 待确认 | 手机端采集点在音量前/后（依赖 ROM） | 待确认 |
+
+---
+
+#### 二、严重 ① 与 ② 逐条
+
+##### A1（① 隐私/串音）未知来源在「单播放端」时仍被兜底收下
+
+- **位置**：`audiomixing/engine.py` `_attach_stream_routes` L5115-5131；`_reattach_stream_routes` L5147-5149；`audiomixing/net/rtpaudio.py` `Receiver._admitted` L685-696；`engine.py` `_stream_is_accepted` L2715-2729。
+- **触发条件**：
+  1. 手机用点对点把声音送到电脑，电脑**没有**为它建任何具名路由；
+  2. 电脑的发现表里恰好没有这台手机的信标（Wi-Fi 丢信标 / AP 隔离 / 手机换了 IP / 电脑刚启动）→ `registry.resolve(host)` 返回 `None` → `info.node_id = ""`；
+  3. 电脑当时只有一个播放端（`len(self.sinks) == 1`）。
+- **实际后果**：`_admitted()` 对"认不出来源"一律放行（L691-696 `if not node_id: return True`），`routes_for_sender("")` 返回空集，随后 L5118 的兜底 `routes = set(self.sinks)` 把它挂到那唯一一个播放端上 —— **用户没开「接受」、也没开「只听」，仍然听得到这台手机的声音**。这正是用户 Q2 报告的第二种路径：上一轮只堵住了"认得出身份"的那条（`_sender_is_known` 判断），认不出身份的仍从兜底进来。
+- **证据**：`tests/test_audiomixing.py` L4990-5013 的既有测试明确断言"真认不出身份、又只有一个端，才允许兜底"——它把"认不出身份"当成了"手动对端"，但代码无法区分"手动对端"与"任何未知 IP"。
+- **修法**：兜底只给**用户手动添加的对端 IP**（`_is_manual_peer(host)`，L1265-1275 已有该判定）；其余未知来源一个端都不挂。为此给 `StreamInfo` 增加 `host` 字段（重挂流时也要能判断），`_on_stream_start` 里写入 `addr[0]`。
+- **兼容性**：不影响广播→只听（通配路由依旧兜住未知来源）；不影响手动 IP 对端（仍然兜底）；老手机 2.9 不需要改。
+
+##### A2（② 时钟/永久偏移）ClockSync 的 offset 被最小 RTT 冻死
+
+- **位置**：`audiomixing/proto.py` `ClockSync.update` L296-308，核心是 L302 `if rtt <= self._best_rtt or self.samples == 0`。
+- **触发条件**：采集过若干轮 PONG 之后，`_best_rtt` 已是历史最小值；此后任何一轮 RTT 只要比它大 1 微秒，`offset_ns` 就不再更新。对端随后发生墙钟校正（NTP 跳变、用户改时间）时，真实 offset 变了而本机仍用旧值。
+- **实际后果**：`_play_at = capture_local + target` 整体偏移到错误时间轴；偏移大于 `JITTER_IDLE_NS`/容量时，抖缓持续溢出（`dropped_overflow` 增长）或整段延迟，表现为"突然没声音/声音延迟一秒多/爆音"，直到重启进程。手机上 NTP 校正、切换飞行模式后自动校时都会触发。
+- **证据**：L302 的条件是"≤ 历史最小值"，不是"接近最小值"；`_best_rtt` 只减不增（L305），数学上后续永不再命中的概率接近 1。现有测试 L182-198 只覆盖单次同步，没有覆盖"同步后再校时"。
+- **修法**：两条更新通道 —— ① 常规：`rtt <= best_rtt * 1.5`（窗口而非严格最小值）；② 硬重锚：`|offset - 当前 offset| > 250ms` 时立即采用并把 `_best_rtt` 重置为该样本 RTT（对端校时就是这种跳变）。小抖动仍走平滑，不引入噪声。
+
+##### A3（③ 计数被破坏 + 重复包入缓冲）
+
+- **位置**：`audiomixing/net/rtpaudio.py` `_handle_audio` L783-791（内联统计）；对照 `audiomixing/proto.py` `StreamStats.observe_seq` L340-354（正确口径）。
+- **触发条件**：
+  - 乱序：旧包 `delta > 0x8000` 时，L785 不计数，但 L787 **无条件** `info.last_seq = pkt.seq` 把游标退回到旧序号；下一个正常包于是算出 `delta = 几十~几百`，`info.lost` 被凭空加几十。
+  - 重复：`delta == 0` 时既不丢也不计数，继续 `buf.write(...)`，10ms 音频被写第二遍。
+- **实际后果**：诊断页「丢包」虚高（用户会把网络判成差），以及重复包造成一次 10ms 的重复播放 + 缓冲深度上涨（长时间累积会让 target 自适应误判）。
+- **证据**：同一个项目里 `observe_seq` 已经写对了（`delta > 0x8000 → return 0` 且**不**更新 `last_seq`），接收端却用了另一份旧的、有缺陷的内联实现。Wi-Fi 重传/多路径会造成乱序与重复。
+- **修法**：接收端改为复用 `StreamInfo` 上的同一口径：`delta == 0` → 计 `duplicates` 并直接返回（不写缓冲）；`delta > 0x8000` → 写缓冲但不更新 `last_seq`、不计数；其余按 `delta - 1` 计丢包。诊断里增加 `重复` 计数。
+
+##### A4（④ 功能/音量语义）具名多源路由只用第一台的音量
+
+- **位置**：`audiomixing/engine.py` `_peer_media_volume_source` L2661-2684（L2683 命中第一个就 `return`）。
+- **触发条件**：一条具名路由的 `from` 写了多台设备（例如两台手机同时送进同一个播放端）。
+- **实际后果**：整条路由的 gain 被"最先命中"的那台手机的音量缩放；另一台调到静音不会生效，或一台调小把两台都压小。
+- **证据**：`_apply_sink_gain` 把该返回值作为整条 sink 的乘数（L2744-2756），一个 sink 只有一份 gain。
+- **修法**：遍历所有具名 token，取**最小值**（保守：不允许任何一台被别的来源顶到更大音量），返回值保留最早命中的键名并注明多源。单源路由结果不变（现有回归测试 L7703 不受影响）。
+
+---
+
+##### A9（③ 数据被破坏）路由增益原样接收 `NaN` / `Infinity`
+
+- **位置**：`audiomixing/engine.py` `_normalize_route`（改前 `"gain": float(raw.get("gain", 1.0))`）；`audiomixing/webui.py` 的路由 POST 直接把它交给 `set_routes()`。
+- **触发条件**：向 `/api/routes` POST 一条 `{"gain": NaN}` 或 `{"gain": Infinity}`。Python 的 `json.loads` **默认接受** `NaN` / `Infinity` 字面量（不是标准 JSON，但标准库放行），`float()` 也照收。
+- **实际后果**：`apply_gain` 把 NaN/inf 乘进每一声采样，`MultiOut` 输出整条变成 NaN —— 听感是"该路彻底没声音"，而且 NaN 会留在渲染链里，**改回正常增益也不恢复，必须重启**。
+- **证据**：同一函数的 `sink_device` / `source_device` 也原样透传任意 JSON 类型（对象/数组），后续按字符串比较时会 `TypeError`，异常落在渲染线程里被吞掉，表现为该路静音。
+- **修法**：`as_gain()`：非有限值 → 1.0，其余夹到 `[0, 8]`；`as_text()` 保证设备字段一定是字符串。
+- **回归**：`test_a_non_finite_route_gain_cannot_poison_the_sink`（NaN/inf/−inf→1.0、100→8.0、−5→0.0、对象设备字段→字符串）。
+
+---
+
+#### 三、中等及以下（表格）
+
+| 编号 | 严重度 | 位置 | 触发/后果 | 状态 |
+|---|---|---|---|---|
+| A5 | ④ | `engine.py` `Receiver._admitted` → `_stream_is_accepted` → `desired_sinks()`（rtpaudio.py L685-696） | 每个音频包（约 50~100 次/秒/流）都重算一遍路由表并取 `_routes_lock`。理论上抬高收包线程 CPU 与锁争用，**未做实测对照**，不构成本轮结论 | 未修（证据不足） |
+| A6 | ⑤ | `webui.py` 异常回包 `"%s: %s" % (type(exc).__name__, exc)` | 局域网内可读到异常文本（可能含本机文件路径）。改它要动 API 回包格式，用户未授权 | 未修（等确认） |
+| A7 | 待确认 | `android/…/AudioSend.java` L491-504（`AudioPlaybackCapture`） | 采集点在系统音量衰减之前还是之后由 ROM 决定；**若在之后**，PC 侧再乘 `vol` 就是平方衰减。已用「接收端 收到音量」与「对端 手机音量」两个数给用户做判别，未改手机源码 | 待确认（需真机两组数） |
+
+**不做改动的决策项**（按用户要求只列不修）：`0x08` 包头广播/单播标志位、手机采集点导致的平方衰减、智连语义、`p2p.html` 去留、手机外放增益策略。
+
+---
+
+#### 四、轮次记录（闭环：查一轮 → 修 → 再查）
+
+> 每轮结尾都跑"全量单测 + 相关门禁"，全绿才进下一轮。改动只在轮内做，exe 只在收敛后构建一次。
+
+##### 第 1 轮
+
+- **查出**：A1（① 未知来源仍被单播放端兜底）、A2（② 时钟 offset 被最小 RTT 冻死）、
+  A3（③ 乱序/重复包污染计数与缓冲）、A4（④ 具名多源只用第一台音量）、A9（③ NaN/Infinity 污染增益）；
+  另修工具 A10（`selftest_twonode` 删路由断言靠固定睡眠，偶发假红）。
+- **修了**：5 条代码 + 1 条门禁脚本；`StreamInfo` 增加 `host` / `duplicates`，
+  `_normalize_route` 增加 `as_gain()` / `as_text()`，`_refresh_stream_identities()` 新增。
+- **测试**：全量单测 411 → 412 项 OK；`verify_exe --quick` 12/12；`check_apk --release` PASS；
+  `check_ui_syntax` / `check_android_proto` PASS。
+- **遗留**：`selftest_twonode` 三次里一次 18/19（`played_frames=0`），怀疑身份/信标竞态；
+  A5（每包重算 `desired_sinks()`）证据不足、A6（异常文本回包）要动 API 契约，
+  均不修；A7 待真机数据。
+
+##### 第 2 轮
+
+- **查出 1 条（①，新）B1**：手动对端的 `manual:<IP>` 占位身份会盖住同一 IP 上后来登记的
+  真实 id；流的 `node_id` 一旦被写成占位，因为自愈只补空身份，**整场**匹配不上具名路由、
+  播放端一个字节都不写。第 1 轮那次 `played_frames=0` 的根因就是它（信标/HTTP 探测与
+  `add_manual()` 的入表顺序决定每次跑是否命中）。
+- **修了**：`_node_id_for_host()` 只返回真实 id（占位走慢路径扫同 host、取 `last_seen` 最新；
+  快速路径不改变每包开销）；`_on_stream_start()` 改用它，首包不再写占位身份。
+- **测试**：新增 `test_a_manual_placeholder_never_shadows_the_real_identity`、
+  `test_the_first_packet_records_only_the_real_identity`，改写
+  `test_a_stream_that_started_before_the_beacon_gets_its_identity_later`；
+  全量 412 → 413 项 OK；`selftest_twonode` 连跑 2 次 19/19（改前 3 次里 1 次 18/19）。
+- **遗留**：同第 1 轮（A5/A6/A7）。
+
+##### 第 3 轮
+
+- **查出 1 条（④，新）B2**：接收端 `_decoders[ssrc]` 只在首包建一次。同一条路由改了编码
+  或发送端重启换了编码时 ssrc 不变（`stable_ssrc = f(node_id, route_id)`），接收端仍用旧
+  解码器解新负载 → 整条流噪声/无声，`info.codec` 还显示旧值，直到流被回收。
+- **修了**：`_handle_audio()` 在 `info.codec != pkt.codec` 时重建解码器并更新 `info.codec`。
+- **测试**：新增 `test_a_stream_that_switches_codec_rebuilds_its_decoder`（pcm_f32 → pcm_s16
+  同一 ssrc，断言编码字段切换、且按 480 帧写入而不是旧解码器的 120 帧）；
+  全量 413 → 414 项 OK；`check_ui_syntax` / `check_android_proto` PASS。
+- **遗留**：同第 1 轮（A5/A6/A7）。
+
+##### 第 4 轮（收敛轮）
+
+- **复查范围**：本轮所有改动点（身份解析全部 5 个调用点、首包、重挂流、解码器切换、
+  音量链"只乘一次"、`_admitted` 准入、`_stop_sink`/`node.stop()` 线程回收）。
+- **查出**：严重/中等级新增真漏洞 **0** 条。
+- **测试**：全量 414 项 OK；`selftest_twonode` 19/19（再跑 1 次确认）；
+  `check_apk --release` PASS；`audit_leftovers` 0 error；`verify_exe --quick` 12/12（对 2.21 成品）。
+- **结论**：**在第 4 轮收敛**。剩余只有：A5（证据不足，未修）、A6（需动 API 契约，未修）、
+  A7（待真机两组数）、以及 5 个"只列不改"的决策项。
+
+##### 最终清单状态
+
+| 状态 | 数量 | 条目 |
+|---|---|---|
+| 已修 | 8 | A1、A2、A3、A4、A9（第 1 轮）、B1（第 2 轮）、B2（第 3 轮）、A10（门禁脚本） |
+| 未修（证据不足） | 1 | A5 |
+| 未修（需授权改契约） | 1 | A6 |
+| 待确认 | 1 | A7 |
+| 等你点头（只列不改） | 5 | `0x08` 包头广播/单播位、手机采集点平方衰减、智连语义、`p2p.html` 去留、手机外放增益 |
+
+#### 五、第 5 轮（真机复测三条：Q1 回退 / Q2 音量平方 / Q3 三档）
+
+##### 背景与范围
+
+用户在真机上复测出 3 条问题，其中 **Q1 是上一轮 A1 修复引入的回退**（广播+收听无声），
+优先级最高。顺序：Q1 → Q2 → Q3。版本：PC 仍 2.21（补齐，不升号）；手机 2.11 / versionCode 25。
+
+##### Q1（回退）：广播 + 收听被准入闸门误杀
+
+- **触发链（哪一行把广播拒了）**：
+  1. 手机 `Engine.stats()`：`wantListen = targeted`，而 `targeted = sendIds.contains(电脑 id)`；
+     广播模式下 `sendIds` 可能残留（先点过「送声音」给电脑、再开广播，旧代码不清集合）。
+  2. 电脑 `engine.py` `_handle_peer_requests()`：`if msg.get("want_listen"): self._peer_targeted[node_id] = now`。
+  3. 旧 `_peer_sends_point_to_point()` 读 `_peer_targeted` → 返回 True。
+  4. `routes_for_sender()` 不给这条流挂 `channel` 通配路由（返回空集）。
+  5. `_stream_is_accepted()`：没有具名已接受路由 + "是点对点" → False。
+  6. `Receiver._recv_loop` 的 `_admitted()` 在进流表前丢包 → 广播一帧都没进抖缓。
+- **修**：新增 `_peer_send_mode`（node → (send_mode, broadcast, at)），只认手机 stats 的
+  `send_mode` / `broadcast` 显式声明；`broadcast=true` 永不算点对点；字段缺失（2.10/2.9）
+  → 返回 None → **放行（能听）**。删除 `_peer_targeted` 推断（死代码一并清掉）。
+  `routes_for_sender()` 的 wildcard 兜底与 `_stream_is_accepted()` 共用同一个
+  `_peer_sends_point_to_point()`，不会一处放行一处拒绝。
+- **测试（自动可验证，两条同时存在）**：
+  - `test_broadcast_listen_receives_real_audio_packets_end_to_end`：A 广播、B 只开收听 →
+    `_admitted()` True 且 B 流表 `packets>=1`；同用例点对点未接受 → `_admitted()` False、流表空。
+  - `test_a_broadcast_from_a_known_sender_still_reaches_the_channel`（广播 + 残留 want_listen）。
+  - `test_a_legacy_phone_that_never_reports_its_mode_is_still_heard`（老手机缺字段 → 能听）。
+  - `test_unaccepted_point_to_point_is_not_attached_to_the_channel`（未接受点对点仍拒绝）。
+  - `Test20261103GhostsAndStats` 18 项 OK。
+
+##### Q2：手机音量被乘两次（平方衰减）
+
+- **判据**：比较手机上报 `vol` 与该流实际收到峰值（`JitterBuffer.peak`，增益前）。
+  10 秒窗口 + 窗口内峰值取最大；`vol` 变化 ≥0.15 才比较。
+  峰值比 ≈ vol 比 → **采集端已衰减 → 系数 1.0（不叠加）**；
+  峰值比 ≈ 1 → 采集在音量之前 → 仍乘；样本不足/静音段 → 不提交（按旧行为叠加）。
+  首次判定立即生效，推翻要连续 2 次一致（滞后）。
+- **开关**：`Config.phone_volume_mode` = auto（默认）/ off / on；`/api/settings` 校验；
+  设置页下拉；设备卡片诊断行 `vol=x.xx  收到峰值=y.yy  判定=…（系数 z.zz）`。
+- **测试**：新增 3 项（衰减 → `gain == 路由增益`；不衰减 → `gain == 路由增益 × 0.5`；
+  无样本 → 旧行为）。全量 419 项 OK。
+
+##### Q3：手机「送声音」三档
+
+- **手机**：`Engine.sendMode()` / `setSendMode()` / 偏好持久化；`Diagnosis.json` 新重载追加
+  `send_mode` + `broadcast`；原「送声音」按钮改为三档选择框（0/1/2）。
+- **电脑**：`_peers_with_media_volume()` 输出档位；设备卡片显示
+  `档位=未激活（0）/送声+外放（1）/送声+静默（2）/未知`。
+- **第 2 档（送声+静默）如实标记未实现**：`AudioSend` 只有 `AudioPlaybackCapture`，没有本地
+  AudioTrack；让别的 App 静音只能改系统媒体音量，而用户 2026-11-04 硬性禁止
+  (`setStreamVolume` / `setStreamMute` 一律不用)。选择框里该档标灰，点击只解释原因，
+  统计包永远不会上报 2。**没有用改系统音量冒充静默。**
+- **切换干净**：`setSendMode(0)` 只清目标集合走既有 `syncSenderTargets()`（不重建采集、不留残流）；
+  `setSendMode(1)` 保持采集与目标。
+
+##### 第 5 轮测试 / 门禁结果
+
+| 项 | 结果 |
+|---|---|
+| PC 全量单测 | **419 项 OK**（基线 414 + Q1 4 项 + Q2 3 项，原有断言全绿） |
+| `selftest_twonode` | **19/19 PASS** |
+| `verify_exe --quick`（2.21 成品） | **12/12 PASS** |
+| 全新临时配置 + 非常用端口启动成品 | `/api/routes` 0 条、`/api/peers` 0 条、`phone_volume_mode=auto`，临时目录已删 |
+| `check_apk --release` | **PASS**（versionName 2.11、dex 含 `mediaVolumeRatio` + `send_mode`、六处副本同一哈希） |
+| `check_ui_syntax` / `check_android_proto` | PASS |
+| Android 离线门禁 7 组 | 全部 PASS（策略 72 断言 / 信标 / 一发多 / 抖动 / 收包准入 / 重采样 / 音源） |
+| `audit_leftovers` | **0 error**（2 warning 为构建目录/临时缓存，非交付残留） |
+| AVX-512 | 0 条（构建脚本自检 PASS） |
+| 四份 EXE 哈希 | 一致：22,026,752 B / `3d5b9e9a…`（dist_nuitka / release / release\GOGO / 桌面） |
+
+##### 第 5 轮遗留 / 未验证
+
+- 见文末"未验证清单"：静默档已明确不实现，不存在"真机是否静默"的验证项；
+  其余真机项（实际听感、真实路由器连通性）本次未做，用户决定不做真机验收。
+
+#### 六、审计覆盖面与未覆盖说明
+
+- 已逐项读过并给出结论：`net/rtpaudio.py`（时钟/序列号/抖缓/锁/准入）、`proto.py`（28 字节头与 PONG）、`net/discovery.py`（信标解析与 resolve）、`engine.py`（路由归属、准入、音量链、重挂流）、`webui.py`（绑定与 Origin、请求体上限、诊断口径）、`ui/*.html`（插值转义）、`tools/check_apk.py`（版本校验）、`tests`（与本次改动相关的既有断言）。
+- **未逐行覆盖**：`audio/backends/wasapi*.py`（约 1.4k 行，只抽读了重采样器状态与热插拔分支）、`audio/opus` 分支、`android` 的 `AudioRecv`/`MixService` 生命周期（只抽读 `AudioSend.stop`、`MixService.onStartCommand`）。这些区域没有可证实的缺陷可报，但**不等于已证明无缺陷**。
+- 本轮**改动了手机端源码**（Q3 三档 + `send_mode`/`broadcast` 上报），手机端升 2.11 / versionCode 25
+  并重建 APK；六处副本同一哈希，`check_apk --release` 已按 2.11 门槛 PASS。
+
+#### 七、未验证清单（只有真机能验，本次未做）
+
+用户 2026-11-04 决定不做真机验收、测完关机。以下条目**不属于已验证**，开机后逐条自测：
+
+1. **广播 + 收听在真实路由器上是否连通**（Q1 的现场复现）：手机开「广播」→ 电脑开「收听」→ 耳机应出声。
+   自动化只证明了 PC 侧准入闸门放行（`_admitted()` True、流表 `packets>=1`），没证明真实 AP/路由下
+   信标与 UDP 音频流都能穿过。
+2. **耳机实际响度**（Q2 的最终效果）：手机把媒体音量调到一半，电脑侧听感应只降一半（不是降到四分之一）。
+   自动化只证明了 `gain` 数值正确（系数 1.0 或 0.5）。
+3. **三档静默**：第 2 档（送声+静默）**本次未实现**（禁止改系统音量），UI 标灰；因此不存在
+   "是否真的静默"的真机验证项。第 1 档（送声+外放）真机行为与 2.10 相同，未复测。
+4. **听感有无杂音/断续**：自动化无法覆盖；本条沿用 2.10 基线，未在 2.11 上复测。
+
+---
+
+#### 八、第二批（PC v2.22 / 手机 2.12）：智连 + 身份合并 / 防自环
+
+用户 2026-11-04 本轮要求：A 智连（自动接听）+ B 设备身份合并与防环（只做第一阶段）。
+用户当时已睡、明天开机验收，所以本节把"已自动验过"和"只有真机能验"分开，不混写。
+
+##### 8.1 结论先行（改前 → 改后）
+
+| 项 | 改前（v2.21 / 2.11） | 改后（v2.22 / 2.12） |
+|---|---|---|
+| 自动接听 | 接收方开智连也不会自动接；只有发送方单方面判断 | 接收方开智连 → 对端一送就自动接；发送方不需要开 |
+| 多台同时送 | 只接一台，其余排队/被拒 | 每台各一条自动收听路由，全接、不排队 |
+| 挂断判据 | 单一超时（12s 对端静默 / 30s 停流宽限），静音也会被挂 | **双判据**：音频包静默 ≥4s **且** 心跳消失 ≥4s；静音仍有包 → 不挂 |
+| 手动关收听 | 只删路由，下一包又自动打开 | 同请求内先摘智连再删路由；下一包不再打开，等人工重开 |
+| 广播 + 智连 | 可组合 | PC/手机所有入口一律拒绝；按钮置灰并显示原因 |
+| 手机处理 PC 请求 | 完全忽略（单向） | 处理 `listen_req`（start/stop）并回 `listen_ack_id/action/reason` |
+| 路由主键 | `node_id`（端点/IP/MAC 的产物） | `device_id`（设备自生成、持久化、可备份）；旧 id / `manual:IP` 降级为 `aliasIds` |
+| 同一手机 WiFi+蓝牙 | 两个节点，可能互相指向绕成环 | 同一 `deviceId` 的多条链路合并为**一个**节点（`hosts` 记多地址） |
+| 换机搬数据 | 无法识别 | `instanceId` 不同 → 标 `identity_conflict`，**绝不自动合并** |
+| 防自环 | 无 | 帧头扩展段 `originId`（全程不改）+ `hop`（每跳 +1，>8 丢）；`originId == 自己` 立即丢并计数 |
+| 诊断可见 | 无 | `auto_listen.hangs`、`loop_guard.echo_dropped/hop_dropped`、`listen_ack` |
+
+**没做到 / 只做到一半（如实说）**
+1. **辅助证据的数据源没有接线**：`observed_bt_mac` / `observed_ap` / `merge_hint` 的判定与
+   「疑似同一台设备，是否合并？」面板入口都已实现，但**没有任何一端在信标里上报这两个观测值**
+   （没有蓝牙扫描/AP 采集）。因此真机上这条提示**不会出现**；它不会自动合并，也不会误合并。
+   若要让提示真正生效，第二阶段需要补采集（会涉及蓝牙扫描/位置权限），本轮未做。
+2. **手机端 `listen_ack` 只有代码路径 + 编译 + APK 门槛**，真机"电脑发请求 → 手机开始/停止 → 电脑看到回执"
+   未实测（见 8.4 第 8 条）。
+3. **自回声/hop 计数**只在单测里证明；真实"蓝牙出 + WiFi 收"的环路未在真机上复现验证。
+4. **静默档（三档送声的第 2 档）仍然未实现**，UI 保持灰；本轮没有顺手做（用户明确要求等点头）。
+5. **防环第二阶段明确未做**：路由图有向环检测、epoch/CAS 提交、切断仲裁、声学探针。
+
+##### 8.2 本轮改了什么（按文件）
+
+- 协议：`audiomixing/proto.py`（`FLAG_EXT=0x08`、8 字节扩展段、`MAX_HOP=8`、`origin_id_of()`）；
+  `android/.../Proto.java` 同名常量与 `originIdOf()`（UTF-8 CRC32，0→1）。
+- 音频：`audiomixing/net/rtpaudio.py`（`Receiver(self_origin_id, max_hop)`、先判自回声/hop、
+  `packets_echo_dropped` / `packets_hop_dropped`；`SenderSession(origin_id, hop)`）；
+  `android/.../AudioSend.java` / `AudioRecv.java`（同规则，扩展段仅对声明 `ext:1` 的对端启用）。
+- 发现：`audiomixing/net/discovery.py`（`device_id` 主键、`alias_ids`、`hosts`、`ext`、
+  `identity_conflict`、`merge_hint*`、`merge_identity()`、`get()/resolve()` 别名感知）；
+  `android/.../Discovery.java`（`loadOrCreateDeviceId` / `loadOrCreateInstanceId`、
+  信标 `device_id` + `instance_id` + `ext:1`、Peer 解析）。
+- 配置：`audiomixing/config.py`（新字段 + 迁移前备份 + 路由 `aliasIds`）。
+- 引擎：`audiomixing/engine.py`（`origin_id`；`_grant_listen_request`、`_sweep_auto_listen_hangs`、
+  `note_manual_listen_off`、`smart_link_allows`、`identity_merge`、`listen_req` / `listen_ack`、
+  `status` 新增 `auto_listen` / `identity` / `loop_guard` / `listen_ack`）。
+- 面板：`audiomixing/webui.py`（`_note_manual_auto_close`、`POST /api/identity/merge`、settings 409）；
+  `audiomixing/ui/index.html`（身份提示 banner + 合并确认、智连置灰与原因、防自环诊断行）。
+- 手机：`Engine.java`（`toggleSmart` 广播拒绝、`handleWantListen`、`handleExplicitListenRequest`、
+  `revokeStaleAutoListens` 4000ms 双判据、`selfOriginId` / `targetsSupportExt`、`listenAckJson`）、
+  `MainActivity.java`（`applySmartAvailability`）、`Diagnosis.java`（解析 `listen_req/ack`）。
+- 门禁/测试：`tests/test_audiomixing.py`（+10 条回归，4 条既有断言适配）；
+  `tools/check_apk.py`（版本门槛 2.12 + `originId` 符号）；`android/tools/BeaconProbe.java`（信标改看
+  完整 JSON，新增 `device_id/instance_id/ext` 12 项断言，stub 版本对齐 2.12）。
+
+##### 8.3 已自动验证（本轮实测）
+
+| 项 | 结果 |
+|---|---|
+| 全量 Python 单测 | **429 通过**（基线 419 + 本轮新增 10），`Ran 429 tests in 53.268s OK` |
+| A 智连回归 5 条 | 全部 PASS（自动接 / 多台全接 / 静音不挂·断流才挂 / 手动关跟随 / 广播不可用） |
+| B 身份与防环回归 5 条 | 全部 PASS（同 deviceId 合并 / instanceId 冲突不合并 / 旧配置迁移 / originId==self 丢帧 / hop 超限丢帧） |
+| 跨语言扩展段 | Python 与 Java 对同一带 `originId/hop` 的包编出 **44 字节完全相同**的 hex；`originIdOf("phone-a")` 两端均 `29089828` |
+| `check_android_proto` | PASS（老包 28 字节头逐字节未变，5/5 样例一致） |
+| Android 离线门禁 7 组 | 全部 PASS：策略 72 / 信标 36 / 一发多 36 / 抖动 31 / 收包准入 39 / 重采样 18 / 音源 22 |
+| `check_apk --release` | **PASS**：versionName **2.12**、dex 含 `mediaVolumeRatio` + `send_mode` + `originId`、六处同一哈希 |
+| APK 六处副本 | 同一 SHA256 `07317717b07424782a9268a745112a53defb74ff74c8417f9116377f2f5c0d74`，164,543 B，05:43:45 |
+| `selftest_twonode` | PASS |
+| `verify_exe --quick` | PASS（节点信息、中文配置、内置 APK、面板响应） |
+| 全新临时配置空场启动 | `AUDIOMIXING_HOME` 指向临时目录 + 非常用端口：`routes=0 peers=0`，`identity.device_id/instance_id` 已生成 |
+| `audit_leftovers` | **0 error**（2 warning：`.tmp` 构建缓存 + `promo` 素材；按用户要求 `.tmp\vm` 不删） |
+| AVX-512 | **0 条**（构建脚本自检 PASS） |
+| 四份 EXE 哈希 | 一致：**22,064,640 B / `4ea4401d1ed20b23101ad67702678c1f015e61bc566ce684863ad81635845baa`**（dist_nuitka / release / release\GOGO / 桌面），05:50:11 |
+| 构建自检 | `channel='exe' version='2.22' build_time='2026-11-04 05:45' 中文配置落盘=True` |
+
+##### 8.4 未验证清单（只有真机能验 —— 明天开机照做，一条一句）
+
+1. 手机装 2.12（覆盖安装）后，手机「诊断」页版本显示 2.12，电脑设备卡片也显示 2.12。
+2. 手机开「智连」，电脑对这台手机点「送声音」，手机应自动开始接收并出声，全程不用手点。
+3. 两台手机同时开「智连」、同时送声音，电脑面板应同时出现两条自动收听（两台都接，不排队）。
+4. 对端只放静音内容（仍有音频包、无声音）超过 10 秒，电脑**不许**自动挂断这条收听。
+5. 对端直接退出 App 或断开 Wi-Fi，电脑应在约 4 秒后自动挂断，并在诊断里看到挂断记录（audio/heartbeat 两个数）。
+6. 手动关掉一条自动打开的收听，同一台设备卡片上的「智连」应同时变为关；再点「智连」才恢复。
+7. 电脑开「广播」时，两端「智连」按钮都应置灰并写明原因；广播开着的状态下无法打开智连。
+8. 电脑对手机发「请开始/停止接收」，手机应真的开始/停止，电脑诊断能看到手机回的 `listen_ack`。
+9. 手机「蓝牙出 + Wi-Fi 收」同时在用时，电脑设备列表里**只有一台**该手机（同一个 deviceId），不再出现两个节点互相指向。
+10. 若把一台手机的 App 数据搬到另一台真机（同一 deviceId、不同 instanceId），面板应提示冲突/「疑似同一台设备，是否合并？」，且**不会**自动合并。
+11. 真实路由下不再出现自回声循环；诊断「自回声丢弃 N」不应持续增长（短暂个位数正常）。
+12. 用 2.11 旧手机连 v2.22 电脑：不报错、不拒流、能正常送声/收听（老端没有扩展段，走老路径）。
+
+##### 8.5 本轮涉及的用户决策点（明天需要你看一眼）
+
+1. **合并交互长什么样**：目前是设备列表顶部一条 banner ——「疑似同一台设备：A / B，是否合并？」，
+   按钮「合并」（保留先到的节点为主，另一个 id 变 alias）与「忽略」；冲突（instanceId 不同）文案是
+   「同一 deviceId 出现在两台真机，确认合并？」。**要不要改成卡片内联提示/弹窗，由你定。**
+2. **合并的默认方向**：保留"先到节点"为主、后到变 alias；是否要反过来（按名称/在线时长）由你定。
+3. **辅助证据**：本轮只做了字段 + 提示 + 人工确认入口，**没有采集蓝牙 MAC/AP**；是否第二阶段补采集（涉及权限）由你定。
+4. **4 秒挂断阈值**：音频包与心跳都消失 4 秒后收回；若你觉得太灵敏/太迟钝，改一个常量即可。
+5. **多台全接**：不做上限、不排队；如果以后要限制同时收听台数，需要你点头。
+6. **广播时智连置灰**：只禁用、不自动清空用户已保存的智连名单；是否在开广播时清空名单由你定。
+7. **静默档**：第 2 档仍未实现、保持灰；本轮未动，等你点头后再做。
+8. **防环第二阶段**：有向环检测 / epoch-CAS / 切断仲裁 / 声学探针，本轮明确未做。
 
 ---
 

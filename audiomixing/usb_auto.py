@@ -158,22 +158,28 @@ def has_app(adb: str, serial: str) -> bool:
 
 
 def prepare_device(adb: str, serial: str,
-                   should_run: Callable[[], bool] | None = None) -> dict[str, Any]:
-    """启动手机 App，并依次尝试几种开启 USB 网络共享的命令。
+                   should_run: Callable[[], bool] | None = None,
+                   enable_tether: bool = False) -> dict[str, Any]:
+    """启动手机 App；只有 enable_tether=True 时才尝试打开 USB 网络共享。
 
     顺序：先 `am start`（切换 USB 功能可能让 adb 掉线），再试 tether。
     每条命令都是固定的；失败只记录，不影响其它命令。
+
+    ★ 2026-12-19：默认 **不再** 自动改手机的 USB 功能。`rndis/tethering` 会在电脑上
+    新增一块 RNDIS 网卡并可能接管默认路由，整机上网改走手机流量 → 游戏突然网络异常 /
+    连不上服务器。默认只启动 App，USB 网络共享必须由用户显式开启（usb_tether）。
 
     ★ 2.46.9：`should_run` 每执行一条命令前问一次。用户在设置里关掉开关后，
     正在跑的这条命令（最长 8 秒）结束就停，不会把剩下三条命令继续跑完。
     """
     results: list[dict[str, Any]] = []
-    commands = [
-        ["shell", "am", "start", "-n", APP_ACTIVITY],
-        ["shell", "svc", "usb", "setFunctions", "rndis"],
-        ["shell", "cmd", "usb", "setFunctions", "rndis"],
-        ["shell", "cmd", "tethering", "start", "--usb"],
-    ]
+    commands = [["shell", "am", "start", "-n", APP_ACTIVITY]]
+    if enable_tether:
+        commands += [
+            ["shell", "svc", "usb", "setFunctions", "rndis"],
+            ["shell", "cmd", "usb", "setFunctions", "rndis"],
+            ["shell", "cmd", "tethering", "start", "--usb"],
+        ]
     for cmd in commands:
         if should_run is not None and not should_run():
             break
@@ -187,9 +193,11 @@ class UsbAutoBridge(threading.Thread):
     """后台轮询 adb；插上已授权的手机就启动 App + 尝试开 USB 共享。"""
 
     def __init__(self, on_note: Callable[[str], None] | None = None,
-                 enabled: bool = True) -> None:
+                 enabled: bool = True,
+                 tether_enabled: Callable[[], bool] | None = None) -> None:
         super().__init__(daemon=True, name="audiomixing-usb-auto")
         self.adb = find_adb()
+        self._tether_enabled = tether_enabled
         self._stop = threading.Event()
         # ★ 2.46.9：开关不再靠“销毁线程”实现。关掉＝清 enabled（线程停在等待里，
         #   不再跑 adb），再打开＝重新置位同一个线程 —— 不会出现“关→开”时旧线程
@@ -275,9 +283,28 @@ class UsbAutoBridge(threading.Thread):
                 if not self._should_run():
                     break
                 self._handled.add(serial)
-                result = prepare_device(self.adb, serial, should_run=self._should_run)
+                want_tether = False
+                if self._tether_enabled is not None:
+                    try:
+                        want_tether = bool(self._tether_enabled())
+                    except Exception:
+                        want_tether = False
+                result = prepare_device(self.adb, serial, should_run=self._should_run,
+                                        enable_tether=want_tether)
                 if not self._should_run():
                     # ★ 2.46.9：用户中途关掉了开关 —— 这不是失败，别记“系统不允许”。
+                    continue
+                if not want_tether:
+                    started = any(int(item.get("code") or -1) == 0 for item in result["results"])
+                    if started:
+                        self.note("USB 自动模式：已启动手机端（未自动开启 USB 网络共享，"
+                                  "避免改变整机上网路由）（%s）" % serial)
+                    else:
+                        errs = "；".join(
+                            "%s: %s" % (item["cmd"], item["err"] or item["out"] or item["code"])
+                            for item in result["results"] if int(item.get("code") or -1) != 0)
+                        self.last_error = errs[:300]
+                        self.note("USB 自动模式：adb 已连上，但启动手机端失败（%s）" % serial)
                     continue
                 ok = any(int(item.get("code") or -1) == 0 for item in result["results"][1:])
                 if ok:

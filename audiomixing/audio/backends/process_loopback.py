@@ -12,6 +12,7 @@ WASAPI 提供了 process loopback：指定一个 PID（含它的子进程树）�
 from __future__ import annotations
 
 import ctypes
+import os
 import threading
 import time
 from array import array
@@ -39,15 +40,22 @@ _K32.CloseHandle.argtypes = [ctypes.c_void_p]
 
 
 class ProcessLoopbackSource:
-    """只录指定进程（及其子进程树）正在播放的声音。"""
+    """只录指定进程（及其子进程树）正在播放的声音。
+
+    ★ 2.52.47：``spec['exclude_self']`` = 按进程回环的「排除本进程树」模式 ——
+    采所有其它 App 的声音，但不采本程序自己播放的声音。私域用它当「设备媒体声」
+    采集源：本机正在播放的私域混合声不会被再采回去发给对端（消除数字回环）。
+    """
 
     def __init__(self, spec: dict[str, Any]) -> None:
         self.spec = spec
-        self.pid = int(spec.get("pid") or 0)
+        self.exclude_self = bool(spec.get("exclude_self"))
+        self.pid = os.getpid() if self.exclude_self else int(spec.get("pid") or 0)
         self.app_name = str(spec.get("name") or "").strip()
         self.sample_rate = SAMPLE_RATE
         self.channels = CHANNELS
-        self.name = self.app_name or ("App #%d" % self.pid)
+        self.name = self.app_name or (
+            "系统声音（不含本机回放）" if self.exclude_self else ("App #%d" % self.pid))
         self._stop = threading.Event()
         self._client: wc.IAudioClient | None = None
         self._capture: wc.IAudioCaptureClient | None = None
@@ -58,6 +66,8 @@ class ProcessLoopbackSource:
         self.glitches = 0
 
     def start(self) -> None:
+        # ★ 2.54.26：stop() 后同一对象再次 start 时清掉停止标记。
+        self._stop.clear()
         if self.pid <= 0:
             raise OSError("没有指定要采集的 App")
         ok, reason = wc.process_loopback_available()
@@ -65,8 +75,11 @@ class ProcessLoopbackSource:
             raise OSError(reason)
         _ensure_com()
         try:
-            self._client = wc.activate_process_loopback(self.pid, include_tree=True)
+            self._client = wc.activate_process_loopback(
+                self.pid, include_tree=not self.exclude_self)
         except OSError as exc:
+            if self.exclude_self:
+                raise OSError("系统声音（排除本机回放）打不开：%s" % exc)
             raise OSError("按 App 采音打不开（这个 App 可能受保护或正在用独占模式）：%s" % exc)
         # 官方示例：事件回调 + 自动转换 PCM + 普通 WAVEFORMATEX，缓冲区时长为 0。
         # 少了 AUTOCONVERTPCM 也能 Initialize，但读出来会一直是静音。
@@ -181,7 +194,7 @@ class ProcessLoopbackSource:
     def describe(self) -> dict[str, Any]:
         return {
             "backend": "wasapi",
-            "device": "app:%d" % self.pid,
+            "device": "zone-exclude-self" if self.exclude_self else ("app:%d" % self.pid),
             "name": self.name,
             "kind": "app-loopback",
             "app_pid": self.pid,

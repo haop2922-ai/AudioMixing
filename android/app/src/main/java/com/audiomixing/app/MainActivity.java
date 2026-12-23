@@ -11,11 +11,14 @@ import android.text.InputType;
 import android.util.Log;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.net.Uri;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.RectF;
 import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -23,15 +26,20 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.media.AudioManager;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.TypedValue;
+import android.view.DragEvent;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -104,11 +112,16 @@ public class MainActivity extends Activity {
     private static final int REQ_PROJ = 1003;
     /** ★ 2.31.5：「附近的设备」（Android 13+，Android 16/17 的本地网络保护也归这一组）。 */
     private static final int REQ_NEARBY = 1004;
+    /** ★ 2.94：读取当前 WiFi 名称（连接指定 WiFi 的环境自动化）需要的定位权限。 */
+    private static final int REQ_WIFI_LOCATION = 1005;
+    /** ★ 2.95：从「权限」页单独申请录音权限（不复用送声流程的 REQ_MIC）。 */
+    private static final int REQ_PERM_MIC = 1006;
     /** 界面刷新间隔：150ms 足够跟手，又不会一直在重画。 */
     private static final long TICK_MS = 150L;
 
     private Engine engine;
     private Handler ui;
+    private int uiPaletteRevision;
 
     private LinearLayout listBox;
     private TextView pill;
@@ -152,6 +165,75 @@ public class MainActivity extends Activity {
     private TextView linkNowText;
     /** 「⚙ 设置」里 USB 网络共享状态（对话框关着时为 null）。 */
     private TextView linkUsbText;
+    /** ★ 2026-12-19：收到高版本手机/电脑传来的新版 APK 时在顶部显示的提示条（点击手动确认安装）。 */
+    private TextView updateBanner;
+    /** 用户已点「安装更新」但还在等系统「安装未知应用」授权：授权返回后继续打开安装器。 */
+    private boolean pendingInstallPermission;
+    /** ★ 2.65.1：已配对无线调试时自动静默安装（每个版本只自动试一次，失败回退手动安装）。 */
+    private boolean autoInstallingUpdate;
+    private String autoInstallTriedVersion = "";
+    /** ★ 2026-12-20：私域卡片容器与刷新签名。 */
+    private LinearLayout zoneBody;
+    private String zoneSig = "";
+    /** ★ 2.54.1：私域模式时公域默认折叠；点公域标题展开/收起。 */
+    private boolean zoneFoldPublic = false;
+    /** ★ 2.75（用户第 4 条）：加入域前默认「本设备出声」（默认开，可点按钮关闭）。 */
+    private boolean zoneJoinSpeaker = true;
+    private String zoneUiLastMode = "";
+    /** ★ 2.54.1：拖动域卡片音量条时暂停重建（否则 150ms 刷新会把滑杆重建、拖动中断）。 */
+    private boolean zoneVolDragging = false;
+    /** ★ 2026-12-20：手机主界面分区（设备 / 私域独立分区）；私域不再混在设备列表里。 */
+    private LinearLayout pageMain;
+    private LinearLayout pageZone;
+    private LinearLayout pageBroadcast;
+    /** ★ 2.95：设置页与权限页（不再用弹窗；主界面内独立页面，底部矩阵可随时切换）。 */
+    private LinearLayout pageSettings;
+    private LinearLayout pagePermissions;
+    /** ★ 2.96：自动化 / 报官 / 诊断也改为页面（不再用弹窗）。 */
+    private LinearLayout pageAutomation;
+    private LinearLayout pageReport;
+    private LinearLayout pageDiagnosis;
+    private TextView permBtn;
+    private TextView navSettings;
+    private TextView navAutomation;
+    private TextView navReport;
+    private int settingsReturnPage = 0;
+    private int permissionsReturnPage = 0;
+    private int automationReturnPage = 0;
+    private int reportReturnPage = 0;
+    private int diagnosisReturnPage = 0;
+    /** ★ 2.95：从「权限」页点「授权共享屏幕读取」时置位，授权返回后给出对应提示。 */
+    private boolean projectionFromPermissions;
+    /** ★ 2.58：手机顶部 3×3 功能矩阵（诊断/报官/设置；点对点/私域/广播；简洁/详细/声源）。 */
+    private TextView navP2P;
+    private TextView navZone;
+    private TextView navBroadcast;
+    /** ★ 2.59：矩阵「声源」格拆成左右半边按键：左=本机声音、右=麦克风，选中的那半边亮起。 */
+    private TextView srcPlaybackBtn;
+    private TextView srcMicBtn;
+    /** ★ 2.67：顶部功能按键容器（手机 3×3；平板竖屏 2 排；平板横屏 1 排），旋转时按屏幕形态重建。 */
+    private LinearLayout matrixBox;
+    /** ★ 2.67：声源键是否是手机 3×3 里的「左右半边键」样式（平板用两个独立整键）。 */
+    private boolean srcHalfStyle;
+    private int activePage = 0;
+    private TextView zoneBlockNote;
+    /** ★ 2026-12-20：收到私域邀请 / 服务端有待审批申请时的顶部提示条（点击进私域分区）。 */
+    private TextView zonePromptBanner;
+    /** 已经弹过手动同意对话框的邀请请求号（避免每 150ms 弹一次）。 */
+    private long zoneDialogReq;
+    /** ★ 2.94：已经弹过确认框的电脑自动化分享号（避免每 150ms 弹一次；待确认条目仍可在自动化页再点开）。 */
+    private String automationSharePromptedKey = "";
+    /** ★ 2.56：进入私域后是否已经为「设备媒体声」拉起过系统投屏授权（避免每 150ms 重复弹）。 */
+    private boolean zoneProjAsked;
+    /** ★ 2.75：NectarLink 式应用内确认框的用途（点对点 / 域 / 本机声音开关）。 */
+    private static final int CAP_PROMPT_ZONE = 1;
+    private static final int CAP_PROMPT_SEND = 2;
+    private static final int CAP_PROMPT_SOURCE = 3;
+    /** ★ 2.54.22：外放档「广播我的声音」先要投屏授权（授权回来 Engine 自动 setBroadcasting(true)）。 */
+    private static final int CAP_PROMPT_BROADCAST = 4;
+    private boolean capturePromptShowing;
+    /** ★ 2.75：只有用户明确点了「配对无线调试」才在配对回来时自动续送（避免按返回键关掉确认框后冷却过期自动开始送声）。 */
+    private boolean pendingSendAfterPair;
     // ★ ④ 安全停发提示（"已停止向 XXX 发送…"，和自动收听是两件事，保留）。
     //   ★ 2026-10-18 用户第 6 条：全局的「自动收听路由声音」开关及其提示/一键收回已整段删掉 ——
     //     自动听不听改由每台设备卡片上的第 4 颗「智连」按钮各自决定（默认关），
@@ -167,6 +249,8 @@ public class MainActivity extends Activity {
     private int tickCount;
     /** 等权限 / 等投屏授权回来之后再开始送的那台设备。 */
     private Discovery.Peer pendingSend;
+    /** ★ 2.54.24：广播点下去时缺录音权限，授权回来之后自动继续广播。 */
+    private boolean pendingBroadcastAfterMic;
 
     // ══════════════════ ★ 三档浏览模式：简洁 / 详细 / 监控 ══════════════════
     //
@@ -210,6 +294,10 @@ public class MainActivity extends Activity {
         viewMode = mode;
         saveViewMode();
         applyMode();
+        // ★ 2.96：权限页跟随 简洁/详细 —— 简洁只列哪些已开启/缺少，详细才展示完整卡片。
+        if (activePage == 4) {
+            rebuildPermissionsPage();
+        }
         if (mode == MODE_MONITOR && monitorText != null) {
             setTextIfChanged(monitorText, engine.monitorText());   // 切过去立刻有内容，不等 300ms
         }
@@ -293,11 +381,15 @@ public class MainActivity extends Activity {
         int src = engine.sourceState();
         sb.append(" · 音源").append(src == SourcePolicy.SRC_OFF ? "关"
                 : (src == SourcePolicy.SRC_MIC ? "麦克风" : "本机声音"));
-        if (engine.isChannelListening()) {
-            sb.append(" · 听广播中");
-        }
-        if (engine.isBroadcasting()) {
-            sb.append(" · 广播中");
+        if (engine.zoneInDomain()) {
+            sb.append(" · 域内互通（").append("private".equals(engine.zoneMode()) ? "私域" : "公域").append("）");
+        } else {
+            if (engine.isChannelListening()) {
+                sb.append(" · 听广播中");
+            }
+            if (engine.isBroadcasting()) {
+                sb.append(" · 广播中");
+            }
         }
         setTextIfChanged(controlSummary, sb.toString());
     }
@@ -313,15 +405,24 @@ public class MainActivity extends Activity {
         boolean monitor = viewMode == MODE_MONITOR;
         boolean detail = viewMode == MODE_DETAIL;
         if (modeSimple != null) {
-            styleChip(modeSimple, viewMode == MODE_SIMPLE, "简洁");
-            styleChip(modeDetail, detail, "详细");
+            if (srcHalfStyle) {
+                styleHalfChip(modeSimple, viewMode == MODE_SIMPLE, "简洁", true);
+            } else {
+                styleChip(modeSimple, viewMode == MODE_SIMPLE, "简洁");
+            }
+        }
+        if (modeDetail != null) {
+            if (srcHalfStyle) {
+                styleHalfChip(modeDetail, detail, "详细", false);
+            } else {
+                styleChip(modeDetail, detail, "详细");
+            }
+        }
+        if (modeMonitor != null) {
             styleChip(modeMonitor, monitor, "监控");
         }
         if (monitorCard != null) {
             monitorCard.setVisibility(monitor ? View.VISIBLE : View.GONE);
-        }
-        if (channelCard != null) {
-            channelCard.setVisibility(monitor ? View.GONE : View.VISIBLE);
         }
         if (listBox != null) {
             listBox.setVisibility(monitor ? View.GONE : View.VISIBLE);
@@ -375,6 +476,29 @@ public class MainActivity extends Activity {
 
     // ────────────────────────────── 生命周期 ──────────────────────────────
 
+    /**
+     * ★ 2.54.18 / 2.54.20：音量键语义按「本机是否在出声」分流（见 Engine.volumeKeysControlSend）。
+     * · 域内出声 / 正在收听（本机在放域或对端声音）：交给系统调媒体音量 —— 本机播放能调大、
+     *   调小、关掉，不再出现"出声很轻/外放关不掉"；
+     * · 域内激活 / 纯送声（本机不出声）：拦截为「送出音量」（只缩放发给对端/域里的 PCM），
+     *   不改系统媒体音量，本机听音不受影响。
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            Engine e = engine;
+            if (e != null && e.volumeKeysControlSend()) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    int pct = e.adjustSendKeyVolume(code == KeyEvent.KEYCODE_VOLUME_UP ? 1 : -1);
+                    toast("送出音量 " + pct + "%（本机听音不受影响）");
+                }
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -383,17 +507,8 @@ public class MainActivity extends Activity {
         //   晚一步就会闪出第一帧中文/暗色。
         Loc.load(this);
         Palette.load(this);
-        BG = Palette.BG;
-        FG = Palette.FG;
-        DIM = Palette.DIM;
-        ACC = Palette.ACC;
-        ACC2 = Palette.ACC2;
-        OK = Palette.OK;
-        WARN = Palette.WARN;
-        ON_TEXT = Palette.ON_TEXT;
-        CARD_BG = Palette.CARD_BG;
-        LINE = Palette.LINE;
-        TRACK = Palette.TRACK;
+        uiPaletteRevision = Palette.revision;
+        applyPaletteFields();
         // ★ 2026-11-02：手机音量键要作用在媒体流上。
         //   以前没有 setVolumeControlStream，界面在前台时音量键可能落到铃声/通知流，
         //   表现为"按音量键声音不变"。我们播放用的就是 STREAM_MUSIC（AudioTrack 的
@@ -401,29 +516,74 @@ public class MainActivity extends Activity {
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         engine = Engine.get(this);
         ui = new Handler(Looper.getMainLooper());
+        // ★ 2.54.17：电脑「发到手机」推来自动化 → 手机端只读保存并提示（不提供手机编辑）。
+        engine.setAutomationImportListener(new Engine.AutomationImportListener() {
+            @Override
+            public void onAutomationsImported(final int count, final String fromName) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        toast("已从「" + (fromName == null || fromName.isEmpty() ? "电脑" : fromName)
+                                + "」导入 " + count + " 条自动化（手机端只读）");
+                    }
+                });
+            }
+        });
         // ★ 系统媒体音量现在只在「详细」档和诊断报告里出现（引擎那边读的），
         //   界面上不再单开一行 —— 用户把「送什么声音」那一整块连同它一起删掉了。
         viewMode = loadViewMode();     // ★ 上次看的是哪一档，这次还看哪一档
 
-        Window w = getWindow();
-        w.setStatusBarColor(BG);
-        w.setNavigationBarColor(BG);
+        applySystemBars();
 
         setContentView(buildUi());
 
         engine.start();               // 打开 App 就开始找设备，不需要用户做任何事
         MixService.safeStart(this);   // 常驻通知；服务起不来也不影响界面可用
-        askNotificationPermission();  // 安卓 13+ 通知要运行时授权
-        askNearbyPermission();        // 安卓 13+「附近的设备」；Android 16 本地网络保护也用它
+        // ★ 2.95：需要用户手动授予/开启的权限统一收进顶部「权限」页；
+        //   启动时不再自动弹通知/附近设备/定位/电池优化窗口（避免一打开就连续要权限）。
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         ticking = true;
-        // 从系统「热点和网络共享」页回来时，设置对话框可能还开着：立刻重读 USB 状态。
+        // 从系统「热点和网络共享」页回来时，设置页可能还开着：立刻重读 USB 状态。
         if (linkUsbText != null) {
             setTextIfChanged(linkUsbText, usbTetherStatusText());
+        }
+        // ★ 2.95：从系统设置/权限页返回时，重建「权限」页让各项状态实时更新。
+        if (engine != null && activePage == 4 && pagePermissions != null) {
+            rebuildPermissionsPage();
+        }
+        // ★ 2.96：从别的页面回来时刷新自动化/诊断页内容。
+        if (engine != null && activePage == 5 && pageAutomation != null) {
+            rebuildAutomationPage();
+        }
+        if (engine != null && activePage == 7 && pageDiagnosis != null) {
+            rebuildDiagnosisPage();
+        }
+        // ★ 2026-12-19：用户刚在系统页面允许「安装未知应用」→ 继续之前那次手动安装（仍会弹系统安装界面）。
+        if (pendingInstallPermission) {
+            pendingInstallPermission = false;
+            Updater u = engine.updater();
+            Updater.Status ust = engine.updateStatus();
+            if (u != null && ust != null && ust.available && Updater.canInstallPackages(this)) {
+                Updater.InstallResult res = u.installPending(this);
+                Toast.makeText(this, res.message, Toast.LENGTH_LONG).show();
+            }
+        }
+        // ★ 2.75：从系统「无线调试」配对页回来（或刚配对成功）：
+        //   若还在等某台设备的「送声音」，自动继续；同时让发送端立刻按最新的采集方式启动。
+        if (engine != null && ElevatedAdb.isUsable(this)) {
+            if (pendingSend != null && pendingSendAfterPair
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                Discovery.Peer pp = pendingSend;
+                pendingSend = null;
+                pendingSendAfterPair = false;
+                startSendFlow(pp);
+            } else {
+                engine.retrySenderNow();
+            }
         }
         ui.removeCallbacks(tick);
         ui.post(tick);
@@ -434,6 +594,27 @@ public class MainActivity extends Activity {
         super.onPause();
         ticking = false;              // 界面不可见就别刷了（音频照跑，那是 Service 的事）
         ui.removeCallbacks(tick);
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (engine == null || matrixBox == null) {
+            return;
+        }
+        // ★ 2.67：平板竖屏/横屏切换会改变卡片列数（2 列 ↔ 3 列）和顶部按键排布（2 排 ↔ 1 排）。
+        //   清单里声明了 configChanges，旋转不会重建 Activity，所以这里主动重排一次。
+        applyResponsiveLayout();
+    }
+
+    /** ★ 2.67：按当前屏幕宽高重排顶部按键、设备卡片网格与域卡片网格（手机保持原单列/3×3）。 */
+    private void applyResponsiveLayout() {
+        fillFunctionMatrix();
+        applyMode();
+        selectPage(activePage);
+        lastSig = null;      // 下一次 refresh 会重建 PeerRow（列数可能已经变了）
+        zoneSig = "";        // 域页卡片也按新列数重排
+        refreshNow();
     }
 
     @Override
@@ -456,14 +637,46 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int req, String[] perms, int[] granted) {
         super.onRequestPermissionsResult(req, perms, granted);
+        if (req == REQ_NOTIF) {
+            boolean ok = granted.length > 0 && granted[0] == PackageManager.PERMISSION_GRANTED;
+            toast(ok ? "已允许通知" : "没有通知权限：可在顶部「权限」页查看用途并重新授权");
+            refreshPermissionsIfActive();
+            refreshNow();
+            return;
+        }
         if (req == REQ_NEARBY) {
             boolean ok = granted.length > 0 && granted[0] == PackageManager.PERMISSION_GRANTED;
             if (ok) {
                 toast("已允许「附近的设备」：局域网发现会更可靠");
             } else {
                 toast("没有「附近的设备」权限：部分系统（Android 16+）会拦局域网发现；"
-                        + "可在「⚙ 设置 → 发现」里再授权");
+                        + "可在顶部「权限」页重新授权");
             }
+            refreshPermissionsIfActive();
+            refreshNow();
+            return;
+        }
+        if (req == REQ_WIFI_LOCATION) {
+            boolean ok = wifiLocationGranted();
+            if (ok) {
+                toast(locationServiceEnabled()
+                        ? "已允许读取 WiFi 名称：连接指定 WiFi 的自动化会立刻重新检查"
+                        : "已允许定位权限，但系统「位置信息」开关还关着：请打开后连接 WiFi 才会触发自动化");
+                // ★ 2.94：权限到手后立刻按当前已连 WiFi 重新求值（和电脑端保存规则后立刻生效一致）。
+                engine.resetWifiAutomation();
+            } else {
+                toast("没有定位权限：读取不到当前 WiFi 名称，连接指定 WiFi 的自动化不会触发；"
+                        + "可在顶部「权限」页查看用途并重新授权");
+            }
+            refreshPermissionsIfActive();
+            refreshNow();
+            return;
+        }
+        if (req == REQ_PERM_MIC) {
+            boolean ok = granted.length > 0 && granted[0] == PackageManager.PERMISSION_GRANTED;
+            toast(ok ? "已允许录音权限：麦克风与本机声音采集可用"
+                    : "没有录音权限：麦克风对讲和本机声音采集都无法启动");
+            refreshPermissionsIfActive();
             refreshNow();
             return;
         }
@@ -472,7 +685,10 @@ public class MainActivity extends Activity {
         }
         boolean ok = granted.length > 0 && granted[0] == PackageManager.PERMISSION_GRANTED;
         Discovery.Peer p = pendingSend;
+        boolean wantBroadcast = pendingBroadcastAfterMic;
         pendingSend = null;
+        pendingSendAfterPair = false;
+        pendingBroadcastAfterMic = false;
         if (!ok) {
             // 采本机声音也要这个权限（系统对 AudioRecord 一律要求），所以这句话必须说准，
             // 否则用户会以为"我不给麦克风权限就送不了本机声音"是 Bug。
@@ -481,11 +697,17 @@ public class MainActivity extends Activity {
             refreshNow();
             return;
         }
+        if (engine.zoneInDomain()) {
+            // ★ 2.56：私域里刚拿到录音权限 → 下一拍继续申请「设备媒体声」的投屏授权。
+            zoneProjAsked = false;
+        }
         // 权限到手了，再叫一次服务把 microphone 这个前台类型补上（安卓 14 要求）。
         // 注意是"再叫一次"而不是 stop+start —— 后者会把刚开起来的送声一起掐掉。
         MixService.safeStart(this);
         if (p != null) {
             startSendFlow(p);     // 接着走：如果选的是本机声音，下一步就是投屏授权
+        } else if (wantBroadcast) {
+            startBroadcastFlow(); // ★ 2.54.24：广播缺录音权限的那次，授权回来继续走广播流程
         }
         refreshNow();
     }
@@ -502,24 +724,102 @@ public class MainActivity extends Activity {
             return;
         }
         if (resultCode != RESULT_OK || data == null) {
+            boolean fromPerm = projectionFromPermissions;
+            projectionFromPermissions = false;
             pendingSend = null;
+            pendingSendAfterPair = false;
             engine.cancelPendingSend("你在系统窗口里拒绝了授权");
-            toast("没有授权采不到本机声音；也可以改用麦克风");
+            if (fromPerm) {
+                toast("没有授权共享屏幕读取：采集本机声音仍不可用（可改用麦克风，或在顶部「权限」页配对无线调试免弹窗）");
+            } else {
+                toast(engine.zoneInDomain()
+                        ? (engine.needsProjectionForPlayback()
+                            ? "没有授权：本机还能播放域声音，但采不到本机声音送出去（不影响听其他人）"
+                            : "没有授权采不到设备媒体声；可在「域」页打开「附带麦克风」改用麦克风")
+                        : ((engine.sendWouldPlayOutLoud() || engine.needsProjectionForPlayback())
+                            ? "没有授权：手机还能正常外放，但采不到本机声音送不出去；可切到「静音档」走无线调试免弹窗采音"
+                            : "没有授权采不到本机声音；也可以改用麦克风"));
+            }
+            refreshPermissionsIfActive();
             refreshNow();
             return;
         }
+        boolean fromPerm = projectionFromPermissions;
+        projectionFromPermissions = false;
         MixService.armProjection(this, resultCode, data);
-        toast("已授权，正在开始送本机声音…");
+        toast(fromPerm ? "已授权共享屏幕读取：采集本机声音可用（App 存活期间有效）"
+                : "已授权，正在开始送本机声音…");
+        refreshPermissionsIfActive();
         refreshNow();
     }
 
     // ────────────────────────────── 列表刷新 ──────────────────────────────
 
+    /** ★ 2.72：把 Palette 的当前颜色同步到界面静态字段（每次换主题重建界面时调用）。 */
+    private void applyPaletteFields() {
+        BG = Palette.BG;
+        FG = Palette.FG;
+        DIM = Palette.DIM;
+        ACC = Palette.ACC;
+        ACC2 = Palette.ACC2;
+        OK = Palette.OK;
+        WARN = Palette.WARN;
+        ON_TEXT = Palette.ON_TEXT;
+        CARD_BG = Palette.CARD_BG;
+        LINE = Palette.LINE;
+        TRACK = Palette.TRACK;
+    }
+
+    /** ★ 2.72：状态栏/导航栏底色与按键图标明暗跟随主题。 */
+    private void applySystemBars() {
+        try {
+            Window w = getWindow();
+            w.setStatusBarColor(BG);
+            w.setNavigationBarColor(BG);
+            View decor = w.getDecorView();
+            int flags = decor.getSystemUiVisibility();
+            if (Palette.light) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+            } else {
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+            }
+            decor.setSystemUiVisibility(flags);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void refresh() {
+        // ★ 2.52.18：连接电脑后主题跟随电脑 —— 引擎套用新主题后 Palette.revision 变化。
+        // ★ 2.72（用户第 3 条「按键颜色不同步」）：不再依赖 recreate()（在后台/恢复瞬间
+        //   可能失效，而旧代码已经把 revision 记成已处理 → 按钮永远停在旧颜色）。
+        //   改成原地：同步全部颜色令牌 → 整页重新搭一遍（同样不走 Activity 生命周期）。
+        if (Palette.revision != uiPaletteRevision && !isFinishing()) {
+            uiPaletteRevision = Palette.revision;
+            applyPaletteFields();
+            applySystemBars();
+            lastSig = null;
+            zoneSig = "";
+            lastSrcSig = null;
+            lastChannelOn = false;      // 强制新按钮按新主题重新上色（否则"按键颜色不同步"）
+            lastBroadcastOn = false;
+            rows.clear();
+            kvValues.clear();
+            setContentView(buildUi());
+            refreshNow();
+            return;
+        }
         // 服务被停掉（通知里的「停止」）而界面还开着：自动恢复发现，别让用户对着空列表发呆。
         if (!engine.isStarted()) {
             engine.start();
         }
+        // ★ 2.56：私域默认送设备媒体声 —— 加入私域后若还没系统投屏授权，主动拉起一次授权窗口。
+        maybeRequestZoneProjection();
         // 目标设备 15 秒没信标就自动停掉：否则对端走了，麦克风还一直开着，界面上却找不到开关。
         engine.pruneGoneTargets();
 
@@ -529,10 +829,20 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             peers = new ArrayList<Discovery.Peer>();
         }
-        String sig = signature(peers);
+        // ★ 2.75（用户第 2 条）：开启域/私域的设备不支持点对点与广播 ——
+        //   本机在域中时点对点列表整体隐藏；不在域中时隐藏已开启域的对端。
+        List<Discovery.Peer> p2pPeers = new ArrayList<Discovery.Peer>();
+        if (!engine.zoneInDomain()) {
+            for (Discovery.Peer p : peers) {
+                if (p != null && !Engine.isPublicZonePeer(p)) {
+                    p2pPeers.add(p);
+                }
+            }
+        }
+        String sig = signature(p2pPeers);
         if (lastSig == null || !sig.equals(lastSig)) {
             lastSig = sig;
-            rebuild(peers);
+            rebuild(p2pPeers);
         }
         for (PeerRow r : rows.values()) {
             r.sync();
@@ -558,6 +868,1548 @@ public class MainActivity extends Activity {
             setTextIfChanged(monitorText, engine.monitorText());
         }
         updateHeader(peers.size());
+        maybeAutoInstallUpdate();
+        refreshUpdateBanner();
+        refreshZone(peers);
+        refreshZoneBlock(peers);
+        maybeShowZoneInviteDialog();
+        maybeShowAutomationShareDialog();
+    }
+
+    /** ★ 2026-12-20：私域开启时把主界面上的点对点/广播控件置灰并提示；并更新邀请/申请提示条。 */
+    private void refreshZoneBlock(List<Discovery.Peer> peers) {
+        boolean on = engine.zoneInDomain();
+        if (zoneBlockNote != null) {
+            zoneBlockNote.setVisibility(on ? View.VISIBLE : View.GONE);
+            if (on) {
+                String mode = engine.zoneMode();
+                setTextIfChanged(zoneBlockNote, "private".equals(mode)
+                        ? (engine.zoneServer()
+                            ? "域开启中（私域 · 本机服务端）：域内自动互通；点对点、听广播与广播我的声音已关闭，关闭域后需手动重新开启。"
+                            : "域开启中（私域 · 成员）：域内自动互通；点对点、听广播与广播我的声音已关闭，关闭域后需手动重新开启。")
+                        : "域开启中（公域）：域内自动互通；点对点、听广播与广播我的声音已关闭，关闭域后需手动重新开启。");
+            }
+        }
+        if (channelCard != null) {
+            channelCard.setAlpha(on ? 0.45f : 1f);
+        }
+        if (channelChip != null) {
+            channelChip.setEnabled(!on);
+        }
+        if (broadcastChip != null) {
+            broadcastChip.setEnabled(!on);
+        }
+        for (PeerRow r : rows.values()) {
+            if (r.card != null) {
+                // ★ 2.75：域中（公域/私域）点对点卡片列表已隐藏；这里只做兜底置灰。
+                r.card.setAlpha(on ? 0.42f : 1f);
+            }
+        }
+        // 顶部邀请提示条：收到邀请必须在本机手动同意（互为白名单会自动接受，不再出现）。
+        if (zonePromptBanner != null) {
+            List<Engine.ZoneReq> invs = engine.zoneInvites();
+            String prompt = "";
+            if (invs != null && !invs.isEmpty()) {
+                Engine.ZoneReq z = invs.get(0);
+                prompt = "「" + (z.name.isEmpty() ? z.peer : z.name)
+                        + "」邀请你加入私域 · 点此进入「域」分区手动同意/拒绝";
+            }
+            zonePromptBanner.setVisibility(prompt.isEmpty() ? View.GONE : View.VISIBLE);
+            if (!prompt.isEmpty()) {
+                setTextIfChanged(zonePromptBanner, prompt);
+            }
+        }
+    }
+
+    // ────────────────────────────── ★ 2026-12-20：私域（多设备单个耳机） ──────────────────────────────
+
+    private View buildZoneCard() {
+        LinearLayout card = card();
+        card.addView(text("域", 14.5f, FG, true));
+        // ★ 2.54.17：标题下的小字只在详细档显示；简洁档只留基础按键，省画面空间。
+        TextView zsub = text("域：公域 / 私域 · 打开即自动互通 · 开启关闭点对点与广播 · 私域只能被邀请加入",
+                11.5f, DIM, false);
+        registerLong(longTextViews, zsub);
+        card.addView(zsub, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(2)));
+        TextView help = text("域关闭 = 对局域网完全隐身：不能被加入任何域，也不会被标记（就像这个模式不存在）。\n"
+                + "打开域默认本设备出声（加入前可在域页切换），进入域后任何设备都能在本机切「激活/出声」；点哪台设备的「出声」哪台才播放整个域混合声（有耳机走耳机，否则扬声器外放，自动忽略麦克风）。\n"
+                + "各设备卡片的「音量」就是该设备的域音量：在任何一台设备上调，全域网内同步。\n"
+                + "域开启后点对点、广播与蓝牙自动关闭（公域/私域都不支持点对点与广播）；加入域的设备在点对点/广播列表不可见。\n"
+                + "私域：与公域互斥，只能由服务端邀请加入（未加入的私域不可见，不能主动申请）；双方白名单互相包含时邀请自动接受（类似智连）；服务端选专用端口并协商所有成员统一切换；退出私域自动回公域。",
+                11.5f, DIM, false);
+        help.setLineSpacing(dp(2), 1f);
+        registerLong(longTextViews, help);
+        card.addView(help, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(8)));
+        zoneBody = new LinearLayout(this);
+        zoneBody.setOrientation(LinearLayout.VERTICAL);
+        card.addView(zoneBody, margins(MATCH, WRAP, 0, dpi(2), 0, 0));
+        return card;
+    }
+
+    /** ★ 2.54：私域端口设置（手动指定或随机；服务端改端口会自动通知成员跟着切）。★ 2.69 改为现代自定义对话框。 */
+    private void showZonePortDialog() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int cur = engine.zonePort();
+        box.addView(text("私域专用端口", 16f, FG, true));
+        TextView sub = text("当前：" + (cur > 0 ? ("专用端口 " + cur) : "每次随机") + "\n"
+                + "服务端会通知所有成员自动切换到该端口；留空点「随机」则立即换一个新随机端口。",
+                11.5f, DIM, false);
+        sub.setLineSpacing(dp(2), 1f);
+        box.addView(sub, margins(MATCH, WRAP, 0, dpi(8), 0, dpi(12)));
+
+        final EditText input = inputBox("留空 = 每次随机（1024-65534）", InputType.TYPE_CLASS_NUMBER);
+        if (cur > 0) {
+            input.setText(String.valueOf(cur));
+        }
+        box.addView(input, margins(MATCH, dpi(46), 0, 0, 0, dpi(14)));
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView rnd = chip("随机");
+        rnd.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String err = engine.zoneSetPort(0);
+                if (err != null && !err.isEmpty()) {
+                    toast(err);
+                } else {
+                    toast("已随机换用新私域端口，成员自动切换");
+                }
+                zoneSig = "";
+                refreshNow();
+                d.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams rlp = margins(0, dpi(44), 0, 0, dpi(6), 0);
+        rlp.weight = 1f;
+        btns.addView(rnd, rlp);
+
+        TextView cancel = chip("取消");
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams clp = margins(0, dpi(44), 0, 0, dpi(6), 0);
+        clp.weight = 1f;
+        btns.addView(cancel, clp);
+
+        TextView apply = chip("应用");
+        styleChip(apply, true, "应用");
+        apply.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String raw = input.getText() == null ? "" : input.getText().toString().trim();
+                int port = 0;
+                if (!raw.isEmpty()) {
+                    try {
+                        port = Integer.parseInt(raw);
+                    } catch (Throwable t) {
+                        port = -1;
+                    }
+                    if (port < 1024 || port > 65534) {
+                        toast("私域端口必须是 1024-65534 的整数（留空=随机）");
+                        return;
+                    }
+                }
+                String err = engine.zoneSetPort(port);
+                if (err != null && !err.isEmpty()) {
+                    toast(err);
+                    return;
+                }
+                toast(port > 0 ? ("私域端口已设为 " + port + "，成员自动切换") : "已随机换用新私域端口");
+                zoneSig = "";
+                refreshNow();
+                d.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams alp = margins(0, dpi(44), 0, 0, 0, 0);
+        alp.weight = 1f;
+        btns.addView(apply, alp);
+        box.addView(btns);
+        showModernDialog(d, box, 420f);
+    }
+
+    private void refreshZone(List<Discovery.Peer> peers) {
+        if (zoneBody == null) {
+            return;
+        }
+        if (zoneVolDragging) {
+            return;     // 正在拖音量条：等松手后再重建，避免打断拖动
+        }
+        final List<Discovery.Peer> peerList = peers == null
+                ? new ArrayList<Discovery.Peer>() : new ArrayList<Discovery.Peer>(peers);
+        int st = Math.max(0, Math.min(2, engine.zoneState()));
+        boolean mic = engine.zoneMic();
+        boolean zoneOn = engine.zoneOn();
+        // ★ 2.54.17（用户第 3 条）：手机简洁档几乎完全图形化，只留基础按键；
+        //   说明小字/空分区/端口行只在详细档显示。
+        boolean simpleZone = viewMode != MODE_DETAIL;
+        final String mode = engine.zoneMode();
+        if (!mode.equals(zoneUiLastMode)) {
+            zoneFoldPublic = false;     // 进入私域时公域默认折叠显示
+            zoneUiLastMode = mode;
+        }
+        boolean hp = engine.zoneHeadphonesConnected();
+        boolean paused = engine.zoneListenPaused();
+        float localGain = engine.zoneLocalGain();
+        boolean server = engine.zoneServer();
+        boolean inDomain = engine.zoneInDomain();
+        boolean joined = engine.zoneJoined();
+        int port = engine.zonePort();
+        int portPref = engine.zonePortPref();
+        String portError = engine.zonePortError();
+        String master = engine.zoneMaster();
+        String masterName = engine.zoneMasterName();
+        String meId = engine.localId();
+        List<Engine.ZoneReq> invites = engine.zoneInvites();
+        List<Engine.ZoneReq> applies = engine.zoneApplies();
+        List<Engine.ZoneReq> outInvites = engine.zoneOutInvites();
+        Engine.ZoneReq outApply = engine.zoneOutApply();
+        String applyError = engine.zoneApplyError();
+        List<String> whitelist = engine.zoneWhitelist();
+        List<String> trusted = engine.zoneTrusted();
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(simpleZone ? 'S' : 'D').append('|');
+        sb.append(zoneOn ? '1' : '0').append('|').append(mode).append('|').append(st).append('|')
+                .append(mic ? '1' : '0').append('|').append(server ? 'S' : 'm')
+                .append('|').append(master).append('|').append(inDomain ? '1' : '0')
+                .append('|').append(joined ? '1' : '0').append('|').append(port)
+                .append('|').append(portPref).append('|').append(portError)
+                .append('|').append(applyError).append('|').append(engine.zoneLinkText())
+                .append('|').append(zoneFoldPublic ? 'F' : 'f')
+                .append('|').append(zoneJoinSpeaker ? 'J' : 'j')
+                .append('|').append(hp ? 'H' : 'h').append('|').append(paused ? 'P' : 'p')
+                .append('|').append(Math.round(localGain * 100f));
+        for (Engine.ZoneReq z : invites) sb.append("|I").append(z.req).append(':').append(z.peer).append(':').append(z.name).append(':').append(z.port);
+        for (Engine.ZoneReq z : applies) sb.append("|A").append(z.req).append(':').append(z.peer).append(':').append(z.name);
+        for (Engine.ZoneReq z : outInvites) sb.append("|O").append(z.req).append(':').append(z.peer);
+        if (outApply != null) sb.append("|OA").append(outApply.req).append(':').append(outApply.peer);
+        for (String s : whitelist) sb.append("|W").append(s);
+        for (String s : trusted) sb.append("|T").append(s);
+        for (Discovery.Peer p : peerList) {
+            if (p == null) continue;
+            sb.append('|').append(p.nodeId).append(',').append(p.zoneOn ? '1' : '0').append(',')
+                    .append(p.zoneMode == null ? "" : p.zoneMode).append(',').append(p.zoneState).append(',')
+                    .append(p.zoneMic ? '1' : '0').append(',').append(p.zoneServer ? '1' : '0')
+                    .append(',').append(p.zoneMaster == null ? "" : p.zoneMaster).append(',')
+                    .append(p.online() ? '1' : '0').append(',').append(p.label()).append(',')
+                    .append(p.platform).append(',').append(engine.zoneKickHides(p.nodeId) ? '1' : '0')
+                    .append(',').append(p.host).append(':').append(Math.round(engine.zonePeerVolume(p) * 100f));
+        }
+        String sig = sb.toString();
+        if (sig.equals(zoneSig)) {
+            return;
+        }
+        zoneSig = sig;
+        zoneBody.removeAllViews();
+
+        // ── 明显总开关：域开关（关=完全隐身；开=进入公域）──
+        String swText = simpleZone ? "域开关" : (!zoneOn ? "域开关：已关闭（点此打开，进入公域）"
+                : ("private".equals(mode)
+                    ? (server ? "域开关：已打开 · 当前在私域（服务端）" : "域开关：已打开 · 当前在私域（成员）")
+                    : "域开关：已打开 · 当前在公域"));
+        TextView sw = chip(swText);
+        styleChip(sw, zoneOn, swText);
+        sw.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (engine.zoneOn()) {
+                    engine.setZoneOn(false);
+                } else {
+                    // ★ 2.75（用户第 4 条）：加入前默认本设备出声（可点旁边按钮关掉）。
+                    engine.setZoneState(zoneJoinSpeaker ? 2 : 1, Boolean.FALSE);
+                }
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        zoneBody.addView(sw, margins(MATCH, dpi(48), 0, 0, 0, dpi(6)));
+        if (!zoneOn) {
+            String jsText = simpleZone ? "默认出声" : ("加入后本设备出声：" + (zoneJoinSpeaker ? "开" : "关"));
+            TextView joinSpk = chip(jsText);
+            styleChip(joinSpk, zoneJoinSpeaker, jsText);
+            joinSpk.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    zoneJoinSpeaker = !zoneJoinSpeaker;
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            zoneBody.addView(joinSpk, margins(MATCH, dpi(40), 0, 0, 0, dpi(6)));
+        }
+        String hint;
+        if (!zoneOn) {
+            hint = "域已关闭：对局域网完全隐身 —— 不能被加入任何域，也不会被标记。打开域即进入公域：所有打开域的设备自动声音互通；点对点、广播与蓝牙将自动关闭。";
+        } else if ("private".equals(mode)) {
+            hint = server
+                    ? ("本机正在主持私域（专用端口 " + port + "）；成员统一使用该端口；点对点与广播已关闭。关闭私域服务端会回到公域。")
+                    : ("本机已加入「" + masterName + "」的私域（专用端口 " + (port > 0 ? String.valueOf(port) : "协商中") + "）；点对点与广播已关闭。退出私域会回到公域。");
+        } else {
+            hint = "本机在公域：所有打开域的设备自动声音互通；点对点、广播与蓝牙已关闭。私域只能由服务端邀请加入，未加入的私域不可见。";
+        }
+        if (!simpleZone) {
+            zoneBody.addView(text(hint, 11f, DIM, false), margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+        }
+        if (zoneOn) {
+            // ★ 2.54.17：动作按钮统一成一颗「私域」（服务端开关 / 已加入则退出回公域）；
+            //   端口设置只在详细档作为第二颗「端口」按钮出现；简洁档一颗不多。
+            final boolean serverNow = engine.zoneServer();
+            final boolean joinedNow = engine.zoneJoined();
+            LinearLayout topActs = new LinearLayout(this);
+            topActs.setOrientation(LinearLayout.HORIZONTAL);
+            String privLabel = simpleZone ? "私域" : (serverNow ? "关闭私域服务端" : (joinedNow ? "退出私域" : "开启私域服务端"));
+            TextView srvBtn = chip(privLabel);
+            styleChip(srvBtn, serverNow || joinedNow, privLabel);
+            srvBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (joinedNow && !serverNow) {
+                        engine.zoneLeave();
+                    } else {
+                        engine.setZoneServer(!serverNow);
+                    }
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp1 = margins(0, dpi(40), 0, 0, dpi(6), 0);
+            lp1.weight = 1f;
+            topActs.addView(srvBtn, lp1);
+            if (serverNow && !simpleZone) {
+                TextView portBtn = chip("端口 " + port);
+                portBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showZonePortDialog();
+                    }
+                });
+                LinearLayout.LayoutParams lp2 = margins(0, dpi(40), 0, 0, 0, 0);
+                lp2.weight = 1f;
+                topActs.addView(portBtn, lp2);
+            }
+            zoneBody.addView(topActs, margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+        }
+        if (joined && !simpleZone) {
+            String link = engine.zoneLinkText();
+            if (link != null && !link.isEmpty()) {
+                zoneBody.addView(text(link, 10.5f, DIM, false), margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+            }
+        }
+        if (portError != null && !portError.isEmpty()) {
+            zoneBody.addView(text(portError, 11f, WARN, true), margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+        }
+        if (applyError != null && !applyError.isEmpty()) {
+            TextView err = text(applyError, 11f, WARN, true);
+            err.setLineSpacing(dp(2), 1f);
+            zoneBody.addView(err, margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+        }
+
+        // ── 收到的邀请（必须在本机手动同意）──
+        for (final Engine.ZoneReq z : invites) {
+            LinearLayout pc = zoneBaseCard(ACC);
+            pc.addView(text("「" + (z.name.isEmpty() ? z.peer : z.name) + "」邀请你加入私域", 12.5f, FG, true));
+            if (!simpleZone) {
+                pc.addView(text("同意后本机离开公域进入该私域，并自动切换到服务端协商的专用端口"
+                        + (z.port >= 1024 && z.port <= 65534 ? "（" + z.port + "）" : "")
+                        + "；默认激活（本机不播放），需要本机播放时可再打开「出声」。互为白名单的设备会自动接受，无需手动点。",
+                        10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(3), 0, dpi(5)));
+            }
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            TextView ok = chip("同意加入");
+            styleChip(ok, true, "同意加入");
+            ok.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    engine.zoneRespondInvite(z.req, true);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp1 = margins(0, dpi(36), 0, 0, dpi(5), 0);
+            lp1.weight = 1f;
+            row.addView(ok, lp1);
+            TextView no = chip("拒绝");
+            no.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    engine.zoneRespondInvite(z.req, false);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp2 = margins(0, dpi(36), 0, 0, 0, 0);
+            lp2.weight = 1f;
+            row.addView(no, lp2);
+            pc.addView(row);
+            zoneBody.addView(pc, margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
+        }
+
+        // ── 服务端收到的加入申请（同意/拒绝）──
+        for (final Engine.ZoneReq z : applies) {
+            LinearLayout pc = zoneBaseCard(WARN);
+            pc.addView(text("「" + (z.name.isEmpty() ? z.peer : z.name) + "」申请加入私域", 12.5f, FG, true));
+            if (!simpleZone) {
+                pc.addView(text("同意后它离开公域、切换到本私域的专用端口（" + port + "），成为私域成员。",
+                        10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(3), 0, dpi(5)));
+            }
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            TextView ok = chip("同意");
+            styleChip(ok, true, "同意");
+            ok.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String err = engine.zoneRespondApply(z.req, true);
+                    if (err != null && !err.isEmpty()) toast(err);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp1 = margins(0, dpi(36), 0, 0, dpi(5), 0);
+            lp1.weight = 1f;
+            row.addView(ok, lp1);
+            TextView no = chip("拒绝");
+            no.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    engine.zoneRespondApply(z.req, false);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp2 = margins(0, dpi(36), 0, 0, 0, 0);
+            lp2.weight = 1f;
+            row.addView(no, lp2);
+            pc.addView(row);
+            zoneBody.addView(pc, margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
+        }
+
+        // ── 分类（★ 2.54：没打开域的设备完全隐身，不进任何列表/标记）──
+        final List<Discovery.Peer> publicMembers = new ArrayList<Discovery.Peer>();
+        final List<Discovery.Peer> greenMembers = new ArrayList<Discovery.Peer>();
+        final List<Discovery.Peer> yellowPeers = new ArrayList<Discovery.Peer>();
+        final List<Discovery.Peer> redServers = new ArrayList<Discovery.Peer>();
+        Discovery.Peer masterPeer = null;
+        for (Discovery.Peer p : peerList) {
+            if (p == null || !p.zoneOn || p.zoneState <= 0) {
+                continue;
+            }
+            String pm = p.zoneMode == null ? "" : p.zoneMode;
+            if (pm.isEmpty()) {
+                pm = (p.zoneServer || (p.zoneMaster != null && !p.zoneMaster.isEmpty())) ? "private" : "";
+            }
+            if (pm.isEmpty()) {
+                continue;
+            }
+            if ("public".equals(pm) && p.online()) {
+                publicMembers.add(p);
+                yellowPeers.add(p);
+            }
+            if ("private".equals(pm)) {
+                if (server) {
+                    if (p.online() && meId.equals(p.zoneMaster) && p.zoneState > 0
+                            && !engine.zoneKickHides(p.nodeId) && engine.zoneWhitelistAllows(p)) {
+                        greenMembers.add(p);
+                    }
+                } else if (joined) {
+                    if (p.nodeId.equals(master)) {
+                        masterPeer = p;
+                    } else if (p.online() && master.equals(p.zoneMaster) && p.zoneState > 0) {
+                        greenMembers.add(p);
+                    }
+                }
+                // ★ 2.75（用户第 1 条）：未加入的私域不可见 —— 不再收集/渲染其它私域服务端。
+            }
+        }
+
+        // ★ 2.75（用户第 1、4 条）：域只保留「公域」「私域」两个框；未加入的私域不可见，
+        //   私域只能由服务端邀请加入（不再渲染红区/申请加入）。简洁模式隐藏长说明与白名单，
+        //   详细模式才显示白名单。
+        boolean detailZone = viewMode == MODE_DETAIL;
+        // ★ 2.54.17（用户第 3 条）：域未开启时公域/私域两个框都不显示，只留上方两个按键。
+        if (zoneOn) {
+            // ── 公域框（简洁档在私域模式下不显示空公域框）──
+            boolean showPub = "public".equals(mode) || !simpleZone;
+            if (showPub) {
+            LinearLayout pub = zoneSection("公域", ACC);
+            if ("public".equals(mode)) {
+                List<View> pubCards = new ArrayList<View>();
+                pubCards.add(buildZoneLocalCard(st, mic, false, false, "", false));
+                for (Discovery.Peer p : publicMembers) {
+                    pubCards.add(buildZonePublicCard(p));
+                }
+                addCardGrid(pub, pubCards);
+                if (publicMembers.isEmpty() && !simpleZone) {
+                    pub.addView(text("公域里暂时只有本机：其它设备打开域后会自动出现在这里并声音互通。", 11f, DIM, false));
+                }
+            } else {
+                pub.addView(text("本机在私域中，暂离公域 · 公域在线 " + (1 + yellowPeers.size()) + " 台", 11f, DIM, false));
+            }
+            zoneBody.addView(pub, margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
+            }
+
+            // ── 私域框：简洁档在公域且没开私域服务端/没加入时不显示空私域框 ──
+            boolean showPriv = "private".equals(mode) || server || joined || !simpleZone;
+            if (showPriv) {
+            LinearLayout priv = zoneSection("私域", OK);
+            if ("private".equals(mode)) {
+                List<View> greenCards = new ArrayList<View>();
+                greenCards.add(buildZoneLocalCard(st, mic, server, joined, masterName, true));
+                if (joined && masterPeer != null) {
+                    greenCards.add(buildZoneServerCard(masterPeer));
+                }
+                for (final Discovery.Peer p : greenMembers) {
+                    greenCards.add(buildZoneMemberCard(p, server, peerList));
+                }
+                addCardGrid(priv, greenCards);
+                if (server && greenMembers.isEmpty() && !simpleZone) {
+                    priv.addView(text("私域里还没有成员：从下方「可邀请进私域的公域设备」中邀请；对方手动同意（互为白名单会自动接受）后自动切到专用端口。", 11f, DIM, false));
+                }
+                if (server) {
+                    priv.addView(text("可邀请进私域的公域设备（仅服务端可见）", 11.5f, WARN, true),
+                            margins(MATCH, WRAP, 0, dpi(8), 0, dpi(4)));
+                    if (yellowPeers.isEmpty()) {
+                        if (!simpleZone) {
+                            priv.addView(text("暂时没有可邀请的公域设备（没打开域的不显示、也不能被加入任何域）。", 11f, DIM, false));
+                        }
+                    } else {
+                        List<View> yellowCards = new ArrayList<View>();
+                        for (final Discovery.Peer p : yellowPeers) {
+                            yellowCards.add(buildZoneYellowCard(p, true, outInvites, peerList));
+                        }
+                        addCardGrid(priv, yellowCards);
+                    }
+                }
+            } else if (!simpleZone) {
+                priv.addView(text("未加入私域：未加入的私域不可见，只能由私域服务端发出邀请后加入。", 11f, DIM, false));
+            }
+            if (detailZone) {
+                priv.addView(buildZoneListSection(
+                        "私域设备白名单（服务端）", "为空=不限制；非空仅名单内设备可被邀请/加入。在可邀请/成员卡片上维护。",
+                        whitelist, true, peerList), margins(MATCH, WRAP, 0, dpi(8), 0, 0));
+                priv.addView(buildZoneListSection(
+                        "可信私域白名单（本机）", "为空=不限制；非空只接受名单内服务端的邀请。与服务端白名单互相包含时，邀请会自动接受（类似智连）。",
+                        trusted, false, peerList), margins(MATCH, WRAP, 0, dpi(8), 0, 0));
+            }
+            zoneBody.addView(priv, margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
+            }
+        }
+
+        if (!simpleZone) {
+        String roleText;
+        if (!zoneOn) {
+            roleText = "域已关闭：本机完全隐身（不能被加入任何域，也不会被标记）";
+        } else if ("private".equals(mode)) {
+            roleText = server ? ("本机在私域（服务端）· 专用端口 " + port)
+                    : ("本机在私域「" + masterName + "」· 专用端口 " + (port > 0 ? String.valueOf(port) : "协商中"));
+        } else {
+            roleText = "本机在公域 · 所有打开域的设备自动互通";
+        }
+        int activeCount = !zoneOn ? 0 : (1 + ("public".equals(mode) ? publicMembers.size() : greenMembers.size()));
+        zoneBody.addView(text(roleText + (zoneOn ? ("；当前域在线 " + activeCount + " 台（含本机）") : ""),
+                10.5f, DIM, false), margins(MATCH, WRAP, 0, 0, 0, dpi(2)));
+        }
+    }
+
+    private boolean zoneSimpleUi() {
+        return viewMode != MODE_DETAIL;
+    }
+
+    private LinearLayout zoneBaseCard(int color) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(roundRect(Palette.PILL_BG, dp(12), color, Math.max(1, dpi(1))));
+        c.setPadding(dpi(10), dpi(9), dpi(10), dpi(9));
+        return c;
+    }
+
+    private TextView zoneRoleTag(Discovery.Peer p) {
+        int ps = Math.max(0, Math.min(2, p.zoneState));
+        if (ps == 2) {
+            return text("出声", 11f, WARN, true);
+        }
+        if (ps == 1) {
+            return text("激活" + (p.zoneMic ? " · 含麦克风" : ""), 11f, OK, true);
+        }
+        return text("未参与", 11f, DIM, true);
+    }
+
+    private View buildZoneLocalCard(int st, boolean mic, boolean server, boolean joined,
+                                    String masterName, boolean privateCtx) {
+        LinearLayout c = zoneBaseCard(OK);
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.HORIZONTAL);
+        h.setGravity(Gravity.CENTER_VERTICAL);
+        h.addView(text(engine.localName() + "（本机）", 12.5f, FG, true),
+                new LinearLayout.LayoutParams(0, WRAP, 1f));
+        String role;
+        if (privateCtx) {
+            role = server ? "私域服务端" : (joined ? "私域成员" : "本机");
+        } else {
+            role = "公域";
+        }
+        if (!zoneSimpleUi()) {
+            h.addView(text(role, 10.5f, DIM, false), margins(WRAP, WRAP, 0, 0, dpi(6), 0));
+        }
+        h.addView(text(st == 2 ? "出声" : "激活" + (mic && !zoneSimpleUi() ? " · 含麦克风" : ""),
+                11f, st == 2 ? WARN : OK, true));
+        c.addView(h);
+        final boolean speaker = st == 2;
+        TextView outBtn = chip("出声");
+        styleChip(outBtn, speaker, "出声");
+        outBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                engine.zoneSetRole(speaker ? 1 : 2);
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        String micLabel = zoneSimpleUi() ? "麦克风" : ("附带麦克风：" + (mic ? "开" : "关"));
+        TextView micBtn = chip(micLabel);
+        styleChip(micBtn, mic && st == 1, micLabel);
+        micBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                engine.zoneSetMic(!engine.zoneMic());
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        // ★ 2.68：与域里其它设备卡片统一 —— 「出声」整行等宽；本机独有的「附带麦克风」另起一行同样整行等宽。
+        c.addView(outBtn, margins(MATCH, dpi(34), 0, dpi(5), 0, 0));
+        c.addView(micBtn, margins(MATCH, dpi(34), 0, dpi(5), 0, 0));
+        // ★ 2.54.1：卡片音量可调（本机域收听音量 0~200%）
+        c.addView(zoneVolRow(null, engine.zoneLocalGain()), margins(MATCH, WRAP, 0, 0, 0, dpi(2)));
+        int port = engine.zonePort();
+        String note;
+        if (!privateCtx) {
+            note = "公域 · 与所有打开域的设备自动声音互通";
+        } else {
+            note = server ? ("本机作为私域服务端主持私域 · 专用端口 " + port)
+                    : ("已加入「" + (masterName == null ? "" : masterName) + "」的私域 · 专用端口 "
+                        + (port > 0 ? String.valueOf(port) : "协商中"));
+        }
+        if (st == 2 && mic) {
+            note += "；出声时已自动忽略麦克风（防回声/啸叫）";
+        } else if (st == 2) {
+            note += engine.zoneHeadphonesConnected()
+                    ? "；正在出声（本机播放整个" + (privateCtx ? "私域" : "域") + "混合声 · 已连接耳机走耳机）"
+                    : "；正在出声（扬声器外放整个" + (privateCtx ? "私域" : "域") + "混合声）";
+        } else {
+            note += "；激活（加入域 · 本机静音，采集照常发送；点「出声」由本机播放整个" + (privateCtx ? "私域" : "域") + "混合声）";
+        }
+        if (!zoneSimpleUi()) {
+            c.addView(text(note, 10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        }
+        return c;
+    }
+
+    /**
+     * ★ 2.54.3：域卡片上的设备音量滑杆（0~200%）。targetPeer 为 null = 本机域音量；
+     * 否则是那台设备的域音量（发控制消息让它本机改，全域网内同步）。
+     */
+    private LinearLayout zoneVolRow(final Discovery.Peer targetPeer, float value) {
+        final boolean local = targetPeer == null;
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(text("音量", 10.5f, DIM, false), new LinearLayout.LayoutParams(dpi(34), WRAP));
+        final SeekBar bar = new SeekBar(this);
+        bar.setMax(200);
+        int pct = Math.round(Math.max(0f, Math.min(2f, value)) * 100f);
+        bar.setProgress(pct);
+        bar.setProgressTintList(ColorStateList.valueOf(ACC));
+        bar.setThumbTintList(ColorStateList.valueOf(ACC));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dpi(30));
+        blp.weight = 1f;
+        row.addView(bar, blp);
+        final TextView val = text(pct + "%", 10.5f, DIM, false);
+        val.setGravity(Gravity.END);
+        val.setTypeface(Typeface.MONOSPACE);
+        row.addView(val, new LinearLayout.LayoutParams(dpi(40), WRAP));
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                setTextIfChanged(val, progress + "%");
+                if (!fromUser) {
+                    return;
+                }
+                float g = progress / 100f;
+                if (local) {
+                    engine.setZoneLocalGain(g);
+                } else {
+                    String err = engine.zoneSetPeerVolume(targetPeer, g);
+                    if (err != null && !err.isEmpty()) {
+                        toast(err);
+                    }
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) {
+                zoneVolDragging = true;
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+                zoneVolDragging = false;
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        return row;
+    }
+
+    private View buildZonePublicCard(final Discovery.Peer p) {
+        LinearLayout c = zoneBaseCard(OK);
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.HORIZONTAL);
+        h.setGravity(Gravity.CENTER_VERTICAL);
+        h.addView(text(p.label(), 12.5f, FG, true), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        if (!zoneSimpleUi() && p.platform != null && !p.platform.isEmpty()) {
+            h.addView(text(p.platform, 10.5f, DIM, false), margins(WRAP, WRAP, 0, 0, dpi(6), 0));
+        }
+        h.addView(zoneRoleTag(p));
+        c.addView(h);
+        final int nextState = p.zoneState == 2 ? 1 : 2;
+        TextView outBtn = chip("出声");
+        styleChip(outBtn, p.zoneState == 2, "出声");
+        outBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String err = engine.zoneSetMemberRole(p, nextState);
+                if (err != null && !err.isEmpty()) toast(err);
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        c.addView(outBtn, margins(MATCH, dpi(34), 0, dpi(5), 0, 0));
+        if (p.host != null && !p.host.isEmpty()) {
+            c.addView(zoneVolRow(p, engine.zonePeerVolume(p)), margins(MATCH, WRAP, 0, dpi(2), 0, 0));
+        }
+        if (!zoneSimpleUi()) {
+            c.addView(text(p.zoneState == 2 ? "打开域 · 公域自动互通 · 正在出声（本机播放）"
+                            : "打开域 · 公域自动互通 · 激活（本机静音，不播放）",
+                    10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        }
+        return c;
+    }
+
+    private View buildZoneServerCard(final Discovery.Peer p) {
+        LinearLayout c = zoneBaseCard(OK);
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.HORIZONTAL);
+        h.setGravity(Gravity.CENTER_VERTICAL);
+        h.addView(text(p.label(), 12.5f, FG, true), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        if (!zoneSimpleUi()) {
+            h.addView(text("私域服务端", 10.5f, DIM, false), margins(WRAP, WRAP, 0, 0, dpi(6), 0));
+        }
+        h.addView(zoneRoleTag(p));
+        c.addView(h);
+        // ★ 2.68：服务端卡片也统一带整行等宽的「出声」按钮（同域成员可远程切服务端出声/激活）
+        final int nextState = p.zoneState == 2 ? 1 : 2;
+        TextView outBtn = chip("出声");
+        styleChip(outBtn, p.zoneState == 2, "出声");
+        outBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String err = engine.zoneSetMemberRole(p, nextState);
+                if (err != null && !err.isEmpty()) toast(err);
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        c.addView(outBtn, margins(MATCH, dpi(34), 0, dpi(5), 0, 0));
+        if (p.host != null && !p.host.isEmpty()) {
+            c.addView(zoneVolRow(p, engine.zonePeerVolume(p)), margins(MATCH, WRAP, 0, dpi(2), 0, 0));
+        }
+        int port = engine.zonePort();
+        if (!zoneSimpleUi()) {
+            c.addView(text("服务端「" + p.label() + "」正在主持本私域 · 专用端口 "
+                            + (port > 0 ? String.valueOf(port) : "协商中") + (p.online() ? "" : "（离线）"),
+                    10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        }
+        return c;
+    }
+
+    private View buildZoneMemberCard(final Discovery.Peer p, final boolean server,
+                                     final List<Discovery.Peer> peerList) {
+        LinearLayout c = zoneBaseCard(OK);
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.HORIZONTAL);
+        h.setGravity(Gravity.CENTER_VERTICAL);
+        h.addView(text(p.label(), 12.5f, FG, true), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        if (!zoneSimpleUi()) {
+            h.addView(text("私域成员", 10.5f, DIM, false), margins(WRAP, WRAP, 0, 0, dpi(6), 0));
+        }
+        h.addView(zoneRoleTag(p));
+        c.addView(h);
+        final int nextState = p.zoneState == 2 ? 1 : 2;
+        TextView outBtn = chip("出声");
+        styleChip(outBtn, p.zoneState == 2, "出声");
+        outBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String err = engine.zoneSetMemberRole(p, nextState);
+                if (err != null && !err.isEmpty()) toast(err);
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        c.addView(outBtn, margins(MATCH, dpi(34), 0, dpi(5), 0, 0));
+        if (p.host != null && !p.host.isEmpty()) {
+            c.addView(zoneVolRow(p, engine.zonePeerVolume(p)), margins(MATCH, WRAP, 0, dpi(2), 0, 0));
+        }
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        if (server) {
+            TextView wl = chip(engine.zoneWhitelistHas(p) ? "移出白名单" : "加入白名单");
+            wl.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (engine.zoneWhitelistHas(p)) engine.zoneWhitelistRemove(p.nodeId);
+                    else engine.zoneWhitelistAdd(p.nodeId);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp = margins(0, dpi(34), 0, 0, dpi(5), 0);
+            lp.weight = 1f;
+            actions.addView(wl, lp);
+            TextView kick = chip("移出私域");
+            kick.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String err = engine.zoneKick(p);
+                    toast(err == null || err.isEmpty() ? "已请对方离开私域（回到公域）" : err);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp2 = margins(0, dpi(34), 0, 0, 0, 0);
+            lp2.weight = 1f;
+            actions.addView(kick, lp2);
+            c.addView(actions);
+        } else if (!zoneSimpleUi()) {
+            c.addView(text(p.zoneState == 2 ? "正在出声（本机播放整个私域混合声）" : "激活（本机静音，不播放；点「出声」播放）",
+                    10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        }
+        return c;
+    }
+
+    private View buildZoneYellowCard(final Discovery.Peer p, final boolean server,
+                                     List<Engine.ZoneReq> outInvites,
+                                     final List<Discovery.Peer> peerList) {
+        LinearLayout c = zoneBaseCard(WARN);
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.HORIZONTAL);
+        h.setGravity(Gravity.CENTER_VERTICAL);
+        h.addView(text(p.label(), 12.5f, FG, true), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        if (!zoneSimpleUi() && p.platform != null && !p.platform.isEmpty()) {
+            h.addView(text(p.platform, 10.5f, DIM, false), margins(WRAP, WRAP, 0, 0, dpi(6), 0));
+        }
+        h.addView(text("公域", 11f, OK, true));
+        c.addView(h);
+        if (!zoneSimpleUi()) {
+            c.addView(text(server
+                    ? "当前在公域；点「邀请加入」进入私域，对方手动同意（互为白名单会自动接受）后自动切到专用端口。"
+                    : "当前在公域；等待私域服务端邀请（未加入的私域不可见，不支持主动申请）。",
+                    10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(4), 0, dpi(4)));
+        }
+        if (server) {
+            Engine.ZoneReq pending = null;
+            for (Engine.ZoneReq z : outInvites) {
+                if (p.nodeId.equals(z.peer) || (!p.host.isEmpty() && p.host.equals(z.host))) {
+                    pending = z;
+                    break;
+                }
+            }
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            if (pending != null) {
+                final long req = pending.req;
+                TextView wait = chip("已邀请，等对方同意");
+                styleChip(wait, true, "已邀请，等对方同意");
+                wait.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        engine.zoneCancelInvite(req);
+                        zoneSig = "";
+                        refreshNow();
+                    }
+                });
+                LinearLayout.LayoutParams lp = margins(0, dpi(34), 0, 0, dpi(5), 0);
+                lp.weight = 1f;
+                row.addView(wait, lp);
+            } else {
+                TextView inv = chip("邀请加入");
+                styleChip(inv, true, "邀请加入");
+                inv.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        String err = engine.zoneInvite(p);
+                        toast(err == null || err.isEmpty()
+                                ? "已发出私域邀请，等待对方手动同意" : err);
+                        zoneSig = "";
+                        refreshNow();
+                    }
+                });
+                LinearLayout.LayoutParams lp = margins(0, dpi(34), 0, 0, dpi(5), 0);
+                lp.weight = 1f;
+                row.addView(inv, lp);
+            }
+            TextView wl = chip(engine.zoneWhitelistHas(p) ? "移出白名单" : "加入白名单");
+            wl.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (engine.zoneWhitelistHas(p)) engine.zoneWhitelistRemove(p.nodeId);
+                    else engine.zoneWhitelistAdd(p.nodeId);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp2 = margins(0, dpi(34), 0, 0, 0, 0);
+            lp2.weight = 1f;
+            row.addView(wl, lp2);
+            c.addView(row);
+            c.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    ClipData data = ClipData.newPlainText("zone_peer", p.nodeId);
+                    View.DragShadowBuilder shadow = new View.DragShadowBuilder(v);
+                    v.startDragAndDrop(data, shadow, null, 0);
+                    toast("拖到上方绿区即可邀请「" + p.label() + "」进入私域");
+                    return true;
+                }
+            });
+        }
+        return c;
+    }
+
+    private View buildZoneRedCard(final Discovery.Peer p, boolean zoneOn, boolean inPublic,
+                                  String master, Engine.ZoneReq outApply,
+                                  final List<Discovery.Peer> peerList) {
+        LinearLayout c = zoneBaseCard(Palette.ERR);
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.HORIZONTAL);
+        h.setGravity(Gravity.CENTER_VERTICAL);
+        h.addView(text(p.label(), 12.5f, FG, true), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        h.addView(text("私域", 11f, Palette.ERR, true));
+        c.addView(h);
+        int members = 1;
+        for (Discovery.Peer q : peerList) {
+            if (q != null && q.zoneOn && q.online() && p.nodeId.equals(q.zoneMaster) && q.zoneState > 0) {
+                members++;
+            }
+        }
+        String note = "服务端在线 · 在线成员 " + members + " 台（含服务端）";
+        if (engine.zoneTrustedHas(p)) {
+            note += " · 已在可信白名单";
+        }
+        c.addView(text(note, 10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(4), 0, dpi(4)));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        boolean isCurrent = engine.zoneJoined() && p.nodeId.equals(master);
+        boolean applying = outApply != null && p.nodeId.equals(outApply.peer);
+        if (isCurrent) {
+            TextView cur = chip("当前所在私域");
+            styleChip(cur, true, "当前所在私域");
+            LinearLayout.LayoutParams lp = margins(0, dpi(34), 0, 0, dpi(5), 0);
+            lp.weight = 1f;
+            row.addView(cur, lp);
+        } else if (applying) {
+            TextView cancel = chip("已申请 · 点此取消");
+            styleChip(cancel, true, "已申请 · 点此取消");
+            cancel.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    engine.zoneCancelApply();
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp = margins(0, dpi(34), 0, 0, dpi(5), 0);
+            lp.weight = 1f;
+            row.addView(cancel, lp);
+        } else if (!engine.zoneTrustedAllows(p)) {
+            TextView warn = chip("不在可信白名单");
+            LinearLayout.LayoutParams lp = margins(0, dpi(34), 0, 0, dpi(5), 0);
+            lp.weight = 1f;
+            row.addView(warn, lp);
+        } else if (!inPublic) {
+            TextView msg = chip(zoneOn ? "在私域中，先退出" : "先打开域");
+            LinearLayout.LayoutParams lp = margins(0, dpi(34), 0, 0, dpi(5), 0);
+            lp.weight = 1f;
+            row.addView(msg, lp);
+        } else {
+            TextView apply = chip("申请加入");
+            styleChip(apply, true, "申请加入");
+            apply.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String err = engine.zoneApply(p);
+                    toast(err == null || err.isEmpty()
+                            ? "已提交加入申请，等待服务端同意（同意后离开公域、切到专用端口）" : err);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp = margins(0, dpi(34), 0, 0, dpi(5), 0);
+            lp.weight = 1f;
+            row.addView(apply, lp);
+        }
+        TextView tr = chip(engine.zoneTrustedHas(p) ? "移出可信" : "设为可信");
+        tr.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (engine.zoneTrustedHas(p)) engine.zoneTrustedRemove(p.nodeId);
+                else engine.zoneTrustedAdd(p.nodeId);
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        LinearLayout.LayoutParams lp2 = margins(0, dpi(34), 0, 0, 0, 0);
+        lp2.weight = 1f;
+        row.addView(tr, lp2);
+        c.addView(row);
+        return c;
+    }
+
+    private LinearLayout buildZoneListSection(String title, String help, List<String> ids,
+                                              final boolean whitelist,
+                                              List<Discovery.Peer> peers) {
+        LinearLayout box = zoneSection(title, DIM);
+        box.addView(text(help, 10.5f, DIM, false), margins(MATCH, WRAP, 0, 0, 0, dpi(5)));
+        if (ids == null || ids.isEmpty()) {
+            box.addView(text("未设置（不限制）", 11f, DIM, false));
+            return box;
+        }
+        for (final String ident : ids) {
+            String label = ident;
+            for (Discovery.Peer p : peers) {
+                if (p == null) continue;
+                if (ident.equalsIgnoreCase(p.nodeId) || ident.equalsIgnoreCase(p.name)) {
+                    label = p.label();
+                    break;
+                }
+            }
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.addView(text(label, 11.5f, FG, false), new LinearLayout.LayoutParams(0, WRAP, 1f));
+            TextView rm = chip("移除");
+            rm.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (whitelist) engine.zoneWhitelistRemove(ident);
+                    else engine.zoneTrustedRemove(ident);
+                    zoneSig = "";
+                    refreshNow();
+                }
+            });
+            row.addView(rm, margins(WRAP, dpi(30), 0, 0, 0, 0));
+            box.addView(row, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(2)));
+        }
+        TextView clear = chip("清空白名单");
+        clear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (whitelist) engine.zoneWhitelistClear();
+                else engine.zoneTrustedClear();
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        box.addView(clear, margins(WRAP, dpi(32), 0, dpi(4), 0, 0));
+        return box;
+    }
+
+    /**
+     * ★ 2.56 真机实测：私域里默认送「设备媒体声」（Android 10+ 需 MediaProjection 授权）。
+     * 进入私域且没有授权时主动弹一次系统窗口；授权回来后 onProjectionGranted 会接手重建采集。
+     * 用户拒绝后不反复弹 —— 可在私域页打开「附带麦克风」改用麦克风。
+     */
+    private boolean zoneBtProjAsked = false;
+
+    private void maybeRequestZoneProjection() {
+        if (!engine.zoneInDomain()) {
+            zoneProjAsked = false;
+            zoneBtProjAsked = false;
+            return;
+        }
+        if (engine.sourceKind() != AudioSend.SRC_PLAYBACK) {
+            return;      // 已切到麦克风
+        }
+        if (engine.hasProjection()) {
+            zoneProjAsked = true;
+            return;
+        }
+        // ★ 2.75/2.54.19：已配对且当前路由可用 → 无线调试直接采音，**不弹任何系统窗口**。
+        //   蓝牙 A2DP/BLE 输出激活时，部分机型（K90 Android 17）REMOTE_SUBMIX 采到全零，
+        //   必须改走系统投屏授权；即使用户中途接通蓝牙，也允许再弹一次应用内提示。
+        // ★ 2.54.20：域内「出声」(state=2) 本机在放域混合声，REMOTE_SUBMIX 会把媒体改道到
+        //   remote_submix —— 系统音量键只调 virtual 设备索引，真实扬声器/耳机音量调不动
+        //   （K90 出声很轻且关不掉）。出声时也必须走系统投屏授权，让媒体输出直通。
+        boolean needPlaybackOutput = engine.needsProjectionForPlayback();
+        boolean btBlocks = ElevatedAdb.mediaRouteBlocksElevated(this);
+        if (!btBlocks && !needPlaybackOutput) {
+            zoneBtProjAsked = false;
+        }
+        if (!needPlaybackOutput && ElevatedAdb.canUseElevatedForRoute(this)) {
+            return;
+        }
+        if (btBlocks || needPlaybackOutput) {
+            if (zoneBtProjAsked) {
+                return;
+            }
+            zoneBtProjAsked = true;
+        } else if (zoneProjAsked) {
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            zoneProjAsked = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        zoneProjAsked = true;
+        showCapturePrompt(CAP_PROMPT_ZONE, null);
+    }
+
+    /** ★ 2.94：收到电脑发来的自动化分享时弹确认框（每 150ms 刷新只弹一次；待确认仍可在自动化页再打开）。 */
+    private void maybeShowAutomationShareDialog() {
+        if (engine == null) {
+            return;
+        }
+        List<Engine.SharedAutomation> pending = engine.pendingAutomationShares();
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        for (Engine.SharedAutomation sa : pending) {
+            if (sa == null) {
+                continue;
+            }
+            if (sa.shareId.equals(automationSharePromptedKey)) {
+                continue;
+            }
+            automationSharePromptedKey = sa.shareId;
+            showAutomationShareDialog(sa);
+            return;
+        }
+    }
+
+    /** ★ 2.94：电脑→手机自动化直传确认框（来源 + 规则摘要 + 冲突选择 + 信任此电脑 + 拒绝）。 */
+    private void showAutomationShareDialog(final Engine.SharedAutomation sa) {
+        if (sa == null) {
+            return;
+        }
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
+        int pad = dpi(16);
+        box.setPadding(pad, pad, pad, pad);
+        box.addView(text("接收电脑自动化", 16f, FG, true));
+        StringBuilder msg = new StringBuilder();
+        msg.append("来自电脑「").append(sa.fromName.isEmpty() ? "电脑" : sa.fromName)
+                .append("」").append(sa.host.isEmpty() ? "" : "（" + sa.host + "）").append("：\n\n");
+        msg.append(sa.summary);
+        msg.append("\n\n");
+        if (sa.hasConflict) {
+            msg.append("本机已有同名规则").append(sa.conflictNames)
+                    .append("（ID 不同）。直接接收不会自动覆盖，请选择「覆盖并接收」或「另存副本」。");
+        } else if (sa.updatesExisting) {
+            msg.append("本机已有同 ID 规则：接收后会更新它（手机端只读，可随时点「运行」执行）。");
+        } else {
+            msg.append("接收后会新增到本机自动化（手机端只读，可随时点「运行」执行）。");
+        }
+        TextView body = text(msg.toString(), 12f, FG, false);
+        body.setLineSpacing(dp(3), 1f);
+        box.addView(body, margins(MATCH, WRAP, 0, dpi(8), 0, dpi(8)));
+
+        final android.widget.CheckBox trust = new android.widget.CheckBox(this);
+        trust.setText("信任这台电脑，以后自动接收（冲突仍不自动覆盖）");
+        trust.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        trust.setTextColor(DIM);
+        trust.setPadding(0, 0, 0, 0);
+        box.addView(trust, margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        if (sa.hasConflict) {
+            TextView overwrite = chip("覆盖并接收");
+            styleChip(overwrite, true, "覆盖并接收");
+            overwrite.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    d.dismiss();
+                    String res = engine.acceptAutomationShare(sa.shareId,
+                            trust.isChecked(), "overwrite");
+                    automationSharePromptedKey = "";
+                    toast(res);
+                    hintWifiLocationIfNeeded();
+                    refreshAutomationIfActive();
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp1 = margins(0, dpi(44), 0, 0, dpi(4), 0);
+            lp1.weight = 1f;
+            btns.addView(overwrite, lp1);
+
+            TextView copy = chip("另存副本");
+            copy.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    d.dismiss();
+                    String res = engine.acceptAutomationShare(sa.shareId,
+                            trust.isChecked(), "copy");
+                    automationSharePromptedKey = "";
+                    toast(res);
+                    hintWifiLocationIfNeeded();
+                    refreshAutomationIfActive();
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp2 = margins(0, dpi(44), 0, 0, dpi(4), 0);
+            lp2.weight = 1f;
+            btns.addView(copy, lp2);
+        } else {
+            TextView ok = chip("接收");
+            styleChip(ok, true, "接收");
+            ok.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    d.dismiss();
+                    String res = engine.acceptAutomationShare(sa.shareId,
+                            trust.isChecked(), "");
+                    automationSharePromptedKey = "";
+                    toast(res);
+                    hintWifiLocationIfNeeded();
+                    refreshAutomationIfActive();
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams lp1 = margins(0, dpi(44), 0, 0, dpi(6), 0);
+            lp1.weight = 1f;
+            btns.addView(ok, lp1);
+        }
+        TextView no = chip("拒绝");
+        no.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                String res = engine.rejectAutomationShare(sa.shareId);
+                automationSharePromptedKey = "";
+                toast(res);
+                refreshAutomationIfActive();
+                refreshNow();
+            }
+        });
+        LinearLayout.LayoutParams lp3 = margins(0, dpi(44), 0, 0, 0, 0);
+        lp3.weight = 1f;
+        btns.addView(no, lp3);
+        box.addView(btns);
+        showModernDialog(d, box, 500f);
+    }
+
+    /** 收到新邀请时弹一个深色对话框：必须由用户在本机手动同意/拒绝。 */
+    private void maybeShowZoneInviteDialog() {
+        List<Engine.ZoneReq> invs = engine.zoneInvites();
+        if (invs == null || invs.isEmpty()) {
+            return;
+        }
+        for (Engine.ZoneReq z : invs) {
+            if (z.req == zoneDialogReq) {
+                continue;
+            }
+            zoneDialogReq = z.req;
+            showZoneInviteDialog(z);
+            return;
+        }
+    }
+
+    private void showZoneInviteDialog(final Engine.ZoneReq inv) {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
+        int pad = dpi(16);
+        box.setPadding(pad, pad, pad, pad);
+        box.addView(text("私域邀请", 16f, FG, true));
+        TextView msg = text("「" + (inv.name.isEmpty() ? inv.peer : inv.name)
+                + "」邀请你加入它的私域。\n\n同意后本机离开公域进入该私域，并自动切换到服务端协商的专用端口"
+                + (inv.port >= 1024 && inv.port <= 65534 ? "（" + inv.port + "）" : "")
+                + "（默认激活：本机不播放；需要本机播放时可再打开「出声」）；"
+                + "拒绝后保持当前状态。只有你手动同意后才会加入。", 12f, FG, false);
+        msg.setLineSpacing(dp(3), 1f);
+        box.addView(msg, margins(MATCH, WRAP, 0, dpi(8), 0, dpi(12)));
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView ok = chip("同意加入");
+        styleChip(ok, true, "同意加入");
+        ok.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                engine.zoneRespondInvite(inv.req, true);
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        LinearLayout.LayoutParams lp1 = margins(0, dpi(44), 0, 0, dpi(6), 0);
+        lp1.weight = 1f;
+        btns.addView(ok, lp1);
+        TextView no = chip("拒绝");
+        no.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                engine.zoneRespondInvite(inv.req, false);
+                zoneSig = "";
+                refreshNow();
+            }
+        });
+        LinearLayout.LayoutParams lp2 = margins(0, dpi(44), 0, 0, dpi(6), 0);
+        lp2.weight = 1f;
+        btns.addView(no, lp2);
+        TextView later = chip("稍后");
+        later.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams lp3 = margins(0, dpi(44), 0, 0, 0, 0);
+        lp3.weight = 1f;
+        btns.addView(later, lp3);
+        box.addView(btns);
+        showModernDialog(d, box, 480f);
+    }
+
+    /**
+     * ★ 2.67：域分区里的设备卡片在平板上也按列排（竖屏 2 列 / 横屏 3 列），手机仍单列整宽。
+     * 每行卡片等宽等高，最后一行不足 cols 张时用不可见占位格补齐，列边缘与上一行对齐。
+     */
+    private void addCardGrid(LinearLayout parent, List<View> cards) {
+        if (cards == null || cards.isEmpty()) {
+            return;
+        }
+        int cols = gridColumns();
+        if (cols <= 1) {
+            for (View v : cards) {
+                parent.addView(v, margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+            }
+            return;
+        }
+        int gap = dpi(8);
+        int n = cards.size();
+        for (int start = 0; start < n; start += cols) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setBaselineAligned(false);
+            for (int c = 0; c < cols; c++) {
+                int idx = start + c;
+                View cell;
+                if (idx < n) {
+                    cell = cards.get(idx);
+                } else {
+                    cell = new View(this);
+                    cell.setVisibility(View.INVISIBLE);
+                }
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        idx < n ? MATCH : WRAP, 1f);
+                lp.leftMargin = c == 0 ? 0 : gap / 2;
+                lp.rightMargin = c == cols - 1 ? 0 : gap / 2;
+                row.addView(cell, lp);
+            }
+            parent.addView(row, margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+        }
+    }
+
+    private LinearLayout zoneSection(String title, int color) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(Palette.PILL_BG, dp(14), color, Math.max(1, dpi(1))));
+        box.setPadding(dpi(10), dpi(8), dpi(10), dpi(10));
+        box.addView(text(title, 12f, color, true), margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+        return box;
+    }
+
+    // ────────────────────────────── ★ 2026-12-19：收到新版安装包提示（手动确认） ──────────────────────────────
+
+    /** 用户点过「稍后」的版本号：只隐藏顶部提示，设置 → 关于 里仍可随时确认安装。 */
+    private String updateDismissedVersion() {
+        try {
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getString("update_dismissed_version", "");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private void dismissUpdateVersion(String version) {
+        try {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString("update_dismissed_version", version == null ? "" : version).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * ★ 2.65.1：已配对无线调试 Elevated 时，收到新版 APK（已下载+SHA256 校验）直接让 shell 助手
+     * {@code pm install -r} 静默覆盖安装，不需要用户点系统安装器、不需要「安装未知应用」权限。
+     * 每个版本只自动试一次；失败则回退原来的顶部提示条 + 手动安装。
+     */
+    private void maybeAutoInstallUpdate() {
+        if (autoInstallingUpdate || !ElevatedAdb.isPaired(this)) {
+            return;
+        }
+        Updater u = engine.updater();
+        Updater.Status st = engine.updateStatus();
+        if (u == null || st == null || !st.available || !"ready".equals(st.state)) {
+            return;
+        }
+        if (st.version.equals(autoInstallTriedVersion)) {
+            return;
+        }
+        autoInstallingUpdate = true;
+        autoInstallTriedVersion = st.version;
+        final android.content.Context appCtx = getApplicationContext();
+        final Updater updater = u;
+        toast("已配对无线调试：正在自动安装新版 v" + st.version + "（无需手动确认）…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final Updater.InstallResult res = updater.installSilently(appCtx);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        autoInstallingUpdate = false;
+                        if (res.code == Updater.INSTALL_OK) {
+                            toast(res.message);
+                        } else {
+                            toast(res.message + "（已回退为手动安装）");
+                            refreshNow();
+                        }
+                    }
+                });
+            }
+        }, "am-auto-update").start();
+    }
+
+    /** 顶部更新提示条：只有「已下载并校验好、等待用户确认」或「正在接收」时才显示。 */
+    private void refreshUpdateBanner() {
+        if (updateBanner == null) {
+            return;
+        }
+        Updater.Status st = engine.updateStatus();
+        if (st == null) {
+            updateBanner.setVisibility(View.GONE);
+            return;
+        }
+        if (st.available && !st.version.equals(updateDismissedVersion())) {
+            String src = st.sourceName.isEmpty() ? "局域网设备" : st.sourceName;
+            if (ElevatedAdb.isPaired(this) && "ready".equals(st.state)) {
+                setTextIfChanged(updateBanner, "⬆ 收到新版 v" + st.version + "（来自「" + src
+                        + "」，已校验）· 已配对无线调试，正在自动安装…");
+            } else {
+                setTextIfChanged(updateBanner, "⬆ 收到新版 v" + st.version + "（来自「" + src
+                        + "」，已校验）· 点此确认安装");
+            }
+            updateBanner.setTextColor(WARN);
+            updateBanner.setVisibility(View.VISIBLE);
+        } else if ("downloading".equals(st.state) && st.progress > 0) {
+            setTextIfChanged(updateBanner, "正在接收新版手机安装包（" + st.progress + "%）…");
+            updateBanner.setTextColor(DIM);
+            updateBanner.setVisibility(View.VISIBLE);
+        } else {
+            updateBanner.setVisibility(View.GONE);
+        }
+    }
+
+    /** 手动确认弹窗：明确告知还需要在系统安装界面点「安装」，本应用不会静默安装。 */
+    private void showUpdateDialog() {
+        final Updater.Status st = engine.updateStatus();
+        if (st == null || !st.available) {
+            toast("还没有收到可安装的新版安装包");
+            return;
+        }
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
+        int pad = dpi(16);
+        box.setPadding(pad, pad, pad, pad);
+
+        box.addView(text("⬆ 发现新版本 v" + st.version, 16f, FG, true));
+        String src = st.sourceName.isEmpty() ? "局域网设备" : st.sourceName;
+        String body = "已从「" + src + "」自动下载并校验（SHA256 一致）。\n"
+                + "当前版本：v" + st.localVersion + " → 新版本：v" + st.version + "\n"
+                + "安装包大小：" + Math.max(1, Math.round(st.size / 1024f)) + " KB\n\n"
+                + "点「安装更新」只会打开系统安装界面，还需要你在系统界面里点「安装」确认；"
+                + "本应用不会静默安装，也不会自动重启。";
+        TextView info = text(body, 12f, FG, false);
+        info.setLineSpacing(dp(3), 1f);
+        box.addView(info, margins(MATCH, WRAP, 0, dpi(10), 0, dpi(12)));
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView install = chip("安装更新");
+        styleChip(install, true, "安装更新");
+        install.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                installUpdateNow();
+            }
+        });
+        LinearLayout.LayoutParams ilp = margins(0, dpi(46), 0, 0, dpi(8), 0);
+        ilp.weight = 1f;
+        btns.addView(install, ilp);
+
+        TextView later = chip("稍后");
+        later.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dismissUpdateVersion(st.version);
+                d.dismiss();
+                refreshNow();
+            }
+        });
+        LinearLayout.LayoutParams llp = margins(0, dpi(46), 0, 0, 0, 0);
+        llp.weight = 1f;
+        btns.addView(later, llp);
+        box.addView(btns);
+
+        showModernDialog(d, box, 480f);
+    }
+
+    /** 用户已手动确认：再校验一次安装包并打开系统安装器（或先引导开「安装未知应用」权限）。 */
+    private void installUpdateNow() {
+        Updater u = engine.updater();
+        if (u == null) {
+            toast("更新管理器还没就绪，请稍候再试");
+            return;
+        }
+        Updater.InstallResult res = u.installPending(this);
+        if (res.code == Updater.INSTALL_NEED_PERMISSION) {
+            pendingInstallPermission = true;
+        }
+        Toast.makeText(this, res.message, Toast.LENGTH_LONG).show();
+        refreshNow();
     }
 
     /** 刷新「听广播 / 广播我的声音」那一块（状态会随"收到几个包"变，所以每 150ms 一起刷）。 */
@@ -565,27 +2417,28 @@ public class MainActivity extends Activity {
         if (channelNow == null) {
             return;
         }
-        boolean on = engine.isChannelListening();
+        boolean inZone = engine.zoneInDomain();
+        boolean on = !inZone && engine.isChannelListening();
         if (channelChip != null && on != lastChannelOn) {
             lastChannelOn = on;
             styleChip(channelChip, on, "📻 听广播");
         }
-        setTextIfChanged(channelNow, engine.channelStateText());
+        setTextIfChanged(channelNow, inZone ? "域开启中：听广播已关闭" : engine.channelStateText());
         int color = on ? OK : DIM;
         if (channelNow.getCurrentTextColor() != color) {
             channelNow.setTextColor(color);
         }
 
         // ★ 发送侧：📢 广播我的声音
-        boolean bc = engine.isBroadcasting();
+        boolean bc = !inZone && engine.isBroadcasting();
         if (broadcastChip != null && bc != lastBroadcastOn) {
             lastBroadcastOn = bc;
             styleChip(broadcastChip, bc, "📢 广播我的声音");
         }
         if (broadcastNow != null) {
-            setTextIfChanged(broadcastNow, engine.broadcastStateText());
+            setTextIfChanged(broadcastNow, inZone ? "域开启中：广播我的声音已关闭" : engine.broadcastStateText());
             broadcastNow.setVisibility(
-                    (bc || engine.sendTargetCount() > 0) ? View.VISIBLE : View.GONE);
+                    (inZone || bc || engine.sendTargetCount() > 0) ? View.VISIBLE : View.GONE);
             // 目标多的时候用警告色 —— 带宽/分片的代价要显眼，但不拦着用户用
             int bcColor = !bc ? DIM : (engine.sendTargetCount() >= 4 ? WARN : OK);
             if (broadcastNow.getCurrentTextColor() != bcColor) {
@@ -617,20 +2470,36 @@ public class MainActivity extends Activity {
      * "实际在采麦克风、按钮却还是灰的"。
      */
     private void refreshSourceRow() {
-        if (sourceNow == null) {
-            return;
-        }
         boolean supported = engine.playbackSupported();
         boolean sending = engine.senderRunning();
         int state = engine.sourceState();      // 真实状态：OFF / MIC / PLAYBACK
         // 只在状态真的变了才重建按钮背景（150ms 一次，别一直产生垃圾对象）
-        String sig = state + "|" + supported + "|" + sending + "|" + engine.hasProjection();
+        String sig = state + "|" + supported + "|" + sending + "|" + engine.hasProjection()
+                + "|" + Palette.flow + "|" + Palette.revision;
         if (!sig.equals(lastSrcSig)) {
             lastSrcSig = sig;
+            if (srcHalfStyle) {
+                // ★ 2.59：声源半边按键 —— 两个音源互斥，哪一路在采就亮对应半边。
+                styleHalfChip(srcPlaybackBtn, supported && engine.sourceActive(AudioSend.SRC_PLAYBACK),
+                        "本机声音", true);
+                styleHalfChip(srcMicBtn, engine.sourceActive(AudioSend.SRC_MIC), "麦克风", false);
+            } else {
+                // ★ 2.67：平板顶部是独立整键，用普通 chip 样式。
+                styleChip(srcPlaybackBtn, supported && engine.sourceActive(AudioSend.SRC_PLAYBACK),
+                        "本机声音");
+                styleChip(srcMicBtn, engine.sourceActive(AudioSend.SRC_MIC), "麦克风");
+            }
             // 低版本把「本机声音」画成没选中的样子：点了会明确告诉你"不支持"，
             // 而不是选中了却什么也采不到（那正是会误导人的地方）。
-            styleChip(playChip, supported && engine.sourceActive(AudioSend.SRC_PLAYBACK), "🔊 本机声音");
-            styleChip(micChip, engine.sourceActive(AudioSend.SRC_MIC), "🎤 麦克风");
+            if (playChip != null) {
+                styleChip(playChip, supported && engine.sourceActive(AudioSend.SRC_PLAYBACK), "🔊 本机声音");
+            }
+            if (micChip != null) {
+                styleChip(micChip, engine.sourceActive(AudioSend.SRC_MIC), "🎤 麦克风");
+            }
+        }
+        if (sourceNow == null) {
+            return;
         }
         setTextIfChanged(sourceNow, engine.sourceStateText());
         int color = engine.sourceMismatch() ? WARN : (sending ? OK : DIM);
@@ -664,10 +2533,52 @@ public class MainActivity extends Activity {
             listBox.addView(buildEmptyCard());
             return;
         }
+        List<PeerRow> list = new ArrayList<PeerRow>();
         for (Discovery.Peer p : peers) {
             PeerRow r = new PeerRow(p);
             rows.put(Engine.idOf(p), r);
-            listBox.addView(r.card);
+            list.add(r);
+        }
+        layoutPeerCards(list);
+    }
+
+    /**
+     * ★ 2.67：设备卡片按列排布 —— 手机 1 列（原样纵向整宽）；平板竖屏 2 列、横屏 3 列。
+     *
+     * <p>用「行 LinearLayout + 等权重格子」实现：同一行卡片等宽等高；最后一行不足时用不可见占位格补齐，
+     * 并给每个格子相同的左右半间距，保证最后一行的卡片宽度与上面几行严格对齐。
+     */
+    private void layoutPeerCards(List<PeerRow> list) {
+        int cols = gridColumns();
+        if (cols <= 1) {
+            for (PeerRow r : list) {
+                r.card.setLayoutParams(margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+                listBox.addView(r.card);
+            }
+            return;
+        }
+        int gap = dpi(10);
+        int n = list.size();
+        for (int start = 0; start < n; start += cols) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setBaselineAligned(false);
+            for (int c = 0; c < cols; c++) {
+                int idx = start + c;
+                View cell;
+                if (idx < n) {
+                    cell = list.get(idx).card;
+                } else {
+                    cell = new View(this);
+                    cell.setVisibility(View.INVISIBLE);
+                }
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        idx < n ? MATCH : WRAP, 1f);
+                lp.leftMargin = c == 0 ? 0 : gap / 2;
+                lp.rightMargin = c == cols - 1 ? 0 : gap / 2;
+                row.addView(cell, lp);
+            }
+            listBox.addView(row, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
         }
     }
 
@@ -726,6 +2637,14 @@ public class MainActivity extends Activity {
     // ────────────────────────────── 交互 ──────────────────────────────
 
     private void onListenClick(Discovery.Peer p) {
+        if (engine.localPublicZone()) {
+            toast("本机在域中：点对点与广播不可用，请先在「域」分区关闭域");
+            return;
+        }
+        if (Engine.isPublicZonePeer(p) && !engine.isListening(p)) {
+            toast("「" + p.label() + "」已开启域：点对点与广播不可用，请在「域」里互通");
+            return;
+        }
         boolean on = engine.isListening(p);
         engine.setListening(p, !on);
         toast((on ? "已停止收听 " : "开始收听 ") + p.label());
@@ -733,6 +2652,14 @@ public class MainActivity extends Activity {
     }
 
     private void onSendClick(Discovery.Peer p) {
+        if (engine.localPublicZone()) {
+            toast("本机在域中：点对点与广播不可用，请先在「域」分区关闭域");
+            return;
+        }
+        if (Engine.isPublicZonePeer(p) && !engine.isSending(p)) {
+            toast("「" + p.label() + "」已开启域：点对点与广播不可用，请在「域」里互通");
+            return;
+        }
         // ★ 2026-10-16 用户把这件事钉死了：「广播是和路由独立开的。你别混一起了。
         //   广播就是设备想说就说想听就听，但是不能关闭或者开启其他设备的听说。」
         //   所以这里**不再**因为"正在广播"去拦着逐台那个按钮 —— 广播是电台，
@@ -840,15 +2767,7 @@ public class MainActivity extends Activity {
         });
         box.addView(cancel, margins(MATCH, dpi(46), 0, 0, 0, 0));
 
-        d.setContentView(box);
-        Window dw = d.getWindow();
-        if (dw != null) {
-            dw.setBackgroundDrawable(new ColorDrawable(0));
-            dw.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dw.setDimAmount(0.62f);
-            dw.setLayout(MATCH, WRAP);
-        }
-        d.show();
+        showModernDialog(d, box, 480f);
     }
 
     // ★ 2026-11-04（第 4 条）：三档弹窗已删除，改为「按一下换一下」的循环按键（0↔1）。
@@ -896,21 +2815,64 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return;
         }
-        if (want == AudioSend.SRC_PLAYBACK && !engine.hasProjection()) {
+        if (want == AudioSend.SRC_PLAYBACK && !engine.hasProjection()
+                && (engine.sendWouldPlayOutLoud() || !ElevatedAdb.canUseElevatedForRoute(this))) {
+            // ★ 2.75：不再直接拉系统「共享屏幕」窗口 —— 先弹应用内确认框（NectarLink 式）：
+            //   已配对但暂时连不上 → 重试无线调试 / 临时投屏；
+            //   未配对 → 一次配对无线调试（以后免弹窗） / 继续走系统授权。
             pendingSend = p;
-            engine.requestSendWithPlayback(p);      // 授权回来之后还知道要送给谁
-            if (!requestProjection()) {
-                pendingSend = null;
-                engine.cancelPendingSend("这台设备没有投屏服务，送不了本机声音");
-                toast("这台设备没有投屏服务，送不了本机声音；可以改用麦克风");
-            }
+            pendingSendAfterPair = false;
+            showCapturePrompt(CAP_PROMPT_SEND, p);
             return;
         }
+        pendingSend = null;
+        pendingSendAfterPair = false;
         engine.setSending(p, true);
         // 提示里说的是"打算送什么"；真实采到的是什么，下面那行状态 150ms 内就会如实刷新
         // （采不到本机声音时会写"已退回麦克风 + 原因"）。
         toast("开始送声音：" + AudioSend.sourceShortName(want) + " → " + p.label());
         MixService.safeStart(this);
+        refreshNow();
+    }
+
+    /**
+     * ★ 2.54.24：点「广播我的声音」的统一入口。
+     * 旧实现漏了两件事：① 没检查/申请 RECORD_AUDIO（全新安装后点广播采集直接失败，
+     * 界面只显示错误、广播开关却已经亮了）；② 开启广播没像 startSendFlow 那样叫
+     * MixService.safeStart()，服务被通知栏停掉后广播会缺少前台服务/WakeLock。
+     * 现在与送声音走同一条前置流程：录音权限 → 外放档投屏授权提示 → 再真正开广播。
+     */
+    private void startBroadcastFlow() {
+        if (engine == null) {
+            return;
+        }
+        if (engine.zoneState() > 0) {
+            toast("域开启中：广播我的声音已屏蔽，请先关闭域开关");
+            return;
+        }
+        boolean on = !engine.isBroadcasting();
+        if (on && !engine.sourceEnabled()) {
+            toast("音源已关闭：先点「🔊 本机声音」或「🎤 麦克风」打开采集");
+            return;
+        }
+        if (on && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingBroadcastAfterMic = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        // ★ 2.54.22：外放档广播改用投屏授权采集（手机正常外放、无监听音轨回路）；
+        //   静音档仍走无线调试 Elevated 免弹窗。
+        if (on && engine.sourceKind() == AudioSend.SRC_PLAYBACK
+                && !engine.hasProjection() && engine.sendWouldPlayOutLoud()) {
+            showCapturePrompt(CAP_PROMPT_BROADCAST, null);
+            return;
+        }
+        engine.setBroadcasting(on);
+        if (on) {
+            MixService.safeStart(this);
+        }
+        toast(on ? "已开始广播：我的声音送给每一台在线设备" : "已停止广播");
         refreshNow();
     }
 
@@ -928,6 +2890,219 @@ public class MainActivity extends Activity {
             toast("拉不起授权窗口：" + t);
             return false;
         }
+    }
+
+    /**
+     * ★ 2.75（用户第 1 条，参照 NectarLink）：采集本机声音前的**应用内确认框**。
+     *
+     * <p>以前一点「送声音」/进域就直接拉起 Android 的「录制或投放（共享屏幕）」系统窗口，
+     * 一次重启 App 又要再弹，用户感受很差。NectarLink 的做法是：配对无线调试后直接由
+     * shell 助手（REMOTE_SUBMIX）采音，系统窗口一次都不弹；没配对时才让系统询问。
+     * 这里把流程改成：
+     * <ul>
+     *   <li>已配对且可用 → 直接开始，连这个框都不弹；</li>
+     *   <li>已配对但暂时连不上 → 本框提供「重试无线调试」/「临时用系统投屏授权」；</li>
+     *   <li>未配对 → 本框推荐「配对无线调试一次（以后免弹窗）」，也允许「继续」走系统授权一次。</li>
+     * </ul>
+     * 只采集手机正在播放的声音，不采屏幕画面、不采麦克风（文案与系统窗口的「共享屏幕」区分开）。
+     */
+    private void showCapturePrompt(final int kind, final Discovery.Peer peer) {
+        if (capturePromptShowing || isFinishing()) {
+            return;
+        }
+        capturePromptShowing = true;
+        final boolean[] acted = {false};
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
+        int pad = dpi(16);
+        box.setPadding(pad, pad, pad, pad);
+        String who = (peer != null && peer.label() != null && !peer.label().isEmpty())
+                ? "「" + peer.label() + "」"
+                : (kind == CAP_PROMPT_ZONE ? "域内设备"
+                        : (kind == CAP_PROMPT_BROADCAST ? "局域网里的设备" : "本应用"));
+        box.addView(text(who + "想播放你手机的声音", 16f, FG, true));
+        boolean paired = ElevatedAdb.isPaired(this);
+        boolean btBlocks = ElevatedAdb.mediaRouteBlocksElevated(this);
+        // ★ 2.54.20：域内出声播放必须用系统投屏授权采集（媒体输出不改道，音量键才能调本机真实音量）。
+        final boolean zonePlayback = kind == CAP_PROMPT_ZONE && engine != null
+                && engine.needsProjectionForPlayback();
+        // ★ 2.54.22：点对点/广播的「外放档」（手机也外放）同样必须走投屏采集：不再经过
+        //   REMOTE_SUBMIX + 监听音轨回放（K90 上这条回路会拖慢/回采采音流，导致电脑端卡顿）。
+        final boolean sendPlayback = (kind == CAP_PROMPT_SEND || kind == CAP_PROMPT_BROADCAST)
+                && engine != null && engine.sendWouldPlayOutLoud();
+        final boolean playbackProj = zonePlayback || sendPlayback;
+        String body;
+        if (zonePlayback) {
+            body = "现在域里选的是「出声」（本机播放整个域的混合声）。\n\n"
+                    + "出声播放时要用系统投屏授权来采本机声音（只传声音、不传画面）：这样媒体输出不会被改道，"
+                    + "音量键调的就是本机真实音量 —— 能调大、调小，也能把外放关掉。\n\n"
+                    + "Android 会弹一次「录制或投放」窗口（授权时选「共享整个屏幕」）；App 存活期间只需授权一次。\n"
+                    + "只想静默送声、不需要本机外放时，切回「激活」即可继续走无线调试免弹窗采音。";
+        } else if (sendPlayback) {
+            body = "当前「送声音」是外放档（手机也会播放本机声音）。\n\n"
+                    + "外放档要让手机按正常通路外放，同时把同一份声音送给对方，所以采本机声音要用系统投屏授权"
+                    + "（只传声音、不传画面）：不再经过会把媒体改道、再用监听音轨回放的无线调试方式 —— "
+                    + "K90 上那条监听回路会拖慢或回采采音流，导致送出去的声音卡顿、音质断崖下降。\n\n"
+                    + "Android 会弹一次「录制或投放」窗口（授权时选「共享整个屏幕」）；App 存活期间只需授权一次。\n"
+                    + "只想静默送声、不需要手机外放时，切到「静音档」即可继续走无线调试免弹窗采音。";
+        } else if (btBlocks) {
+            body = "检测到蓝牙音频输出：这种路由下无线调试助手采不到蓝牙声音（会全是静音）。\n\n"
+                    + "请点「继续」用系统屏幕共享/投屏授权采集（授权时选「共享整个屏幕」；只传声音，不传画面），"
+                    + "或者断开蓝牙后再进域使用无线调试免弹窗采音。";
+        } else if (paired) {
+            body = "已配对无线调试，但当前连不上本机的无线调试服务（请确认系统设置里的「无线调试」还开着）。\n\n"
+                    + "· 重试无线调试：不弹任何系统窗，由无线调试助手直接采音。\n"
+                    + "· 继续：Android 会弹一次「录制或投放」窗口（它写着共享屏幕，其实只传声音）。\n\n"
+                    + "只采集手机正在播放的声音（音乐/视频/游戏），不包括屏幕画面，也不采麦克风。";
+        } else {
+            body = "只采集手机正在播放的声音（音乐/视频/游戏），不包括屏幕画面，也不采麦克风。\n\n"
+                    + "· 配对无线调试（推荐）：配对一次，以后直接开始，App 重启也不用再授权（NectarLink 同款方案）。\n"
+                    + "· 继续：Android 会弹一次「录制或投放」窗口 —— 它写着共享屏幕，其实只传声音；App 存活期间只需授权一次。";
+        }
+        TextView msg = text(body, 12f, DIM, false);
+        msg.setLineSpacing(dp(3), 1f);
+        box.addView(msg, margins(MATCH, WRAP, 0, dpi(8), 0, dpi(12)));
+
+        if (!playbackProj && paired && !btBlocks) {
+            TextView retry = chip("重试无线调试（免弹窗）");
+            styleChip(retry, true, retry.getText().toString());
+            retry.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    acted[0] = true;
+                    d.dismiss();
+                    ElevatedAdb.clearUnavailable();
+                    zoneProjAsked = false;
+                    resumeCaptureAfterElevated(kind, peer);
+                }
+            });
+            box.addView(retry, margins(MATCH, dpi(46), 0, 0, 0, dpi(8)));
+        } else if (!playbackProj && !btBlocks) {
+            TextView pair = chip("配对无线调试（一次，以后免弹窗）");
+            styleChip(pair, true, pair.getText().toString());
+            pair.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    acted[0] = true;
+                    d.dismiss();
+                    if (kind == CAP_PROMPT_SEND) {
+                        pendingSend = peer;   // 配对完成回到本页后自动继续送声
+                        pendingSendAfterPair = true;
+                    }
+                    zoneProjAsked = false;
+                    startElevatedPairingFlow();
+                }
+            });
+            box.addView(pair, margins(MATCH, dpi(46), 0, 0, 0, dpi(8)));
+        }
+
+        TextView sys = chip("继续（系统会弹一次屏幕共享授权）");
+        sys.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                acted[0] = true;
+                d.dismiss();
+                proceedWithSystemProjection(kind, peer);
+            }
+        });
+        box.addView(sys, margins(MATCH, dpi(46), 0, 0, 0, dpi(8)));
+
+        TextView cancel = chip("取消");
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                acted[0] = true;
+                d.dismiss();
+                if (kind == CAP_PROMPT_SEND || kind == CAP_PROMPT_BROADCAST) {
+                    if (kind == CAP_PROMPT_SEND) {
+                        pendingSend = null;
+                        pendingSendAfterPair = false;
+                    }
+                    engine.cancelPendingSend("已取消");
+                }
+            }
+        });
+        box.addView(cancel, margins(MATCH, dpi(46), 0, 0, 0, 0));
+
+        d.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(android.content.DialogInterface dialog) {
+                capturePromptShowing = false;
+                if (!acted[0] && (kind == CAP_PROMPT_SEND || kind == CAP_PROMPT_BROADCAST)) {
+                    // 按返回键/点遮罩关掉确认框 ≠ 选择配对：清掉待办，避免之后冷却过期自动开始送声。
+                    if (kind == CAP_PROMPT_SEND) {
+                        pendingSend = null;
+                        pendingSendAfterPair = false;
+                    }
+                    engine.cancelPendingSend("已取消");
+                }
+            }
+        });
+        showModernDialog(d, box, 480f);
+    }
+
+    /** 用户在应用内确认框里选了「继续」：走原来的系统投屏授权（弹一次）。 */
+    private void proceedWithSystemProjection(final int kind, final Discovery.Peer peer) {
+        if (kind == CAP_PROMPT_ZONE) {
+            zoneProjAsked = true;
+            if (!requestProjection()) {
+                toast("这台设备没有投屏服务，采不了设备媒体声；可在应用内配对无线调试（免弹窗）");
+                return;
+            }
+            toast(engine != null && engine.needsProjectionForPlayback()
+                    ? "请在系统窗口点「允许」（出声播放用系统投屏授权采集，本机音量键才能调真实音量）"
+                    : "请在系统窗口点「允许」。以后想免弹窗：在「设置」里配对一次无线调试即可");
+            return;
+        }
+        if (kind == CAP_PROMPT_SEND) {
+            pendingSend = peer;
+            pendingSendAfterPair = false;
+            if (peer != null) {
+                engine.requestSendWithPlayback(peer);      // 授权回来之后还知道要送给谁
+            }
+            if (!requestProjection()) {
+                pendingSend = null;
+                engine.cancelPendingSend("这台设备没有投屏服务，送不了本机声音");
+                toast("这台设备没有投屏服务，送不了本机声音；可以改用麦克风或静音档");
+            } else if (engine != null && engine.sendWouldPlayOutLoud()) {
+                toast("请在系统窗口点「允许」（外放档用系统投屏授权采集，手机正常外放，不再走监听音轨回路）");
+            }
+            return;
+        }
+        if (kind == CAP_PROMPT_BROADCAST) {
+            engine.requestBroadcastWithPlayback();         // ★ 2.54.22：授权回来自动打开广播
+            if (!requestProjection()) {
+                engine.cancelPendingSend("这台设备没有投屏服务，广播不了本机声音");
+                toast("这台设备没有投屏服务，广播不了本机声音；可以改用麦克风或静音档");
+                return;
+            }
+            toast("请在系统窗口点「允许」（外放档用系统投屏授权采集，手机正常外放，不再走监听音轨回路）");
+            return;
+        }
+        // CAP_PROMPT_SOURCE
+        if (!requestProjection()) {
+            engine.applySourceState(SourcePolicy.SRC_OFF, "这台设备没有投屏服务");
+            toast("这台设备没有投屏服务，采不了本机声音；可以改用麦克风");
+        } else {
+            toast("请在系统窗口里点「允许」。系统声音只需授权一次，App 存活期间不再重复弹窗；"
+                    + "重启 App 或系统收回授权后才需再点一次");
+        }
+    }
+
+    /** 用户点了「重试无线调试」：立刻清掉失败冷却，重新走 Elevated（不弹系统窗）。 */
+    private void resumeCaptureAfterElevated(final int kind, final Discovery.Peer peer) {
+        if (kind == CAP_PROMPT_SEND && peer != null) {
+            startSendFlow(peer);
+            return;
+        }
+        toast("正在重试无线调试免弹窗采音（请确认系统设置里的「无线调试」已打开）");
+        if (engine != null) {
+            engine.retrySenderNow();
+        }
+        refreshNow();
     }
 
     /**
@@ -949,13 +3124,10 @@ public class MainActivity extends Activity {
             return;
         }
         engine.applySourceState(next, "");
-        if (next == SourcePolicy.SRC_PLAYBACK && !engine.hasProjection()) {
-            if (!requestProjection()) {
-                engine.applySourceState(SourcePolicy.SRC_OFF, "这台设备没有投屏服务");
-                toast("这台设备没有投屏服务，采不了本机声音；可以改用麦克风");
-            } else {
-                toast("请在系统窗口里点「立即开始」/「允许」（授权一次，之后一直用）");
-            }
+        if (next == SourcePolicy.SRC_PLAYBACK && !engine.hasProjection()
+                && (engine.needsProjectionForPlayback() || !ElevatedAdb.canUseElevatedForRoute(this))) {
+            // ★ 2.75：先弹应用内确认框（已配对→重试无线调试；未配对→配对一次免弹窗 / 继续系统授权）。
+            showCapturePrompt(CAP_PROMPT_SOURCE, null);
         } else if (next == SourcePolicy.SRC_OFF) {
             toast("已关闭「" + AudioSend.sourceShortName(kind) + "」采集");
         } else {
@@ -1011,15 +3183,7 @@ public class MainActivity extends Activity {
         });
         box.addView(ok, margins(MATCH, dpi(46), 0, 0, 0, 0));
 
-        d.setContentView(box);
-        Window dw = d.getWindow();
-        if (dw != null) {
-            dw.setBackgroundDrawable(new ColorDrawable(0));
-            dw.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dw.setDimAmount(0.62f);
-            dw.setLayout(MATCH, WRAP);
-        }
-        d.show();
+        showModernDialog(d, box, 480f);
     }
 
     /**
@@ -1047,16 +3211,10 @@ public class MainActivity extends Activity {
         hint.setLineSpacing(dp(3), 1f);
         box.addView(hint, margins(MATCH, WRAP, 0, dpi(8), 0, dpi(10)));
 
-        final EditText et = new EditText(this);
-        et.setSingleLine(true);
+        final EditText et = inputBox("例如：小红的手机", InputType.TYPE_CLASS_TEXT);
         et.setText(engine.localName());
         et.setSelection(et.getText().length());
-        et.setTextColor(FG);
-        et.setHintTextColor(DIM);
-        et.setHint("例如：小红的手机");
-        et.setBackground(roundRect(Palette.INPUT_BG, dp(10), LINE, Math.max(1, dpi(1))));
-        et.setPadding(dpi(10), dpi(10), dpi(10), dpi(10));
-        box.addView(et, margins(MATCH, WRAP, 0, 0, 0, dpi(12)));
+        box.addView(et, margins(MATCH, dpi(46), 0, 0, 0, dpi(12)));
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -1092,17 +3250,7 @@ public class MainActivity extends Activity {
         btns.addView(cancel, clp);
         box.addView(btns);
 
-        d.setContentView(box);
-        Window dw = d.getWindow();
-        if (dw != null) {
-            dw.setBackgroundDrawable(new ColorDrawable(0));
-            dw.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dw.setDimAmount(0.62f);
-            dw.setLayout(MATCH, WRAP);
-            // 弹出键盘：改名是个纯输入动作，用户不该再点一次输入框
-            dw.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        }
-        d.show();
+        showModernDialog(d, box, 480f, true);
     }
 
     /**
@@ -1116,65 +3264,42 @@ public class MainActivity extends Activity {
      * 丢包涨不涨），一打开就定格的快照没什么用。所以每 1.5 秒重算一次；
      * 用户点一下正文（想手动选中一段）就停掉自动刷新，免得把选区刷没。
      */
-    private void showDiagnosisDialog() {
-        final Dialog d = new Dialog(this);
-        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+    /** ★ 2.96：打开「诊断」页（原弹窗改为主界面内独立页面；可复制、刷新、返回）。 */
+    private void openDiagnosisPage() {
+        if (activePage != 7) {
+            diagnosisReturnPage = activePage;
+        }
+        rebuildDiagnosisPage();
+        selectPage(7);
+    }
 
+    private void rebuildDiagnosisPage() {
+        if (pageDiagnosis == null) {
+            return;
+        }
+        pageDiagnosis.removeAllViews();
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
-        int pad = dpi(16);
-        box.setPadding(pad, pad, pad, pad);
-
-        box.addView(text("🩺 诊断报告", 16f, FG, true));
-
-        TextView hint = text("整段可以长按选中；点「复制」一键拷走。"
-                + "数字每 1.5 秒自动刷新，点一下正文可暂停刷新再慢慢选。", 11.5f, DIM, false);
+        box.addView(text("🩺 诊断报告", 18f, FG, true));
+        TextView hint = text("整段可以长按选中；点「复制」一键拷走，点「刷新」重新生成当前状态。", 11.5f, DIM, false);
         hint.setLineSpacing(dp(3), 1f);
         box.addView(hint, margins(MATCH, WRAP, 0, dpi(6), 0, dpi(10)));
 
         final TextView body = text("", 11f, FG, false);
         body.setTypeface(Typeface.MONOSPACE);
-        body.setTextIsSelectable(true);      // 用户要的是"能复制"，这里连手动选也一并给上
+        body.setTextIsSelectable(true);
         body.setLineSpacing(dp(3), 1f);
-
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(true);
-        sv.addView(body, new ViewGroup.LayoutParams(MATCH, WRAP));
-        // 固定占屏幕一半多一点：报告很长必须能滚，又不能把对话框撑出屏幕。
-        int bodyH = Math.max(dpi(220),
-                (int) (getResources().getDisplayMetrics().heightPixels * 0.52f));
-        box.addView(sv, new LinearLayout.LayoutParams(MATCH, bodyH));
-
-        final boolean[] auto = {true};
-        body.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (auto[0]) {
-                    auto[0] = false;
-                    toast("已暂停自动刷新，可以慢慢选了");
-                }
-            }
-        });
-
-        final Runnable refreshBody = new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    setTextIfChanged(body, Diagnosis.build(MainActivity.this));
-                } catch (Throwable t) {
-                    setTextIfChanged(body, "生成诊断报告失败：" + t);
-                }
-                // 对话框关了（isShowing 为假）就自然停掉，不会一直挂着刷。
-                if (auto[0] && d.isShowing()) {
-                    ui.postDelayed(this, 1500L);
-                }
-            }
-        };
+        String report;
+        try {
+            report = Diagnosis.build(this);
+        } catch (Throwable t) {
+            report = "生成诊断报告失败：" + t;
+        }
+        body.setText(report);
+        box.addView(body, margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
-
         TextView copy = chip("📋 复制");
         copy.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -1182,32 +3307,30 @@ public class MainActivity extends Activity {
                 copyToClipboard("乐桥AUDIO MIXING 诊断报告", body.getText().toString());
             }
         });
-        LinearLayout.LayoutParams clp = margins(0, dpi(46), 0, dpi(12), dpi(8), 0);
+        LinearLayout.LayoutParams clp = margins(0, dpi(46), 0, dpi(12), dpi(6), 0);
         clp.weight = 1f;
         btns.addView(copy, clp);
-
-        TextView close = chip("关闭");
-        close.setOnClickListener(new View.OnClickListener() {
+        TextView again = chip("⟳ 刷新");
+        again.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                d.dismiss();
+                rebuildDiagnosisPage();
             }
         });
-        LinearLayout.LayoutParams xlp = margins(0, dpi(46), 0, dpi(12), 0, 0);
-        xlp.weight = 1f;
-        btns.addView(close, xlp);
+        LinearLayout.LayoutParams alp = margins(0, dpi(46), 0, dpi(12), 0, 0);
+        alp.weight = 1f;
+        btns.addView(again, alp);
         box.addView(btns);
 
-        d.setContentView(box);
-        Window dw = d.getWindow();
-        if (dw != null) {
-            dw.setBackgroundDrawable(new ColorDrawable(0));   // 背景透明，圆角才看得出来
-            dw.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dw.setDimAmount(0.62f);
-            dw.setLayout(MATCH, WRAP);
-        }
-        d.show();
-        refreshBody.run();      // 立刻出一版，别让用户对着空白等 1.5 秒
+        TextView back = chip("返回");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectPage(diagnosisReturnPage);
+            }
+        });
+        box.addView(back, margins(MATCH, dpi(44), 0, dpi(6), 0, 0));
+        pageDiagnosis.addView(box);
     }
 
     /** 复制到剪贴板并提示。任何异常都只提示、不崩（某些 ROM 在受限状态下会抛）。 */
@@ -1270,6 +3393,67 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ────────────────────────────── ★ 2.94：连接指定 WiFi 的自动化定位权限 ──────────────────────────────
+
+    /** Android 8.1+ 读取 SSID 需要定位权限（精确或粗略均可）；没有它系统只返回 &lt;unknown ssid&gt;。 */
+    private boolean wifiLocationGranted() {
+        try {
+            return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                    == PackageManager.PERMISSION_GRANTED
+                    || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 系统定位服务总开关是否打开（Android 10+ 即使有权限，定位关闭时 SSID 也会被隐藏）。 */
+    private boolean locationServiceEnabled() {
+        try {
+            android.location.LocationManager lm = (android.location.LocationManager)
+                    getSystemService(LOCATION_SERVICE);
+            if (lm == null) {
+                return true;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return lm.isLocationEnabled();
+            }
+            return lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)
+                    || lm.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** 请求定位权限（Android 12+ 必须同时请求精确+粗略，否则系统会忽略本次请求）。 */
+    private void askWifiLocationPermission() {
+        if (wifiLocationGranted()) {
+            return;
+        }
+        try {
+            requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_WIFI_LOCATION);
+        } catch (Throwable t) {
+            Log.w("AM-Main", "请求定位权限失败", t);
+        }
+    }
+
+    private void openLocationSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+        } catch (Throwable t) {
+            toast("打不开系统定位设置，请手动到系统设置里打开「位置信息」");
+        }
+    }
+
+    /** ★ 2.54.37：只在有「指定 WiFi 名称」的启用规则且读不到 WiFi 名称时提醒；绝不主动请求权限。 */
+    private void hintWifiLocationIfNeeded() {
+        if (engine == null || !engine.wifiAutomationNeedsLocation()) {
+            return;
+        }
+        toast("指定 WiFi 自动化无法生效：缺少定位权限或系统定位未开启，读不到 WiFi 名称；请点顶部「权限」查看并授权");
+    }
+
     private void toast(String s) {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
@@ -1279,37 +3463,115 @@ public class MainActivity extends Activity {
     private View buildUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
-        scroll.setFillViewport(true);
+        // ★ 2.68：不用 fillViewport（它会把内容根节点强行拉成一屏高，平板多列网格的最后一行卡片
+        //   因 height=MATCH 会被拉成整屏高的空白大卡片）；改用 minHeight 兜底背景渐变。
+        scroll.setFillViewport(false);
         scroll.setVerticalScrollBarEnabled(false);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackground(new PageBg());
+        root.setMinimumHeight(getResources().getDisplayMetrics().heightPixels);
         int pad = dpi(18);
         root.setPadding(pad, dpi(20), pad, dpi(28));
         scroll.addView(root, new ViewGroup.LayoutParams(MATCH, WRAP));
 
         root.addView(buildHeader());
-        // ★ 2.31.4（用户图1）：9 个按键（三档 / 诊断 / 音源 ×2 / 听广播 / 广播 / 设置）
-        //   合成一张可缩放的大卡片。收起后只剩卡片头那一条横线。
-        root.addView(buildMainCard());
-        // ★ 频道【状态】留在设备列表上面：列表里 0 台设备时（电脑在广播、手机看不见它），
-        //   这里仍然写着"在听谁 / 为什么没声音"。开关本身已并入上面的控制卡。
-        channelCard = buildChannelCard();
-        root.addView(channelCard);
+        // ★ 2026-12-19：收到高版本手机/电脑传来的新版安装包时，在顶部显眼提示，由用户手动确认安装。
+        updateBanner = text("", 12.5f, WARN, true);
+        updateBanner.setPadding(dpi(12), dpi(10), dpi(12), dpi(10));
+        updateBanner.setBackground(roundRect(CARD_BG, dp(12), WARN, Math.max(1, dpi(1))));
+        updateBanner.setVisibility(View.GONE);
+        updateBanner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Updater.Status st = engine.updateStatus();
+                if (st != null && st.available) {
+                    showUpdateDialog();
+                }
+            }
+        });
+        root.addView(updateBanner, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        // ★ 2.58：按用户要求改成 3×3 功能矩阵：
+        //   第一行 诊断 / 报官 / 设置；第二行 点对点 / 私域 / 广播；第三行 简洁 / 详细 / 声源。
+        // ★ 2.67：平板不再用三排大按钮 —— 竖屏 2 排、横屏 1 排，由 fillFunctionMatrix() 按屏幕形态生成。
+        matrixBox = new LinearLayout(this);
+        matrixBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(matrixBox, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        fillFunctionMatrix();
+        // ★ 2026-12-20：收到私域邀请 / 待审批申请时的顶部提示条（点击进入私域分区处理）。
+        zonePromptBanner = text("", 12f, FG, true);
+        zonePromptBanner.setPadding(dpi(12), dpi(10), dpi(12), dpi(10));
+        zonePromptBanner.setBackground(roundRect(CARD_BG, dp(12), ACC, Math.max(1, dpi(1))));
+        zonePromptBanner.setVisibility(View.GONE);
+        zonePromptBanner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectPage(1);
+            }
+        });
+        root.addView(zonePromptBanner, margins(MATCH, WRAP, 0, dpi(8), 0, 0));
 
+        pageMain = new LinearLayout(this);
+        pageMain.setOrientation(LinearLayout.VERTICAL);
+        zoneBlockNote = text("域开启中：点对点、听广播与广播我的声音已关闭；关闭域后也保持关闭，需手动重新开启。",
+                11.5f, WARN, true);
+        zoneBlockNote.setVisibility(View.GONE);
+        pageMain.addView(zoneBlockNote, margins(MATCH, WRAP, 0, dpi(8), 0, 0));
+        pageMain.addView(buildMainCard());
         listBox = new LinearLayout(this);
         listBox.setOrientation(LinearLayout.VERTICAL);
-        root.addView(listBox, margins(MATCH, WRAP, 0, dpi(16), 0, 0));
-
-        // 监控档：只读的实时数字面板（其他两档隐藏）
+        pageMain.addView(listBox, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
         monitorCard = buildMonitorCard();
-        root.addView(monitorCard);
-
-        // 底部说明：只有「详细」档才显示（用户原话："简洁模式下所有的标注补充式文本全部不要"）
+        pageMain.addView(monitorCard);
         hintCard = buildHintCard();
-        root.addView(hintCard);
+        pageMain.addView(hintCard);
+        root.addView(pageMain, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+
+        pageZone = new LinearLayout(this);
+        pageZone.setOrientation(LinearLayout.VERTICAL);
+        pageZone.addView(buildZoneCard());
+        root.addView(pageZone, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+
+        pageBroadcast = new LinearLayout(this);
+        pageBroadcast.setOrientation(LinearLayout.VERTICAL);
+        channelCard = buildChannelCard();
+        pageBroadcast.addView(channelCard);
+        root.addView(pageBroadcast, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+
+        // ★ 2.95：设置改为主界面内的页面（不再用弹窗）；新增「权限」页（原「简洁」按键位置）。
+        pageSettings = buildSettingsPage();
+        root.addView(pageSettings, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+
+        pagePermissions = new LinearLayout(this);
+        pagePermissions.setOrientation(LinearLayout.VERTICAL);
+        root.addView(pagePermissions, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        if (activePage == 4) {
+            rebuildPermissionsPage();
+        }
+
+        // ★ 2.96：自动化 / 报官 / 诊断改为主界面内页面（不再弹窗）。
+        pageAutomation = new LinearLayout(this);
+        pageAutomation.setOrientation(LinearLayout.VERTICAL);
+        root.addView(pageAutomation, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        if (activePage == 5) {
+            rebuildAutomationPage();
+        }
+        pageReport = new LinearLayout(this);
+        pageReport.setOrientation(LinearLayout.VERTICAL);
+        root.addView(pageReport, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        if (activePage == 6) {
+            rebuildReportPage();
+        }
+        pageDiagnosis = new LinearLayout(this);
+        pageDiagnosis.setOrientation(LinearLayout.VERTICAL);
+        root.addView(pageDiagnosis, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        if (activePage == 7) {
+            rebuildDiagnosisPage();
+        }
+
         applyMode();
+        selectPage(activePage);
         return scroll;
     }
 
@@ -1329,187 +3591,23 @@ public class MainActivity extends Activity {
      * {@link #gainRow}），那才是用户真正在调的东西 —— 全局那一根是重复的，所以拿掉。
      */
     private View buildMainCard() {
+        // ★ 2.58：旧的 9 键控制卡已经由顶部 3×3 功能矩阵取代；
+        //   这里只留一行状态摘要 + 详细档的音源状态/本机信息，不再重复放按钮。
         LinearLayout card = card();
-
-        // ── 卡片头：收起后就是那"一条可展开的横线" ──
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setClickable(true);
-        head.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                setControlCollapsed(!controlCollapsed);
-            }
-        });
-
         controlSummary = text("", 12f, DIM, false);
-        LinearLayout.LayoutParams sumLp = margins(0, WRAP, 0, 0, dpi(8), 0);
-        sumLp.weight = 1f;
-        head.addView(controlSummary, sumLp);
-
-        controlToggle = chip("▾ 收起");
-        controlToggle.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                setControlCollapsed(!controlCollapsed);
-            }
-        });
-        head.addView(controlToggle, new LinearLayout.LayoutParams(WRAP, dpi(34)));
-        card.addView(head);
-
-        controlBody = new LinearLayout(this);
-        controlBody.setOrientation(LinearLayout.VERTICAL);
-        card.addView(controlBody);
-
-        // ── 第 1 行：三档切换（简洁 / 详细 / 监控）──
-        LinearLayout modes = new LinearLayout(this);
-        modes.setOrientation(LinearLayout.HORIZONTAL);
-
-        modeSimple = chip("简洁");
-        modeSimple.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                setViewMode(MODE_SIMPLE);
-            }
-        });
-        LinearLayout.LayoutParams p1 = margins(0, dpi(40), 0, 0, dpi(6), 0);
-        p1.weight = 1f;
-        modes.addView(modeSimple, p1);
-
-        modeDetail = chip("详细");
-        modeDetail.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                setViewMode(MODE_DETAIL);
-            }
-        });
-        LinearLayout.LayoutParams p2 = margins(0, dpi(40), 0, 0, dpi(6), 0);
-        p2.weight = 1f;
-        modes.addView(modeDetail, p2);
-
-        modeMonitor = chip("监控");
-        modeMonitor.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                setViewMode(MODE_MONITOR);
-            }
-        });
-        LinearLayout.LayoutParams p3 = margins(0, dpi(40), 0, 0, 0, 0);
-        p3.weight = 1f;
-        modes.addView(modeMonitor, p3);
-        controlBody.addView(modes);
-
-        // ── 第 2 行：诊断 / 本机声音 / 麦克风（三档都看得见 —— 诊断是"看"的入口）──
-        LinearLayout tools = new LinearLayout(this);
-        tools.setOrientation(LinearLayout.HORIZONTAL);
-        tools.setGravity(Gravity.CENTER_VERTICAL);
-
-        // ★ 「诊断」入口：用户原话"要不加个诊断吧"——点开就是一段可复制的完整报告。
-        TextView diagChip = chip("🩺 诊断");
-        diagChip.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showDiagnosisDialog();
-            }
-        });
-        LinearLayout.LayoutParams dlp = margins(0, dpi(42), 0, 0, dpi(6), 0);
-        dlp.weight = 1f;
-        tools.addView(diagChip, dlp);
-
-        // ★ 「🔊 本机声音」—— 这一格必须放在最显眼的地方。
-        //   用户的原话：「你这手机都是采集的麦克风的声音，那不成对讲机了吗？
-        //   我的需求一直都是桌面音频啊」—— 音源选错是这个 App 最大的方向性缺陷。
-        playChip = chip("🔊 本机声音");
-        playChip.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                onSourceClick(AudioSend.SRC_PLAYBACK);
-            }
-        });
-        LinearLayout.LayoutParams plp = margins(0, dpi(42), 0, 0, dpi(6), 0);
-        plp.weight = 1f;
-        tools.addView(playChip, plp);
-
-        micChip = chip("🎤 麦克风");
-        micChip.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                onSourceClick(AudioSend.SRC_MIC);
-            }
-        });
-        LinearLayout.LayoutParams mlp = margins(0, dpi(42), 0, 0, 0, 0);
-        mlp.weight = 1f;
-        tools.addView(micChip, mlp);
-        controlBody.addView(tools, margins(MATCH, WRAP, 0, dpi(8), 0, 0));
-
-        // ── 第 3 行：📻 听广播 / 📢 广播我的声音 ──
-        //   监控档是只读面板，这一行整行隐藏（见 applyMode）。
-        controlChannelRow = new LinearLayout(this);
-        ((LinearLayout) controlChannelRow).setOrientation(LinearLayout.HORIZONTAL);
-
-        channelChip = chip("📻 听广播");
-        channelChip.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                boolean on = !engine.isChannelListening();
-                engine.setChannelListen(on);
-                toast(on ? "已打开听广播：谁在广播就听谁" : "已关闭听广播");
-                refreshNow();
-            }
-        });
-        LinearLayout.LayoutParams clp = margins(0, dpi(44), 0, 0, dpi(6), 0);
-        clp.weight = 1f;
-        ((LinearLayout) controlChannelRow).addView(channelChip, clp);
-
-        // ★ 「📢 广播我的声音」：用户原话「没有发广播」。
-        //   做法：对发现列表里每个在线节点各建一条单播发送（一次采集、一包编码、发 N 份）。
-        broadcastChip = chip("📢 广播我的声音");
-        broadcastChip.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                boolean on = !engine.isBroadcasting();
-                if (on && !engine.sourceEnabled()) {
-                    // 音源开关关着就没声音可广播；绝不替用户打开采集（更不能开麦）。
-                    toast("音源已关闭：先点「🔊 本机声音」或「🎤 麦克风」打开采集");
-                    return;
-                }
-                engine.setBroadcasting(on);
-                toast(on ? "已开始广播：我的声音送给每一台在线设备" : "已停止广播");
-                refreshNow();
-            }
-        });
-        LinearLayout.LayoutParams blp = margins(0, dpi(44), 0, 0, 0, 0);
-        blp.weight = 1f;
-        ((LinearLayout) controlChannelRow).addView(broadcastChip, blp);
-        controlBody.addView(controlChannelRow, margins(MATCH, WRAP, 0, dpi(8), 0, 0));
-
-        // ── 第 4 行：⚙ 设置（第 9 个按键）──
-        TextView settingsChip = chip("⚙ 设置");
-        settingsChip.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showSettingsDialog();
-            }
-        });
-        controlBody.addView(settingsChip, margins(MATCH, dpi(42), 0, dpi(8), 0, 0));
+        card.addView(controlSummary, margins(MATCH, WRAP, 0, 0, 0, dpi(2)));
+        controlCollapsed = false;
 
         // ── 音源的实时状态（"现在实际送的是哪一个" + 静音提醒 + 限制说明）：只有详细档露 ──
         sourceInfoWrap = new LinearLayout(this);
         sourceInfoWrap.setOrientation(LinearLayout.VERTICAL);
-
-        // 这一行是"现在到底送的是什么"的唯一权威说法（绿=正常，黄=和你要的不一样）
         sourceNow = text("", 12f, FG, false);
         sourceNow.setLineSpacing(dp(3), 1f);
         sourceInfoWrap.addView(sourceNow, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
-
-        // 采本机声音却一直是静音时的提醒（DRM / 禁止被采集的 App 就是这样）
         sourceWarn = text("", 11.5f, WARN, false);
         sourceWarn.setLineSpacing(dp(3), 1f);
         sourceWarn.setVisibility(View.GONE);
         sourceInfoWrap.addView(sourceWarn, margins(MATCH, WRAP, 0, dpi(8), 0, 0));
-
-        // 限制一次写清：别让用户以为"选上了就一定能采到"
         TextView limit = text("🔊 本机声音 = 手机上正在放的音乐/视频/游戏（第一次要授权一次，之后一直用；"
                 + "安卓 10 以下没有这个能力，只能用麦克风）。\n"
                 + "注意：DRM 保护的内容（部分音乐/影视 App）和主动禁止被采集的 App 采不到，会是静音；"
@@ -1517,12 +3615,12 @@ public class MainActivity extends Activity {
                 + "🎤 麦克风 = 对讲：说给对面听。两种都走同一条音频链路，音质一样。", 11.5f, DIM, false);
         limit.setLineSpacing(dp(3), 1f);
         sourceInfoWrap.addView(limit, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
-        controlBody.addView(sourceInfoWrap);
+        card.addView(sourceInfoWrap);
 
-        // ── 详细档的本机信息（原来「▸ 详情」里那一串）──
+        // ── 详细档的本机信息 ──
         detailWrap = new LinearLayout(this);
         detailWrap.setOrientation(LinearLayout.VERTICAL);
-        controlBody.addView(detailWrap);
+        card.addView(detailWrap);
 
         kv("本机名称", "name");
         kv("本机 IP", "ip");
@@ -1534,20 +3632,11 @@ public class MainActivity extends Activity {
         kv("音量分层", "volume");
         kv("收端统计", "recv");
         kv("发端统计", "send");
-        // ★ 对端自己报的统计（两台设备互报的"我发了多少/我收了你多少"）
         kv("对端回话", "peers");
         kv("发现统计", "disc");
-        // ★ 2.42.3（第 1 条）：广播链路实证 —— 实际绑定端口 / 收到多少包 / 活跃流。
         kv("广播接收", "broadcast");
         kv("音质档位", "quality");
-
-        // ★ 2026-11-08（用户方案）：音量乘数绑在送声档位上；这里只暴露"静音档乘数策略"。
         kv("音量乘数", "volmode");
-
-        // ★ 2.31.4：发现端口设置 / 静音档说明都搬进「⚙ 设置」了 ——
-        //   卡片收起时它们跟着一起隐藏，展开后也不必在详细档里翻这么长的表单。
-        controlCollapsed = loadControlCollapsed();
-        applyControlCollapsed();
         return card;
     }
 
@@ -1597,16 +3686,12 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
 
-        EditText disc = new EditText(this);
-        disc.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditText disc = inputBox("发现端口 17830", InputType.TYPE_CLASS_NUMBER);
         disc.setText(String.valueOf(engine.configuredDiscoveryPort()));
-        disc.setHint("发现端口 17830");
-        disc.setTextSize(12f);
-        disc.setTextColor(FG);
-        disc.setSingleLine(true);
-        row.addView(disc, new LinearLayout.LayoutParams(0, dpi(42), 1f));
+        row.addView(disc, new LinearLayout.LayoutParams(0, dpi(44), 1f));
 
         TextView save = chip("💾 保存端口");
+        styleChip(save, true, "💾 保存端口");
         save.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1627,7 +3712,7 @@ public class MainActivity extends Activity {
                 restartDiscovery(d);
             }
         });
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WRAP, dpi(42));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WRAP, dpi(44));
         slp.leftMargin = dpi(8);
         row.addView(save, slp);
 
@@ -1650,72 +3735,108 @@ public class MainActivity extends Activity {
     //   快速上手 / 改名 / 版本与节点 ID。
     // 这样主控卡只留 9 个按键，详细档也不再拖着一长串表单。
 
-    private void showSettingsDialog() {
-        final Dialog d = new Dialog(this);
-        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+    /** ★ 2.95：打开「设置」页（不再用弹窗；主界面内独立页面，和域/广播同级切换）。 */
+    private void openSettingsPage() {
+        if (activePage != 3) {
+            settingsReturnPage = activePage;
+        }
+        selectPage(3);
+        refreshNow();
+    }
 
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
-        int pad = dpi(16);
-        box.setPadding(pad, pad, pad, pad);
+    /** ★ 2.95：设置页正文（原设置弹窗的所有非权限设置内容）。 */
+    private LinearLayout buildSettingsPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
 
-        box.addView(text("⚙ 设置", 16f, FG, true));
+        // 现代页头（渐变小徽标 + 标题/副标题），与主界面视觉统一
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView logo = text("⚙", 18f, ON_TEXT, true);
+        logo.setGravity(Gravity.CENTER);
+        logo.setBackground(activeFill(dp(12), false, true));
+        head.addView(logo, new LinearLayout.LayoutParams(dpi(40), dpi(40)));
+        LinearLayout headCol = new LinearLayout(this);
+        headCol.setOrientation(LinearLayout.VERTICAL);
+        headCol.addView(text("设置", 18f, FG, true));
+        headCol.addView(text("乐桥 AUDIO MIXING · 外观 / 连接 / 端口 / 其他", 10.5f, DIM, false),
+                margins(MATCH, WRAP, 0, dpi(1), 0, 0));
+        LinearLayout.LayoutParams hclp = margins(0, WRAP, dpi(10), 0, 0, 0);
+        hclp.weight = 1f;
+        head.addView(headCol, hclp);
+        page.addView(head, margins(MATCH, WRAP, 0, 0, 0, dpi(12)));
 
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
+        final Runnable leave = new Runnable() {
+            @Override
+            public void run() {
+                selectPage(settingsReturnPage);
+            }
+        };
         // ★ 2026-12-14：语言与主题放在最上面 —— 用户换语言时不用先翻到底。
-        body.addView(buildLookSettings(), margins(MATCH, WRAP, 0, dpi(14), 0, 0));
-        body.addView(buildQualitySettings(), margins(MATCH, WRAP, 0, dpi(14), 0, 0));
-        body.addView(buildLinkSettings(), margins(MATCH, WRAP, 0, dpi(18), 0, 0));
-        body.addView(buildDiscoverySettings(), margins(MATCH, WRAP, 0, dpi(18), 0, 0));
-        body.addView(buildPortSettings(), margins(MATCH, WRAP, 0, dpi(18), 0, 0));
-        body.addView(buildVolumePolicySettings(), margins(MATCH, WRAP, 0, dpi(18), 0, 0));
-        body.addView(buildQuickEntries(d), margins(MATCH, WRAP, 0, dpi(18), 0, 0));
-        body.addView(buildAbout(), margins(MATCH, WRAP, 0, dpi(18), 0, 0));
-
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(false);
-        sv.addView(body, new ViewGroup.LayoutParams(MATCH, WRAP));
-        int bodyH = Math.max(dpi(240),
-                (int) (getResources().getDisplayMetrics().heightPixels * 0.64f));
-        box.addView(sv, margins(MATCH, bodyH, 0, dpi(10), 0, dpi(12)));
+        page.addView(buildLookSettings(), margins(MATCH, WRAP, 0, 0, 0, 0));
+        page.addView(buildQualitySettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        page.addView(buildLinkSettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        page.addView(buildDiscoverySettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        page.addView(buildPortSettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        page.addView(buildVolumePolicySettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        page.addView(buildAutomationTrustedSettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        page.addView(buildQuickEntries(leave), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        page.addView(buildAbout(leave), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
 
         TextView ok = chip("完成");
+        styleChip(ok, true, "完成");
         ok.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                d.dismiss();
+                selectPage(settingsReturnPage);
             }
         });
-        box.addView(ok, margins(MATCH, dpi(46), 0, 0, 0, 0));
-
-        // 对话框里的控件随对话框一起销毁：把引用清掉，别让 150ms 的刷新继续碰它们。
-        d.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
-            @Override
-            public void onDismiss(android.content.DialogInterface dialog) {
-                qualityNow = null;
-                linkNowText = null;
-                linkUsbText = null;
-            }
-        });
-
-        d.setContentView(box);
-        Window dw = d.getWindow();
-        if (dw != null) {
-            dw.setBackgroundDrawable(new ColorDrawable(0));
-            dw.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dw.setDimAmount(0.62f);
-            dw.setLayout(MATCH, WRAP);
-        }
-        d.show();
+        page.addView(ok, margins(MATCH, dpi(46), 0, dpi(12), 0, 0));
+        return page;
     }
 
-    /** 设置里每一块的标题。 */
+    /**
+     * ★ 2.65.1（照 Shizuku / NectarLink）：直接跳系统「无线调试」页，同时在通知栏放一个
+     * 可回复的配对码输入框（RemoteInput）；用户在系统「使用配对码配对设备」弹窗拿到 6 位码后
+     * 下拉通知栏直接输入即可，不用回 App 找输入框。
+     */
+    private void startElevatedPairingFlow() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+            toast("配对码输入框显示在通知栏，请先允许通知，允许后再点一次");
+            return;
+        }
+        ElevatedPairingNotification.showWaiting(this);
+        toast("已把配对码输入框放到通知栏：在系统「无线调试」里点「使用配对码配对设备」，再下拉通知栏输入 6 位码");
+        boolean opened = false;
+        for (String action : new String[]{"android.settings.WIRELESS_DEBUGGING",
+                android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
+                android.provider.Settings.ACTION_WIRELESS_SETTINGS}) {
+            try {
+                Intent i = new Intent(action);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                opened = true;
+                break;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!opened) {
+            toast("打不开系统无线调试页，请手动到：设置 → 开发者选项 → 无线调试");
+        }
+    }
+
+    /** 设置里每一块：独立圆角卡片 + 主题色小标题（★ 2.69 现代风格）。 */
     private LinearLayout settingsSection(String title) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.addView(text(title, 12.5f, FG, true));
+        box.setBackground(roundRect(CARD_BG, dp(14), LINE, Math.max(1, dpi(1))));
+        int p = dpi(12);
+        box.setPadding(p, p, p, p);
+        TextView t = text(title, 12f, ACC, true);
+        box.addView(t, margins(MATCH, WRAP, 0, 0, 0, dpi(4)));
         return box;
     }
 
@@ -1745,44 +3866,43 @@ public class MainActivity extends Activity {
         }
         box.addView(langs);
 
-        box.addView(text("外观", 11.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(10), 0, dpi(4)));
-        LinearLayout modes = new LinearLayout(this);
-        modes.setOrientation(LinearLayout.HORIZONTAL);
-        final String[] modeValues = {"auto", "light", "dark"};
-        final String[] modeLabels = {"跟随系统", "亮色", "暗色"};
-        for (int i = 0; i < modeValues.length; i++) {
-            final String v = modeValues[i];
-            modes.addView(lookChip(modeLabels[i], v.equals(Palette.mode), new View.OnClickListener() {
-                @Override
-                public void onClick(View view) {
-                    if (!v.equals(Palette.mode)) {
-                        Palette.setMode(MainActivity.this, v);
-                        recreate();
-                    }
-                }
-            }));
-        }
-        box.addView(modes);
-
-        box.addView(text("主题色", 11.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(10), 0, dpi(4)));
-        LinearLayout accents = new LinearLayout(this);
-        accents.setOrientation(LinearLayout.HORIZONTAL);
-        final String[] accentValues = {"green", "blue", "purple", "orange"};
-        final String[] accentLabels = {"绿", "蓝", "紫", "橙"};
-        for (int i = 0; i < accentValues.length; i++) {
-            final String v = accentValues[i];
-            accents.addView(lookChip(accentLabels[i], v.equals(Palette.accent), new View.OnClickListener() {
-                @Override
-                public void onClick(View view) {
-                    if (!v.equals(Palette.accent)) {
-                        Palette.setAccent(MainActivity.this, v);
-                        recreate();
-                    }
-                }
-            }));
-        }
-        box.addView(accents);
+        /* ★ 2.52.18 用户：「手机不是自定义，是连接了电脑之后直接跟随电脑」——
+           手机不再自己选外观/主题色，连上电脑后自动套用电脑的亮暗 + 颜色（含自定义与渐变）。 */
+        box.addView(text("外观与主题色", 11.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(10), 0, dpi(4)));
+        TextView follow = text(Palette.followText() + "\n在电脑面板改外观/主题色，手机连上后会自动跟着变。",
+                12f, DIM, false);
+        follow.setLineSpacing(dp(2), 1f);
+        box.addView(follow, margins(MATCH, WRAP, 0, 0, 0, dpi(4)));
         return box;
+    }
+
+    /** 当前是否已加入系统电池优化白名单（后台常驻）。 */
+    private boolean batteryUnrestrictedGranted() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void openBatteryWhitelist() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null
+                    && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                i.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Throwable t) {
+            toast("打不开系统电池设置：" + t.getMessage());
+        }
     }
 
     /** 设置里那一排等宽小按钮。 */
@@ -1893,21 +4013,17 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
 
-        final EditText host = new EditText(this);
         // ★ 2.31.6：不能用 TYPE_CLASS_PHONE —— 部分输入法的拨号键盘没有小数点，
         //   而这是"自动发现失败"时唯一的兜底入口，打不出 IP 等于没有兜底。
-        host.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        host.setHint("电脑 IP，例如 192.168.2.100");
-        host.setTextSize(12f);
-        host.setTextColor(FG);
-        host.setHintTextColor(DIM);
-        host.setSingleLine(true);
-        row.addView(host, new LinearLayout.LayoutParams(0, dpi(42), 1f));
+        final EditText host = inputBox("电脑 IP，例如 192.168.2.100",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        row.addView(host, new LinearLayout.LayoutParams(0, dpi(44), 1f));
 
         final TextView list = text("", 11.5f, DIM, false);
         list.setLineSpacing(dp(2), 1f);
 
         TextView add = chip("添加");
+        styleChip(add, true, "添加");
         add.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1922,7 +4038,7 @@ public class MainActivity extends Activity {
                 renderManualPeers(list);
             }
         });
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(WRAP, dpi(42));
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(WRAP, dpi(44));
         alp.leftMargin = dpi(8);
         row.addView(add, alp);
         box.addView(row, margins(MATCH, WRAP, 0, dpi(6), 0, 0));
@@ -1946,33 +4062,635 @@ public class MainActivity extends Activity {
         self.setLineSpacing(dp(2), 1f);
         self.setTextIsSelectable(true);
         box.addView(self, margins(MATCH, WRAP, 0, dpi(8), 0, 0));
+        // ★ 2.95：附近的设备/定位等权限统一在顶部「权限」页管理（设置里不再重复）。
+        return box;
+    }
 
-        // Android 13+「附近的设备」：Android 16 的本地网络保护也看这项。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            boolean ok = nearbyGranted();
-            TextView perm = text(ok
-                    ? "「附近的设备」权限：已授予 ✓"
-                    : "「附近的设备」权限：未授予 —— Android 16+ 的本地网络保护可能拦 UDP",
-                    10.5f, ok ? DIM : WARN, false);
-            perm.setLineSpacing(dp(2), 1f);
-            box.addView(perm, margins(MATCH, WRAP, 0, dpi(6), 0, 0));
-            if (!ok) {
-                TextView ask = chip("授权「附近的设备」");
-                ask.setOnClickListener(new View.OnClickListener() {
+    /** ★ 2.95：设置 → 自动化可信电脑（发来自动化自动接收的电脑名单）。 */
+    private View buildAutomationTrustedSettings() {
+        LinearLayout box = settingsSection("自动化可信电脑");
+        List<String> trusted = engine.automationTrustedPcNames();
+        if (trusted.isEmpty()) {
+            TextView empty = text("还没有信任的电脑。收到电脑发来的自动化时，在确认框勾选"
+                    + "「信任这台电脑，以后自动接收」后会列在这里。", 11f, DIM, false);
+            empty.setLineSpacing(dp(2), 1f);
+            box.addView(empty, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+            return box;
+        }
+        StringBuilder sb = new StringBuilder("已信任的电脑（发来自动化自动接收）：");
+        for (int i = 0; i < trusted.size(); i++) {
+            if (i > 0) {
+                sb.append("、");
+            }
+            sb.append(trusted.get(i));
+        }
+        TextView tr = text(sb.toString(), 11f, FG, false);
+        tr.setLineSpacing(dp(2), 1f);
+        box.addView(tr, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        TextView clear = chip("清空已信任的电脑");
+        clear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                engine.clearAutomationTrustedPcs();
+                toast("已清空已信任的电脑：以后电脑发来自动化都会先询问");
+            }
+        });
+        box.addView(clear, margins(MATCH, dpi(40), 0, dpi(6), 0, 0));
+        return box;
+    }
+
+    // ══════════════════ ★ 2.95：「权限」页（原「简洁」按键位置，集中管理所有需手动授予的权限） ══════════════════
+
+    private void rebuildPermissionsPage() {
+        if (pagePermissions == null) {
+            return;
+        }
+        pagePermissions.removeAllViews();
+        if (viewMode == MODE_DETAIL) {
+            // 详细-权限：完整卡片（用途 / 没有它会怎样 / 详细说明 / 操作按钮）。
+            pagePermissions.addView(buildPermissionsHeader());
+            View[] cards = new View[]{
+                    buildPermissionBatteryCard(),
+                    buildPermissionLocationCard(),
+                    buildPermissionMicCard(),
+                    buildPermissionProjectionCard(),
+                    buildPermissionWirelessDebugCard(),
+                    buildPermissionNotificationCard(),
+                    buildPermissionNearbyCard(),
+                    buildPermissionInstallCard(),
+            };
+            for (View card : cards) {
+                pagePermissions.addView(card, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+            }
+        } else {
+            // 简洁-权限：只简短列出哪些权限已开启、哪些缺少（点缺少项可直达授权/设置）。
+            pagePermissions.addView(buildSimplePermissionsPage());
+        }
+        TextView back = chip("返回");
+        styleChip(back, true, "返回");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectPage(permissionsReturnPage);
+            }
+        });
+        pagePermissions.addView(back, margins(MATCH, dpi(46), 0, dpi(12), 0, 0));
+    }
+
+    private static final int PERM_FIX_BATTERY = 0;
+    private static final int PERM_FIX_LOCATION = 1;
+    private static final int PERM_FIX_MIC = 2;
+    private static final int PERM_FIX_PROJECTION = 3;
+    private static final int PERM_FIX_WIRELESS_DEBUG = 4;
+    private static final int PERM_FIX_NOTIFICATION = 5;
+    private static final int PERM_FIX_NEARBY = 6;
+    private static final int PERM_FIX_INSTALL = 7;
+
+    private void fixPermission(int which) {
+        switch (which) {
+            case PERM_FIX_BATTERY:
+                openBatteryWhitelist();
+                break;
+            case PERM_FIX_LOCATION:
+                if (!wifiLocationGranted()) {
+                    askWifiLocationPermission();
+                } else {
+                    openLocationSettings();
+                }
+                break;
+            case PERM_FIX_MIC:
+                try {
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_PERM_MIC);
+                } catch (Throwable t) {
+                    toast("请求录音权限失败：" + t);
+                }
+                break;
+            case PERM_FIX_PROJECTION:
+                requestProjectionFromPermissions();
+                break;
+            case PERM_FIX_WIRELESS_DEBUG:
+                startElevatedPairingFlow();
+                break;
+            case PERM_FIX_NOTIFICATION:
+                askNotificationPermission();
+                break;
+            case PERM_FIX_NEARBY:
+                askNearbyPermission();
+                break;
+            case PERM_FIX_INSTALL:
+                openUnknownAppSourcesSettings();
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** ★ 2.96：简洁版权限页 —— 只简短显示哪些权限已开启、哪些缺少。 */
+    private View buildSimplePermissionsPage() {
+        boolean needNotif = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
+        boolean battery = batteryUnrestrictedGranted();
+        boolean loc = wifiLocationGranted() && locationServiceEnabled();
+        boolean mic = micGrantedForPage();
+        boolean proj = engine.hasProjection();
+        boolean wire = ElevatedAdb.isPaired(this);
+        boolean notif = !needNotif
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean nearby = !needNotif || nearbyGranted();
+        boolean install = Updater.canInstallPackages(this);
+        int total = 8;
+        int okCount = (battery ? 1 : 0) + (loc ? 1 : 0) + (mic ? 1 : 0) + (proj ? 1 : 0)
+                + (wire ? 1 : 0) + (notif ? 1 : 0) + (nearby ? 1 : 0) + (install ? 1 : 0);
+
+        LinearLayout box = settingsSection("权限（简洁）");
+        TextView sum = text(okCount >= total ? "全部已开启 ✓"
+                        : ("已开启 " + okCount + " 项 · 缺少 " + (total - okCount) + " 项"),
+                12.5f, okCount >= total ? OK : WARN, true);
+        box.addView(sum, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(6)));
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        addSimplePermissionRow(list, "后台常驻（电池优化）", battery, "已开启 ✓", OK, PERM_FIX_BATTERY);
+        addSimplePermissionRow(list, "位置信息读取（WiFi 名称）", loc, "已开启 ✓", OK, PERM_FIX_LOCATION);
+        addSimplePermissionRow(list, "麦克风 / 录音", mic, "已开启 ✓", OK, PERM_FIX_MIC);
+        addSimplePermissionRow(list, "共享屏幕读取（本机声音）", proj, "已开启 ✓", OK, PERM_FIX_PROJECTION);
+        addSimplePermissionRow(list, "无线调试（免弹窗采音）", wire, "已配对 ✓", OK, PERM_FIX_WIRELESS_DEBUG);
+        addSimplePermissionRow(list, "通知权限", notif, needNotif ? "已开启 ✓" : "无需授权 ✓",
+                needNotif ? OK : DIM, PERM_FIX_NOTIFICATION);
+        addSimplePermissionRow(list, "附近的设备 / 本地网络", nearby, needNotif ? "已开启 ✓" : "无需授权 ✓",
+                needNotif ? OK : DIM, PERM_FIX_NEARBY);
+        addSimplePermissionRow(list, "安装未知应用", install, "已允许 ✓", OK, PERM_FIX_INSTALL);
+        box.addView(list, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+
+        TextView tip = text("点「缺少」的一项可直达授权或系统设置；切到上方「详细」可查看每项权限的用途、"
+                + "没有它的影响和完整说明。", 10.5f, DIM, false);
+        tip.setLineSpacing(dp(2), 1f);
+        box.addView(tip, margins(MATCH, WRAP, 0, dpi(6), 0, 0));
+        return box;
+    }
+
+    private void addSimplePermissionRow(LinearLayout list, String name, boolean ok,
+                                        String okText, int okColor, final int fixId) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dpi(2), dpi(10), dpi(2), dpi(10));
+        row.setBackground(roundRect(Palette.INPUT_BG, dp(10), LINE, Math.max(1, dpi(1))));
+        TextView n = text(name, 13f, FG, false);
+        LinearLayout.LayoutParams nlp = margins(0, WRAP, 0, 0, dpi(8), 0);
+        nlp.weight = 1f;
+        row.addView(n, nlp);
+        TextView st = text(ok ? okText : "缺少", 12f, ok ? okColor : WARN, true);
+        row.addView(st, margins(WRAP, WRAP, 0, 0, 0, 0));
+        if (!ok) {
+            row.setClickable(true);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    fixPermission(fixId);
+                }
+            });
+            st.setText("缺少 ›");
+        }
+        list.addView(row, margins(MATCH, WRAP, 0, 0, 0, dpi(4)));
+    }
+
+    private View buildPermissionsHeader() {
+        LinearLayout box = settingsSection("权限说明");
+        TextView desc = text("这里集中列出需要你在系统里手动开启或授予的权限：每一项都写明用途、没有它会影响哪些功能，"
+                + "并提供直达系统授权/设置页的按钮。应用启动时不会自动弹权限或电池优化窗口；只有你在这里点按钮，"
+                + "或主动使用某个需要权限的功能时，系统才会询问。", 11.5f, DIM, false);
+        desc.setLineSpacing(dp(2), 1f);
+        box.addView(desc, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        addPermActions(box, permAction("打开系统应用信息（全部权限）", false,
+                new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        askNearbyPermission();
+                        openAppDetailsSettings();
                     }
-                });
-                box.addView(ask, margins(MATCH, dpi(40), 0, dpi(6), 0, 0));
+                }));
+        return box;
+    }
+
+    /** 权限页卡片：标题 + 当前状态（绿=已就绪 / 黄=未就绪）。 */
+    private LinearLayout permissionCard(String title, boolean ready, String state) {
+        LinearLayout box = settingsSection(title);
+        TextView st = text(state, 12f, ready ? OK : WARN, true);
+        st.setLineSpacing(dp(2), 1f);
+        box.addView(st, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(6)));
+        return box;
+    }
+
+    private TextView permExplain(String label, String body, int color) {
+        TextView t = text(label + "：" + body, 11.5f, color, false);
+        t.setLineSpacing(dp(2), 1f);
+        return t;
+    }
+
+    private TextView permAction(String label, boolean primary, View.OnClickListener l) {
+        TextView b = chip(label);
+        styleChip(b, primary, label);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private void addPermActions(LinearLayout box, TextView... btns) {
+        int count = 0;
+        for (TextView b : btns) {
+            if (b != null) {
+                count++;
+            }
+        }
+        if (count == 0) {
+            return;
+        }
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        int shown = 0;
+        for (TextView b : btns) {
+            if (b == null) {
+                continue;
+            }
+            LinearLayout.LayoutParams lp = margins(0, dpi(42), 0, 0,
+                    shown < count - 1 ? dpi(6) : 0, 0);
+            lp.weight = 1f;
+            row.addView(b, lp);
+            shown++;
+        }
+        box.addView(row, margins(MATCH, WRAP, 0, dpi(8), 0, 0));
+    }
+
+    private void addPermLine(LinearLayout box, String label, String body, int color) {
+        box.addView(permExplain(label, body, color), margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+    }
+
+    private boolean micGrantedForPage() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void openAppDetailsSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable t) {
+            toast("打不开系统应用信息页，请手动到系统设置 → 应用 → 乐桥AUDIO MIXING");
+        }
+    }
+
+    private void openUnknownAppSourcesSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable t) {
+            openAppDetailsSettings();
+        }
+    }
+
+    private void requestProjectionFromPermissions() {
+        if (engine == null) {
+            return;
+        }
+        if (engine.hasProjection()) {
+            toast("已授权共享屏幕读取：App 存活期间有效");
+            return;
+        }
+        projectionFromPermissions = true;
+        if (!requestProjection()) {
+            projectionFromPermissions = false;
+            toast("这台设备没有共享屏幕/录制服务，采不了本机声音；可改用麦克风或配对无线调试");
+            return;
+        }
+        toast("请在系统窗口选择「共享整个屏幕」并允许（只采声音，不采集/保存画面）");
+    }
+
+    private View buildPermissionBatteryCard() {
+        boolean ok = batteryUnrestrictedGranted();
+        LinearLayout box = permissionCard("后台常驻（电池优化白名单）", ok,
+                ok ? "状态：已加入电池优化白名单 ✓" : "状态：未允许 —— 系统可能限制后台传输");
+        addPermLine(box, "用途", "切到后台或锁屏后继续稳定传输声音，避免系统冻结或限流本应用的后台进程。", FG);
+        addPermLine(box, "没有它会怎样",
+                "锁屏或切到后台后可能断续、无声甚至停止传输；从最近任务里划掉本应用仍会停止传输。", WARN);
+        addPermLine(box, "详细说明",
+                "Android 的电池优化/省电模式会限制后台进程和网络。点按钮后在系统弹窗选择「允许」即可设为无限制；"
+                + "部分品牌（小米/OPPO/vivo 等）还可能需要到系统「电池 / 应用启动管理」里允许后台运行或自启动，"
+                + "可点「应用信息」进入系统应用设置。", DIM);
+        addPermActions(box,
+                permAction(ok ? "打开电池优化设置" : "允许后台常驻", !ok,
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                openBatteryWhitelist();
+                            }
+                        }),
+                permAction("应用信息", false, new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openAppDetailsSettings();
+                    }
+                }));
+        return box;
+    }
+
+    private View buildPermissionLocationCard() {
+        final boolean perm = wifiLocationGranted();
+        final boolean svc = locationServiceEnabled();
+        boolean ok = perm && svc;
+        String state;
+        if (ok) {
+            state = "状态：定位权限已授予 · 系统定位服务已开启 ✓";
+        } else if (!perm && !svc) {
+            state = "状态：未授予定位权限 · 系统定位服务已关闭";
+        } else if (!perm) {
+            state = "状态：未授予定位权限";
+        } else {
+            state = "状态：已授予定位权限，但系统定位服务已关闭";
+        }
+        LinearLayout box = permissionCard("位置信息读取（仅用于匹配 WiFi 名称）", ok, state);
+        String diag = engine.wifiAutomationDiag();
+        if (diag != null && !diag.isEmpty()) {
+            TextView now = text("当前：" + diag, 11f, DIM, false);
+            now.setLineSpacing(dp(2), 1f);
+            box.addView(now, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(2)));
+        }
+        addPermLine(box, "用途",
+                "仅用于读取当前连接的 WiFi 名称（SSID），匹配你配置的「连接到 WiFi / 断开 WiFi」自动化规则。"
+                + "本应用不获取、不保存、不上传你的地理位置。", FG);
+        addPermLine(box, "没有它会怎样",
+                "系统读不到 WiFi 名称（只返回 <unknown ssid>），带指定 WiFi 名称的自动化不会触发；"
+                + "「连接/断开任意 WiFi」的规则不受影响。", WARN);
+        addPermLine(box, "详细说明",
+                "Android 8.1 起把 WiFi 名称当作位置敏感信息：普通应用必须同时拥有定位权限且系统「位置信息」开关开启，"
+                + "才能读到当前 WiFi 名称；Android 12+ 需要同时授予「精确/粗略位置」。本应用只调用 "
+                + "WifiInfo.getSSID() 读取名称字符串，不调用定位服务获取经纬度。", DIM);
+        if (!perm) {
+            addPermActions(box,
+                    permAction("授权定位权限", true, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            askWifiLocationPermission();
+                        }
+                    }),
+                    permAction("系统应用信息", false, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            openAppDetailsSettings();
+                        }
+                    }));
+        } else if (!svc) {
+            addPermActions(box,
+                    permAction("打开系统定位设置", true, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            openLocationSettings();
+                        }
+                    }),
+                    permAction("系统应用信息", false, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            openAppDetailsSettings();
+                        }
+                    }));
+        } else {
+            addPermActions(box, permAction("系统应用信息", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    openAppDetailsSettings();
+                }
+            }));
+        }
+        return box;
+    }
+
+    private View buildPermissionMicCard() {
+        boolean ok = micGrantedForPage();
+        LinearLayout box = permissionCard("麦克风 / 录音权限", ok,
+                ok ? "状态：已授予 ✓" : "状态：未授予 —— 麦克风对讲和本机声音采集都无法启动");
+        addPermLine(box, "用途",
+                "用于「🎤 麦克风」对讲音源，以及采集本机正在播放的声音（Android 对 AudioRecord 采集统一要求录音权限，"
+                + "即使只采系统声音也需要）。", FG);
+        addPermLine(box, "没有它会怎样",
+                "不能用麦克风对讲；点「送声音 / 广播 / 域采音」时采集无法启动（会先提示授权录音权限）。", WARN);
+        addPermLine(box, "详细说明",
+                "本应用不会在你没有开启「麦克风」音源或没有开始送本机声音时偷偷录音；选择「本机声音」时采集的是"
+                + "系统播放的声音，不采你说话的声音，但系统仍要求授予录音权限。", DIM);
+        if (!ok) {
+            addPermActions(box,
+                    permAction("授权麦克风权限", true, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            try {
+                                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
+                                        REQ_PERM_MIC);
+                            } catch (Throwable t) {
+                                toast("请求录音权限失败：" + t);
+                            }
+                        }
+                    }),
+                    permAction("系统应用信息", false, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            openAppDetailsSettings();
+                        }
+                    }));
+        } else {
+            addPermActions(box, permAction("系统应用信息", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    openAppDetailsSettings();
+                }
+            }));
+        }
+        return box;
+    }
+
+    private View buildPermissionProjectionCard() {
+        boolean ok = engine.hasProjection();
+        boolean paired = ElevatedAdb.isPaired(this);
+        String state;
+        if (ok) {
+            state = "状态：已授权 ✓（App 存活期间有效）";
+        } else if (paired) {
+            state = "状态：未单独授权（已配对无线调试，可走免弹窗采音）";
+        } else {
+            state = "状态：未授权";
+        }
+        LinearLayout box = permissionCard("共享屏幕读取（采集本机声音）", ok, state);
+        addPermLine(box, "用途",
+                "用于采集手机正在播放的音乐、视频、游戏声音（「本机声音」），供送声音、广播、域采音使用。", FG);
+        addPermLine(box, "没有它会怎样",
+                "未授权且没有配对无线调试时，无法采集本机声音；只能切到「麦克风」对讲，或先配对无线调试使用免弹窗采音。", WARN);
+        addPermLine(box, "详细说明",
+                "这是 Android 系统的屏幕/音频采集授权：授权时系统会弹出「录制或投放」窗口，请选择「共享整个屏幕」并允许。"
+                + "本应用只采集声音，不采集也不保存画面；App 存活期间有效，重启 App 后需要重新授权。"
+                + "受 DRM 保护或主动禁止采集的 App 仍会静音。已配对无线调试时走免弹窗采音，不依赖此授权。", DIM);
+        if (!ok) {
+            TextView pairBtn = permAction("配对无线调试（免弹窗）", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    startElevatedPairingFlow();
+                }
+            });
+            addPermActions(box,
+                    permAction("授权共享屏幕读取", true, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            requestProjectionFromPermissions();
+                        }
+                    }),
+                    paired ? null : pairBtn);
+        }
+        return box;
+    }
+
+    private View buildPermissionWirelessDebugCard() {
+        boolean paired = ElevatedAdb.isPaired(this);
+        boolean usable = paired && ElevatedAdb.isUsable(this);
+        String state;
+        if (!paired) {
+            state = "状态：未配对";
+        } else if (usable) {
+            state = "状态：已配对且可用 ✓";
+        } else {
+            state = "状态：已配对（当前暂不可用：请确认系统「无线调试」已打开）";
+        }
+        LinearLayout box = permissionCard("无线调试（免弹窗采音 / 自动静默更新）", paired, state);
+        addPermLine(box, "用途",
+                "配对一次后，由无线调试 shell 助手直接采集手机内部声音（REMOTE_SUBMIX），采本机声音不再弹系统"
+                + "「共享屏幕」授权；已配对时收到新版安装包也可静默安装更新。", FG);
+        addPermLine(box, "没有它会怎样",
+                "采集本机声音需要走系统「共享屏幕」授权；收到新版安装包需要手动确认安装。", WARN);
+        addPermLine(box, "详细说明",
+                "配对方法：打开系统开发者选项里的「无线调试」，点「使用配对码配对设备」拿到 6 位配对码，再点下方按钮"
+                + "（会跳到无线调试页，同时把配对码输入框放到通知栏，需先允许通知权限）。系统关闭无线调试后需要重新打开；"
+                + "部分品牌系统限制 REMOTE_SUBMIX 时会自动回退系统共享屏幕授权。", DIM);
+        addPermActions(box, permAction(paired ? "重新配对无线调试" : "配对无线调试", !paired,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        startElevatedPairingFlow();
+                    }
+                }));
+        return box;
+    }
+
+    private View buildPermissionNotificationCard() {
+        boolean need = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
+        boolean ok = !need || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+        String state;
+        if (!need) {
+            state = "状态：当前 Android 版本无需单独授权 ✓";
+        } else {
+            state = ok ? "状态：已授予 ✓" : "状态：未授予";
+        }
+        LinearLayout box = permissionCard("通知权限" + (need ? "" : "（当前系统无需单独授权）"), ok, state);
+        addPermLine(box, "用途",
+                "显示本应用的前台服务通知（正在传输/采音状态）、无线调试配对码输入框、新版安装包提示等。", FG);
+        addPermLine(box, "没有它会怎样",
+                "开启传输时状态栏可能看不到本应用通知；无线调试配对码输入框无法显示（配对前会要求先授权）；"
+                + "音频传输本身仍可进行。", WARN);
+        addPermLine(box, "详细说明",
+                "Android 13 及以上需要允许通知；拒绝后系统一般不再重复弹窗，可点「系统应用信息」在通知权限里重新打开。", DIM);
+        if (need) {
+            if (!ok) {
+                addPermActions(box,
+                        permAction("授权通知权限", true, new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                askNotificationPermission();
+                            }
+                        }),
+                        permAction("系统应用信息", false, new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                openAppDetailsSettings();
+                            }
+                        }));
+            } else {
+                addPermActions(box, permAction("系统应用信息", false, new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openAppDetailsSettings();
+                    }
+                }));
             }
         }
         return box;
     }
 
+    private View buildPermissionNearbyCard() {
+        boolean need = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
+        boolean ok = !need || nearbyGranted();
+        String state;
+        if (!need) {
+            state = "状态：当前 Android 版本无需单独授权 ✓";
+        } else {
+            state = ok ? "状态：已授予 ✓" : "状态：未授予";
+        }
+        LinearLayout box = permissionCard("附近的设备 / 本地网络" + (need ? "" : "（当前系统无需单独授权）"), ok, state);
+        addPermLine(box, "用途",
+                "用于局域网设备发现（UDP 广播/组播）、控制消息收发，以及 Android 16+「本地网络保护」放行；"
+                + "Android 13+ 的 Wi-Fi 相关能力也归在这个权限组。", FG);
+        addPermLine(box, "没有它会怎样",
+                "Android 16+ 可能拦截局域网 UDP，导致搜不到电脑/手机、自动发现或控制消息收不到；"
+                + "可以在「设置 → 发现」里手动添加电脑 IP 作为兜底。", WARN);
+        addPermLine(box, "详细说明",
+                "Android 13 及以上会弹出「附近的设备」授权；拒绝后不会影响普通互联网访问，但本应用的局域网发现可能被系统限制，"
+                + "可到「系统应用信息 → 权限」里允许。", DIM);
+        if (need) {
+            if (!ok) {
+                addPermActions(box,
+                        permAction("授权附近的设备", true, new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                askNearbyPermission();
+                            }
+                        }),
+                        permAction("系统应用信息", false, new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                openAppDetailsSettings();
+                            }
+                        }));
+            } else {
+                addPermActions(box, permAction("系统应用信息", false, new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openAppDetailsSettings();
+                    }
+                }));
+            }
+        }
+        return box;
+    }
+
+    private View buildPermissionInstallCard() {
+        boolean ok = Updater.canInstallPackages(this);
+        LinearLayout box = permissionCard("安装未知应用（自动更新）", ok,
+                ok ? "状态：已允许 ✓" : "状态：未允许");
+        addPermLine(box, "用途",
+                "局域网收到更高版本 APK 后，点「安装更新」时打开系统安装器需要使用。", FG);
+        addPermLine(box, "没有它会怎样",
+                "收到新版安装包后不能直接打开系统安装器，需要先在这里允许，或自己到文件管理/系统设置里手动安装。", WARN);
+        addPermLine(box, "详细说明",
+                "允许后每次安装仍会弹出系统安装界面，由你手动点「安装」，本应用不会静默安装；"
+                + "该权限可随时在系统应用信息里关闭。", DIM);
+        addPermActions(box, permAction(ok ? "打开安装权限设置" : "允许安装未知应用", !ok,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openUnknownAppSourcesSettings();
+                    }
+                }));
+        return box;
+    }
+
     /** 设置里"已手动添加：…"那一行。 */
-    private void renderManualPeers(TextView into) {
-        if (into == null) {
+    private void renderManualPeers(TextView into) {        if (into == null) {
             return;
         }
         List<String> hosts = engine.manualPeerHosts();
@@ -2045,7 +4763,7 @@ public class MainActivity extends Activity {
     }
 
     /** 快速上手 / 改名：从详细档搬进设置，三档都能进。 */
-    private View buildQuickEntries(final Dialog parent) {
+    private View buildQuickEntries(final Runnable leave) {
         LinearLayout box = settingsSection("更多");
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -2054,7 +4772,7 @@ public class MainActivity extends Activity {
         qs.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                parent.dismiss();
+                leave.run();
                 showQuickStartDialog();
             }
         });
@@ -2066,7 +4784,7 @@ public class MainActivity extends Activity {
         rename.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                parent.dismiss();
+                leave.run();
                 showRenameDialog();
             }
         });
@@ -2074,11 +4792,22 @@ public class MainActivity extends Activity {
         rlp.weight = 1f;
         row.addView(rename, rlp);
         box.addView(row);
+
+        // ★ 2026-12-20：诊断从主控卡搬到设置「更多」，主界面少一排按键。
+        TextView diag = chip("🩺 诊断");
+        diag.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                leave.run();
+                openDiagnosisPage();
+            }
+        });
+        box.addView(diag, margins(MATCH, dpi(42), 0, 0, 0, 0));
         return box;
     }
 
-    /** 版本与节点 ID（排障时核对"装的是不是这一轮交付的包"）。 */
-    private View buildAbout() {
+    /** 版本与节点 ID（排障时核对"装的是不是这一轮交付的包"；也是更新确认的位置）。 */
+    private View buildAbout(final Runnable leave) {
         LinearLayout box = settingsSection("关于");
         String ver = "";
         try {
@@ -2088,6 +4817,37 @@ public class MainActivity extends Activity {
         }
         box.addView(text("乐桥AUDIO MIXING 手机端" + (ver.length() > 0 ? " v" + ver : ""),
                 11.5f, FG, false), margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        // ★ 2026-12-19：高版本手机/电脑会在局域网里自动传新版 APK 过来；是否安装由用户在这里确认。
+        Updater.Status st = engine.updateStatus();
+        if (st != null) {
+            if (st.available) {
+                String src = st.sourceName.isEmpty() ? "局域网设备" : st.sourceName;
+                box.addView(text("⬆ 可更新到 v" + st.version + "（来自「" + src
+                                + "」，已校验）", 12f, WARN, false),
+                        margins(MATCH, WRAP, 0, dpi(8), 0, 0));
+                TextView btn = chip("安装更新");
+                styleChip(btn, true, "安装更新");
+                btn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        leave.run();
+                        showUpdateDialog();
+                    }
+                });
+                box.addView(btn, margins(MATCH, dpi(42), 0, dpi(8), 0, 0));
+            } else if ("downloading".equals(st.state)) {
+                box.addView(text("正在接收新版手机安装包（" + st.progress + "%）…",
+                        11.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(6), 0, 0));
+            } else {
+                box.addView(text("没有收到更高版本的安装包。高版本手机/电脑在局域网里时会自动传过来，"
+                                + "安装前都会请你手动确认。", 11f, DIM, false),
+                        margins(MATCH, WRAP, 0, dpi(6), 0, 0));
+            }
+            String share = st.serving
+                    ? "局域网安装包分享：已开启（端口 " + st.servingPort + "）"
+                    : "局域网安装包分享：未开启";
+            box.addView(text(share, 10.5f, DIM, false), margins(MATCH, WRAP, 0, dpi(6), 0, 0));
+        }
         TextView id = text(engine.nodeIdText(), 10.5f, DIM, false);
         id.setLineSpacing(dp(2), 1f);
         id.setTextIsSelectable(true);
@@ -2160,7 +4920,40 @@ public class MainActivity extends Activity {
      */
     private View buildChannelCard() {
         LinearLayout card = card();
-        card.addView(text("📡 频道状态", 12.5f, DIM, false));
+        card.addView(text("📡 频道", 12.5f, DIM, false));
+
+        // ★ 2026-12-20：听广播 / 广播我的声音 从主控卡搬到这里（和频道状态放一起，主卡更精简）。
+        LinearLayout ctl = new LinearLayout(this);
+        ctl.setOrientation(LinearLayout.HORIZONTAL);
+        channelChip = chip("📻 听广播");
+        channelChip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (engine.zoneState() > 0) {
+                    toast("域开启中：听广播已屏蔽，请先关闭域开关");
+                    return;
+                }
+                boolean on = !engine.isChannelListening();
+                engine.setChannelListen(on);
+                toast(on ? "已打开听广播：谁在广播就听谁" : "已关闭听广播");
+                refreshNow();
+            }
+        });
+        LinearLayout.LayoutParams clp = margins(0, dpi(40), 0, dpi(6), dpi(6), 0);
+        clp.weight = 1f;
+        ctl.addView(channelChip, clp);
+        broadcastChip = chip("📢 广播我的声音");
+        broadcastChip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startBroadcastFlow();
+            }
+        });
+        LinearLayout.LayoutParams blp = margins(0, dpi(40), 0, dpi(6), 0, 0);
+        blp.weight = 1f;
+        ctl.addView(broadcastChip, blp);
+        controlChannelRow = ctl;
+        card.addView(ctl, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(2)));
 
         channelNow = text("", 12f, DIM, false);
         channelNow.setLineSpacing(dp(3), 1f);
@@ -2197,6 +4990,1006 @@ public class MainActivity extends Activity {
         registerLong(longTextViews, hint);      // 简洁档收起来
         card.addView(hint, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
         return card;
+    }
+
+    /**
+     * ★ 2.58：手机顶部 3×3 功能矩阵（用户指定排版）：
+     * <pre>
+     *   诊断   报官   设置
+     *   点对点 私域   广播
+     *   简洁   详细   声源
+     * </pre>
+     * 第一行是动作（弹诊断/报官/设置），第二行是三个页面，第三行是视图模式与音源选择。
+     *
+     * <p>★ 2.67：平板不再用三排大按钮 —— 竖屏排 2 排、横屏排 1 排（见 {@link #buildTabletMatrix(boolean)}）。
+     */
+    private void fillFunctionMatrix() {
+        if (matrixBox == null) {
+            return;
+        }
+        matrixBox.removeAllViews();
+        navP2P = null;
+        navZone = null;
+        navBroadcast = null;
+        modeSimple = null;
+        modeDetail = null;
+        modeMonitor = null;
+        srcPlaybackBtn = null;
+        srcMicBtn = null;
+        permBtn = null;
+        navSettings = null;
+        navAutomation = null;
+        navReport = null;
+        lastSrcSig = null;                  // 新按钮需要立刻按真实音源状态重新着色
+        int kind = matrixLayoutMode();
+        if (kind == 0) {
+            buildPhoneMatrix();
+        } else {
+            buildTabletMatrix(kind == 2);
+        }
+    }
+
+    /** 手机：3×3 功能矩阵（自动化/报官/设置；点对点/域/广播；权限 / 简洁·详细半边键 / 声源半边键）。 */
+    private void buildPhoneMatrix() {
+        srcHalfStyle = true;
+        final String[][] labels = {
+                {"自动化", "报官", "设置"},
+                {"点对点", "域", "广播"},
+                {"权限", "详细", "声源"},
+        };
+        for (int r = 0; r < 3; r++) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 3; c++) {
+                LinearLayout.LayoutParams lp = margins(0, dpi(40), 0, 0,
+                        c < 2 ? dpi(6) : 0, 0);
+                lp.weight = 1f;
+                if (r == 2 && c == 1) {
+                    // ★ 2.95：简洁/详细合并到「详细」这一格，像声源一样左右半边键。
+                    LinearLayout split = new LinearLayout(this);
+                    split.setOrientation(LinearLayout.HORIZONTAL);
+                    modeSimple = halfChip("简洁");
+                    modeDetail = halfChip("详细");
+                    modeSimple.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            setViewMode(MODE_SIMPLE);
+                        }
+                    });
+                    modeDetail.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            setViewMode(MODE_DETAIL);
+                        }
+                    });
+                    LinearLayout.LayoutParams lpL = new LinearLayout.LayoutParams(0, MATCH);
+                    lpL.weight = 1f;
+                    lpL.rightMargin = dpi(1);
+                    split.addView(modeSimple, lpL);
+                    LinearLayout.LayoutParams lpR = new LinearLayout.LayoutParams(0, MATCH);
+                    lpR.weight = 1f;
+                    lpR.leftMargin = dpi(1);
+                    split.addView(modeDetail, lpR);
+                    row.addView(split, lp);
+                    continue;
+                }
+                if (r == 2 && c == 2) {
+                    // ★ 2.59：声源格拆成「半边按键」：左半=本机声音，右半=麦克风。
+                    LinearLayout split = new LinearLayout(this);
+                    split.setOrientation(LinearLayout.HORIZONTAL);
+                    srcPlaybackBtn = halfChip("本机声音");
+                    srcMicBtn = halfChip("麦克风");
+                    styleHalfChip(srcPlaybackBtn, false, "本机声音", true);
+                    styleHalfChip(srcMicBtn, false, "麦克风", false);
+                    srcPlaybackBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            onSourceClick(AudioSend.SRC_PLAYBACK);
+                        }
+                    });
+                    srcMicBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            onSourceClick(AudioSend.SRC_MIC);
+                        }
+                    });
+                    LinearLayout.LayoutParams lpL = new LinearLayout.LayoutParams(0, MATCH);
+                    lpL.weight = 1f;
+                    lpL.rightMargin = dpi(1);
+                    split.addView(srcPlaybackBtn, lpL);
+                    LinearLayout.LayoutParams lpR = new LinearLayout.LayoutParams(0, MATCH);
+                    lpR.weight = 1f;
+                    lpR.leftMargin = dpi(1);
+                    split.addView(srcMicBtn, lpR);
+                    row.addView(split, lp);
+                    continue;
+                }
+                final int rr = r, cc = c;
+                final String label = labels[r][c];
+                TextView b = chip(label);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        onMatrixClick(rr, cc);
+                    }
+                });
+                row.addView(b, lp);
+                if (r == 1 && c == 0) {
+                    navP2P = b;
+                } else if (r == 1 && c == 1) {
+                    navZone = b;
+                } else if (r == 1 && c == 2) {
+                    navBroadcast = b;
+                } else if (r == 2 && c == 0) {
+                    permBtn = b;
+                } else if (r == 0 && c == 0) {
+                    navAutomation = b;
+                } else if (r == 0 && c == 1) {
+                    navReport = b;
+                } else if (r == 0 && c == 2) {
+                    navSettings = b;
+                }
+            }
+            matrixBox.addView(row, margins(MATCH, WRAP, 0, r == 0 ? 0 : dpi(6), 0, 0));
+        }
+    }
+
+    /**
+     * ★ 2.67：平板顶部按键改成紧凑排布，按钮高度和字号都比手机 3×3 小：
+     * <ul>
+     *   <li>竖屏（二排）：点对点/域/广播/简洁/详细；本机声音/麦克风/诊断/报官/设置。</li>
+     *   <li>横屏（一排）：点对点/域/广播/简洁/详细/本机声音/麦克风/诊断/报官/设置。</li>
+     * </ul>
+     * 声源改为两个独立整键（不再用左右半边键），触控目标更清楚。
+     */
+    private void buildTabletMatrix(boolean singleRow) {
+        srcHalfStyle = false;
+        final float sp = singleRow ? 13f : 13.5f;
+        int h = dpi(singleRow ? 36 : 38);
+        int gap = dpi(singleRow ? 5 : 6);
+
+        navP2P = matrixChip("点对点", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectPage(0);
+            }
+        });
+        navZone = matrixChip("域", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectPage(1);
+            }
+        });
+        navBroadcast = matrixChip("广播", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectPage(2);
+            }
+        });
+        modeSimple = matrixChip("简洁", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setViewMode(MODE_SIMPLE);
+            }
+        });
+        modeDetail = matrixChip("详细", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setViewMode(MODE_DETAIL);
+            }
+        });
+        srcPlaybackBtn = matrixChip("本机声音", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onSourceClick(AudioSend.SRC_PLAYBACK);
+            }
+        });
+        srcMicBtn = matrixChip("麦克风", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onSourceClick(AudioSend.SRC_MIC);
+            }
+        });
+        TextView diag = matrixChip("自动化", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openAutomationPage();
+            }
+        });
+        navAutomation = diag;
+        TextView report = matrixChip("报官", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openReportPage();
+            }
+        });
+        navReport = report;
+        TextView settings = matrixChip("设置", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openSettingsPage();
+            }
+        });
+        navSettings = settings;
+        permBtn = matrixChip("权限", sp, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openPermissionsPage();
+            }
+        });
+        if (singleRow) {
+            addMatrixRow(h, gap, 0, navP2P, navZone, navBroadcast, modeSimple, modeDetail,
+                    srcPlaybackBtn, srcMicBtn, permBtn, diag, report, settings);
+        } else {
+            addMatrixRow(h, gap, 0, navP2P, navZone, navBroadcast, modeSimple, modeDetail);
+            addMatrixRow(h, gap, dpi(5), srcPlaybackBtn, srcMicBtn, permBtn, diag, report, settings);
+        }
+    }
+
+    /** 顶部矩阵按键：居中单行、可点击、未选中样式由 styleChip 统一管理。 */
+    private TextView matrixChip(String label, float sp, View.OnClickListener click) {
+        TextView b = text(label, sp, DIM, true);
+        b.setGravity(Gravity.CENTER);
+        b.setSingleLine(true);
+        b.setClickable(true);
+        b.setFocusable(true);
+        styleChip(b, false, Loc.tr(label));
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    /** 把一组顶部矩阵按键等宽塞进一行，行间距由外层控制。 */
+    private void addMatrixRow(int heightPx, int gapPx, int topMarginPx, TextView... cells) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < cells.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, heightPx, 1f);
+            if (i > 0) {
+                lp.leftMargin = gapPx;
+            }
+            row.addView(cells[i], lp);
+        }
+        matrixBox.addView(row, margins(MATCH, WRAP, 0, topMarginPx, 0, 0));
+    }
+
+    private void onMatrixClick(int row, int col) {
+        if (row == 0) {
+            if (col == 0) {
+                openAutomationPage();
+            } else if (col == 1) {
+                openReportPage();
+            } else {
+                openSettingsPage();
+            }
+            return;
+        }
+        if (row == 1) {
+            selectPage(col == 0 ? 0 : (col == 1 ? 1 : 2));
+            return;
+        }
+        if (col == 0) {
+            openPermissionsPage();
+        } else if (col == 1) {
+            setViewMode(MODE_DETAIL);
+        } else {
+            showSourceDialog();
+        }
+    }
+
+    /** ★ 2.58：「声源」按钮 —— 在任意页面都能选音源（本机声音 / 麦克风）。 */
+    private void showSourceDialog() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
+        int pad = dpi(16);
+        box.setPadding(pad, pad, pad, pad);
+        box.addView(text("音源", 16f, FG, true));
+        TextView now = text(engine.sourceStateText(), 11.5f, DIM, false);
+        now.setLineSpacing(dp(2), 1f);
+        box.addView(now, margins(MATCH, WRAP, 0, dpi(6), 0, dpi(10)));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        boolean supported = engine.playbackSupported();
+        TextView play = chip("🔊 本机声音");
+        styleChip(play, supported && engine.sourceActive(AudioSend.SRC_PLAYBACK), "🔊 本机声音");
+        play.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                onSourceClick(AudioSend.SRC_PLAYBACK);
+            }
+        });
+        LinearLayout.LayoutParams lp1 = margins(0, dpi(46), 0, 0, dpi(6), 0);
+        lp1.weight = 1f;
+        row.addView(play, lp1);
+        TextView mic = chip("🎤 麦克风");
+        styleChip(mic, engine.sourceActive(AudioSend.SRC_MIC), "🎤 麦克风");
+        mic.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                onSourceClick(AudioSend.SRC_MIC);
+            }
+        });
+        LinearLayout.LayoutParams lp2 = margins(0, dpi(46), 0, 0, 0, 0);
+        lp2.weight = 1f;
+        row.addView(mic, lp2);
+        box.addView(row);
+
+        TextView hint = text("点已选中的音源 = 关闭；同一时刻只能选一路。\n"
+                + "本机声音 = 手机正在放的音乐/视频/游戏（第一次需系统授权一次）；麦克风 = 对讲。",
+                11f, DIM, false);
+        hint.setLineSpacing(dp(3), 1f);
+        box.addView(hint, margins(MATCH, WRAP, 0, dpi(10), 0, dpi(10)));
+
+        TextView close = chip("关闭");
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+            }
+        });
+        box.addView(close, margins(MATCH, dpi(42), 0, 0, 0, 0));
+
+        showModernDialog(d, box, 480f);
+    }
+
+    // ────────────────────────────── ★ 2.72：自动化（替换顶部「诊断」按键） ──────────────────────────────
+
+    private interface OnAutomationPick {
+        void onPick(Object value);
+    }
+
+    /** ★ 2.96：打开「自动化」页（不再弹窗；主界面内独立页面，手机端只读可运行）。 */
+    private void openAutomationPage() {
+        if (activePage != 5) {
+            automationReturnPage = activePage;
+        }
+        rebuildAutomationPage();
+        selectPage(5);
+    }
+
+    /** 自动化页正文（按当前规则/待确认分享/WiFi 权限状态重建）。 */
+    private void rebuildAutomationPage() {
+        if (pageAutomation == null) {
+            return;
+        }
+        pageAutomation.removeAllViews();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(text("自动化", 18f, FG, true));
+        TextView sub = text("手机端只读；可点「运行」立即执行，点「删除」移除这条自动化。", 11.5f, DIM, false);
+        sub.setLineSpacing(dp(2), 1f);
+        box.addView(sub, margins(MATCH, WRAP, 0, dpi(4), 0, dpi(8)));
+        String wst = engine.wifiAutomationStatusText();
+        if (wst != null && !wst.isEmpty()) {
+            TextView wnow = text(wst, 11f, DIM, false);
+            wnow.setLineSpacing(dp(2), 1f);
+            box.addView(wnow, margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
+        }
+        if (engine.wifiAutomationNeedsLocation()) {
+            TextView warn = text("检测到指定 WiFi 的自动化，但定位权限/系统定位未就绪：系统读不到当前 WiFi 名称，"
+                    + "这些规则无法生效。", 11f, WARN, false);
+            warn.setLineSpacing(dp(2), 1f);
+            box.addView(warn, margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+            TextView ask = chip("去「权限」页查看并授权");
+            ask.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    openPermissionsPage();
+                }
+            });
+            box.addView(ask, margins(MATCH, dpi(42), 0, 0, 0, dpi(8)));
+        }
+        final List<Engine.SharedAutomation> pendingShares = engine.pendingAutomationShares();
+        if (pendingShares != null && !pendingShares.isEmpty()) {
+            TextView pbtn = chip("有 " + pendingShares.size() + " 条电脑发来的自动化待确认（点此查看）");
+            styleChip(pbtn, true, "有 " + pendingShares.size() + " 条电脑发来的自动化待确认（点此查看）");
+            pbtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    Engine.SharedAutomation first = pendingShares.get(0);
+                    automationSharePromptedKey = first.shareId;
+                    showAutomationShareDialog(first);
+                }
+            });
+            box.addView(pbtn, margins(MATCH, dpi(42), 0, 0, 0, dpi(8)));
+        }
+
+        final List<Automation.Rule> rules = Automation.load(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        if (rules.isEmpty()) {
+            list.addView(text("还没有自动化。请在电脑端编辑好，再「发到手机」或复制后粘贴导入。", 12f, DIM, false),
+                    margins(MATCH, WRAP, 0, dpi(6), 0, dpi(6)));
+        }
+        for (final Automation.Rule r : rules) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(roundRect(Palette.PILL_BG, dp(12), LINE, Math.max(1, dpi(1))));
+            card.setPadding(dpi(12), dpi(10), dpi(12), dpi(10));
+            TextView desc = text((r.enabled ? "" : "（已停用）") + r.summary(), 12.5f, r.enabled ? FG : DIM, true);
+            desc.setLineSpacing(dp(2), 1f);
+            card.addView(desc);
+            String blocker = engine.automationRuleBlocker(r);
+            if (blocker != null && !blocker.isEmpty()) {
+                TextView bw = text("无法运行说明：" + blocker, 11f, WARN, false);
+                bw.setLineSpacing(dp(2), 1f);
+                card.addView(bw, margins(MATCH, WRAP, 0, dpi(6), 0, 0));
+            }
+
+            LinearLayout acts = new LinearLayout(this);
+            acts.setOrientation(LinearLayout.HORIZONTAL);
+            TextView run = chip("运行");
+            styleChip(run, true, "运行");
+            run.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            run.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String res = engine.runAutomationRuleNow(r);
+                    toast(res);
+                    refreshNow();
+                }
+            });
+            LinearLayout.LayoutParams rlp = margins(0, dpi(38), 0, 0, dpi(6), 0);
+            rlp.weight = 1f;
+            acts.addView(run, rlp);
+            TextView del = chip("删除");
+            styleChip(del, false, "删除");
+            del.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            del.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    confirmDeleteAutomation(r);
+                }
+            });
+            LinearLayout.LayoutParams dlp = margins(0, dpi(38), 0, 0, 0, 0);
+            dlp.weight = 1f;
+            acts.addView(del, dlp);
+            card.addView(acts, margins(MATCH, dpi(38), 0, dpi(8), 0, 0));
+            list.addView(card, margins(MATCH, WRAP, 0, dpi(8), 0, 0));
+        }
+        box.addView(list, margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+
+        TextView paste = chip("从剪贴板导入");
+        paste.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String text = "";
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null
+                            && cm.getPrimaryClip().getItemCount() > 0) {
+                        CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(MainActivity.this);
+                        text = cs == null ? "" : cs.toString();
+                    }
+                } catch (Throwable ignored) {
+                }
+                List<Automation.Rule> incoming = Automation.parseShareText(text);
+                if (incoming.isEmpty()) {
+                    toast("剪贴板里没有可导入的自动化分享文本");
+                    return;
+                }
+                List<Automation.Rule> current = Automation.load(MainActivity.this);
+                int changed = Automation.mergeRules(current, incoming);
+                if (changed <= 0) {
+                    toast("剪贴板里没有可导入的自动化分享文本");
+                    return;
+                }
+                Automation.save(MainActivity.this, current);
+                // ★ 2.94：导入后立刻按当前 WiFi 状态重新求值，并在有 WiFi 规则时提示去权限页。
+                engine.resetWifiAutomation();
+                hintWifiLocationIfNeeded();
+                toast("已粘贴导入 " + changed + " 条自动化");
+                rebuildAutomationPage();
+            }
+        });
+        box.addView(paste, margins(MATCH, dpi(44), 0, dpi(10), 0, 0));
+        TextView back = chip("返回");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectPage(automationReturnPage);
+            }
+        });
+        box.addView(back, margins(MATCH, dpi(42), 0, dpi(12), 0, 0));
+        pageAutomation.addView(box);
+    }
+
+    private void refreshAutomationIfActive() {
+        if (activePage == 5 && pageAutomation != null) {
+            rebuildAutomationPage();
+        }
+    }
+
+    /** ★ 2.54.37：删除一条手机自动化（确认后移除并保存；属于及时确认，允许用弹窗）。 */
+    private void confirmDeleteAutomation(final Automation.Rule rule) {
+        if (rule == null) {
+            return;
+        }
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(Palette.dialogBg(), dp(18), LINE, Math.max(1, dpi(1))));
+        int pad = dpi(16);
+        box.setPadding(pad, pad, pad, pad);
+        box.addView(text("删除自动化", 16f, FG, true));
+        TextView msg = text("确定删除这条自动化吗？\n\n" + rule.summary(), 12f, FG, false);
+        msg.setLineSpacing(dp(3), 1f);
+        box.addView(msg, margins(MATCH, WRAP, 0, dpi(10), 0, dpi(14)));
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView del = chip("删除");
+        styleChip(del, true, "删除");
+        del.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                List<Automation.Rule> rules = Automation.load(MainActivity.this);
+                boolean removed = false;
+                String rid = rule.id == null ? "" : rule.id;
+                for (int i = rules.size() - 1; i >= 0; i--) {
+                    Automation.Rule x = rules.get(i);
+                    if (x == null) {
+                        continue;
+                    }
+                    if ((!rid.isEmpty() && rid.equals(x.id))
+                            || (rid.isEmpty() && rule.summary().equals(x.summary()))) {
+                        rules.remove(i);
+                        removed = true;
+                    }
+                }
+                if (removed) {
+                    Automation.save(MainActivity.this, rules);
+                    engine.resetWifiAutomation();
+                    toast("已删除自动化");
+                    hintWifiLocationIfNeeded();
+                } else {
+                    toast("这条自动化已经不存在");
+                }
+                rebuildAutomationPage();
+                refreshNow();
+            }
+        });
+        LinearLayout.LayoutParams lp1 = margins(0, dpi(44), 0, 0, dpi(6), 0);
+        lp1.weight = 1f;
+        btns.addView(del, lp1);
+        TextView cancel = chip("取消");
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams lp2 = margins(0, dpi(44), 0, 0, 0, 0);
+        lp2.weight = 1f;
+        btns.addView(cancel, lp2);
+        box.addView(btns);
+        showModernDialog(d, box, 460f);
+    }
+
+    /** 新建/编辑一条自动化：名称（可空）+ 触发时机 + 步骤列表（点对点/广播/域/音源）。 */
+    private void showAutomationEditor(final Automation.Rule src) {
+        final Automation.Rule r = src == null ? new Automation.Rule() : src;
+        if (r.id == null || r.id.isEmpty()) {
+            r.id = Automation.newId();
+        }
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(text(src == null ? "新建自动化" : "编辑自动化", 16f, FG, true), margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
+
+        final EditText nameInput = inputBox("备注（可空，例如：回家自动听电脑）", InputType.TYPE_CLASS_TEXT);
+        nameInput.setText(r.name == null ? "" : r.name);
+        box.addView(nameInput, margins(MATCH, dpi(44), 0, 0, 0, dpi(10)));
+
+        box.addView(text("触发时机", 12f, FG, true));
+        final String[] triggerBox = {Automation.normalizeTrigger(r.trigger)};
+        final TextView[] triggerChips = new TextView[Automation.TRIGGER_KEYS.length];
+        final EditText ssidInput = inputBox("指定 WiFi 名称（留空 = 任意 WiFi）", InputType.TYPE_CLASS_TEXT);
+        ssidInput.setText(r.wifiSsid == null ? "" : r.wifiSsid);
+        final Runnable syncSsidVisibility = new Runnable() {
+            @Override
+            public void run() {
+                boolean wifiTrig = !Automation.TRIGGER_STARTUP.equals(triggerBox[0]);
+                ssidInput.setVisibility(wifiTrig ? View.VISIBLE : View.GONE);
+            }
+        };
+        LinearLayout trigRow = new LinearLayout(this);
+        trigRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < Automation.TRIGGER_KEYS.length; i++) {
+            final int idx = i;
+            TextView chip = chip(Automation.TRIGGER_LABELS[i]);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            triggerChips[i] = chip;
+            styleChip(chip, triggerBox[0].equals(Automation.TRIGGER_KEYS[i]), Automation.TRIGGER_LABELS[i]);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    triggerBox[0] = Automation.TRIGGER_KEYS[idx];
+                    for (int k = 0; k < triggerChips.length; k++) {
+                        styleChip(triggerChips[k],
+                                triggerBox[0].equals(Automation.TRIGGER_KEYS[k]),
+                                Automation.TRIGGER_LABELS[k]);
+                    }
+                    syncSsidVisibility.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = margins(0, dpi(38), 0, 0, i < Automation.TRIGGER_KEYS.length - 1 ? dpi(5) : 0, 0);
+            lp.weight = 1f;
+            trigRow.addView(chip, lp);
+        }
+        box.addView(trigRow, margins(MATCH, WRAP, 0, dpi(6), 0, dpi(8)));
+        box.addView(ssidInput, margins(MATCH, dpi(44), 0, 0, 0, dpi(8)));
+        syncSsidVisibility.run();
+
+        box.addView(text("步骤（按顺序执行）", 12f, FG, true), margins(MATCH, WRAP, 0, dpi(4), 0, dpi(6)));
+        LinearLayout stepsBox = new LinearLayout(this);
+        stepsBox.setOrientation(LinearLayout.VERTICAL);
+        if (r.steps.isEmpty()) {
+            stepsBox.addView(text("还没有步骤。点下方「＋ 添加步骤」。", 12f, DIM, false),
+                    margins(MATCH, WRAP, 0, dpi(4), 0, dpi(4)));
+        }
+        for (final Automation.Step s : r.steps) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView t = text(Automation.describeStep(s), 12.5f, FG, false);
+            LinearLayout.LayoutParams tlp = margins(0, WRAP, 0, 0, dpi(6), 0);
+            tlp.weight = 1f;
+            row.addView(t, tlp);
+            TextView del = chip("删");
+            del.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            del.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    r.steps.remove(s);
+                    d.dismiss();
+                    showAutomationEditor(r);
+                }
+            });
+            row.addView(del, margins(dpi(58), dpi(34), 0, 0, 0, 0));
+            stepsBox.addView(row, margins(MATCH, WRAP, 0, dpi(4), 0, dpi(4)));
+        }
+        ScrollView stepScroll = new ScrollView(this);
+        stepScroll.setVerticalScrollBarEnabled(false);
+        stepScroll.addView(stepsBox, new ViewGroup.LayoutParams(MATCH, WRAP));
+        box.addView(stepScroll, margins(MATCH, dpi(150), 0, 0, 0, dpi(6)));
+
+        TextView addStep = chip("＋ 添加步骤");
+        addStep.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                showAutomationModePicker(r);
+            }
+        });
+        box.addView(addStep, margins(MATCH, dpi(40), 0, 0, 0, dpi(8)));
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView save = chip("保存");
+        styleChip(save, true, "保存");
+        save.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (r.steps.isEmpty()) {
+                    toast("请至少添加一个步骤");
+                    return;
+                }
+                r.name = nameInput.getText() == null ? "" : nameInput.getText().toString().trim();
+                r.trigger = triggerBox[0];
+                if (Automation.TRIGGER_STARTUP.equals(r.trigger)) {
+                    r.wifiSsid = "";
+                } else {
+                    r.wifiSsid = ssidInput.getText() == null ? "" : ssidInput.getText().toString().trim();
+                }
+                List<Automation.Rule> all = Automation.load(MainActivity.this);
+                boolean replaced = false;
+                for (int i = 0; i < all.size(); i++) {
+                    if (all.get(i) != null && r.id.equals(all.get(i).id)) {
+                        all.set(i, r);
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    all.add(r);
+                }
+                Automation.save(MainActivity.this, all);
+                engine.resetWifiAutomation();
+                hintWifiLocationIfNeeded();
+                toast("已保存自动化");
+                d.dismiss();
+                openAutomationPage();
+            }
+        });
+        LinearLayout.LayoutParams slp = margins(0, dpi(42), 0, 0, dpi(6), 0);
+        slp.weight = 1f;
+        btns.addView(save, slp);
+        TextView cancel = chip("取消");
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+                openAutomationPage();
+            }
+        });
+        LinearLayout.LayoutParams clp = margins(0, dpi(42), 0, 0, 0, 0);
+        clp.weight = 1f;
+        btns.addView(cancel, clp);
+        box.addView(btns);
+        showModernDialog(d, box, 520f);
+    }
+
+    /** 添加步骤 第 1 步：选大类（点对点 / 广播 / 域 / 音源）。 */
+    private void showAutomationModePicker(final Automation.Rule r) {
+        final List<String> labels = new ArrayList<String>();
+        final List<Object> values = new ArrayList<Object>();
+        for (int i = 0; i < Automation.MODE_KEYS.length; i++) {
+            labels.add(Automation.MODE_LABELS[i]);
+            values.add(Automation.MODE_KEYS[i]);
+        }
+        pickAutomationOption("添加步骤 · 选类型", labels, values, new OnAutomationPick() {
+            @Override
+            public void onPick(Object value) {
+                showAutomationOpPicker(r, String.valueOf(value));
+            }
+        });
+    }
+
+    /** 第 2 步：选具体动作；点对点动作用完再选一台在线设备。 */
+    private void showAutomationOpPicker(final Automation.Rule r, final String mode) {
+        String[][] ops = Automation.opsFor(mode);
+        final List<String> labels = new ArrayList<String>();
+        final List<Object> values = new ArrayList<Object>();
+        for (String[] pair : ops) {
+            labels.add(pair[1]);
+            values.add(pair[0]);
+        }
+        pickAutomationOption("添加步骤 · " + Automation.modeLabel(mode), labels, values, new OnAutomationPick() {
+            @Override
+            public void onPick(Object value) {
+                final String op = String.valueOf(value);
+                if (!Automation.needsDevice(op)) {
+                    Automation.Step s = new Automation.Step();
+                    s.mode = mode;
+                    s.op = op;
+                    r.steps.add(s);
+                    showAutomationEditor(r);
+                    return;
+                }
+                // 点对点：只能从当前在线设备里选（不存在/离线的设备不能保存）。
+                final List<String> devLabels = new ArrayList<String>();
+                final List<Object> devValues = new ArrayList<Object>();
+                for (Discovery.Peer p : engine.peers()) {
+                    if (p == null) {
+                        continue;
+                    }
+                    String plat = p.platform == null ? "" : p.platform;
+                    devLabels.add(p.label() + (plat.isEmpty() ? "" : "（" + plat + "）"));
+                    devValues.add(p);
+                }
+                if (devLabels.isEmpty()) {
+                    toast("当前没有在线设备：请先让目标设备上线再添加点对点步骤");
+                    showAutomationEditor(r);
+                    return;
+                }
+                pickAutomationOption("选择设备", devLabels, devValues, new OnAutomationPick() {
+                    @Override
+                    public void onPick(Object picked) {
+                        Discovery.Peer p = (Discovery.Peer) picked;
+                        Automation.Step s = new Automation.Step();
+                        s.mode = mode;
+                        s.op = op;
+                        s.device = p.nodeId == null ? "" : p.nodeId;
+                        s.deviceName = p.label();
+                        r.steps.add(s);
+                        showAutomationEditor(r);
+                    }
+                });
+            }
+        });
+    }
+
+    /** 通用列表选择弹窗（深色圆角，和整页视觉一致）。 */
+    private void pickAutomationOption(String title, List<String> labels, final List<Object> values,
+                                      final OnAutomationPick cb) {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(text(title, 15f, FG, true), margins(MATCH, WRAP, 0, 0, 0, dpi(8)));
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < labels.size(); i++) {
+            final int idx = i;
+            TextView b = chip(labels.get(i));
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    d.dismiss();
+                    cb.onPick(values.get(idx));
+                }
+            });
+            list.addView(b, margins(MATCH, dpi(40), 0, dpi(4), 0, dpi(4)));
+        }
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.addView(list, new ViewGroup.LayoutParams(MATCH, WRAP));
+        box.addView(sv, margins(MATCH, dpi(300), 0, 0, 0, dpi(8)));
+        TextView cancel = chip("取消");
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+            }
+        });
+        box.addView(cancel, margins(MATCH, dpi(40), 0, 0, 0, 0));
+        showModernDialog(d, box, 480f);
+    }
+
+    /** ★ 2.96：打开「报官」页（不再弹窗；自动复制诊断报告并显示 QQ 群号）。 */
+    private void openReportPage() {
+        if (activePage != 6) {
+            reportReturnPage = activePage;
+        }
+        String report;
+        try {
+            report = Diagnosis.build(this);
+        } catch (Throwable t) {
+            report = "生成诊断报告失败：" + t;
+        }
+        copyToClipboard("乐桥AUDIO MIXING 诊断报告", report);
+        rebuildReportPage();
+        selectPage(6);
+    }
+
+    private void rebuildReportPage() {
+        if (pageReport == null) {
+            return;
+        }
+        pageReport.removeAllViews();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(text("报官", 18f, FG, true));
+        TextView msg = text("QQ群号：1012968310\n诊断报告已复制到剪贴板，请到 QQ 群发给群主。",
+                12.5f, FG, false);
+        msg.setLineSpacing(dp(4), 1f);
+        box.addView(msg, margins(MATCH, WRAP, 0, dpi(10), 0, dpi(14)));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        TextView view = chip("查看诊断");
+        view.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openDiagnosisPage();
+            }
+        });
+        LinearLayout.LayoutParams lp1 = margins(0, dpi(44), 0, 0, dpi(6), 0);
+        lp1.weight = 1f;
+        row.addView(view, lp1);
+        TextView copy = chip("再复制一次");
+        copy.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String r = "";
+                try {
+                    r = Diagnosis.build(MainActivity.this);
+                } catch (Throwable t) {
+                    r = "生成诊断报告失败：" + t;
+                }
+                copyToClipboard("乐桥AUDIO MIXING 诊断报告", r);
+            }
+        });
+        LinearLayout.LayoutParams lp2 = margins(0, dpi(44), 0, 0, 0, 0);
+        lp2.weight = 1f;
+        row.addView(copy, lp2);
+        box.addView(row);
+        TextView back = chip("返回");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectPage(reportReturnPage);
+            }
+        });
+        box.addView(back, margins(MATCH, dpi(42), 0, dpi(8), 0, 0));
+        pageReport.addView(box);
+    }
+
+    /** ★ 2.95：打开「权限」页（原「简洁」按键位置；不弹窗，独立页面）。 */
+    private void openPermissionsPage() {
+        if (activePage != 4) {
+            permissionsReturnPage = activePage;
+        }
+        rebuildPermissionsPage();
+        selectPage(4);
+    }
+
+    private void refreshPermissionsIfActive() {
+        if (activePage == 4 && pagePermissions != null) {
+            rebuildPermissionsPage();
+        }
+    }
+
+    private void selectPage(int page) {
+        if (page < 0 || page > 7) {
+            page = 0;
+        }
+        if (page == 2 && viewMode == MODE_MONITOR) {
+            viewMode = MODE_SIMPLE;
+            saveViewMode();
+            applyMode();
+        }
+        activePage = page;
+        if (pageMain != null) {
+            pageMain.setVisibility(page == 0 ? View.VISIBLE : View.GONE);
+        }
+        if (pageZone != null) {
+            pageZone.setVisibility(page == 1 ? View.VISIBLE : View.GONE);
+        }
+        if (pageBroadcast != null) {
+            pageBroadcast.setVisibility(page == 2 ? View.VISIBLE : View.GONE);
+        }
+        if (pageSettings != null) {
+            pageSettings.setVisibility(page == 3 ? View.VISIBLE : View.GONE);
+        }
+        if (pagePermissions != null) {
+            pagePermissions.setVisibility(page == 4 ? View.VISIBLE : View.GONE);
+            if (page == 4 && pagePermissions.getChildCount() == 0) {
+                rebuildPermissionsPage();
+            }
+        }
+        if (pageAutomation != null) {
+            pageAutomation.setVisibility(page == 5 ? View.VISIBLE : View.GONE);
+            if (page == 5 && pageAutomation.getChildCount() == 0) {
+                rebuildAutomationPage();
+            }
+        }
+        if (pageReport != null) {
+            pageReport.setVisibility(page == 6 ? View.VISIBLE : View.GONE);
+            if (page == 6 && pageReport.getChildCount() == 0) {
+                rebuildReportPage();
+            }
+        }
+        if (pageDiagnosis != null) {
+            pageDiagnosis.setVisibility(page == 7 ? View.VISIBLE : View.GONE);
+            if (page == 7 && pageDiagnosis.getChildCount() == 0) {
+                rebuildDiagnosisPage();
+            }
+        }
+        if (navP2P != null) {
+            styleChip(navP2P, page == 0, "点对点");
+        }
+        if (navZone != null) {
+            styleChip(navZone, page == 1, "域");
+        }
+        if (navBroadcast != null) {
+            styleChip(navBroadcast, page == 2, "广播");
+        }
+        if (permBtn != null) {
+            styleChip(permBtn, page == 4, "权限");
+        }
+        if (navAutomation != null) {
+            styleChip(navAutomation, page == 5, "自动化");
+        }
+        if (navReport != null) {
+            styleChip(navReport, page == 6, "报官");
+        }
+        if (navSettings != null) {
+            styleChip(navSettings, page == 3, "设置");
+        }
+        if (page == 1) {
+            zoneSig = "";
+            refreshNow();
+        }
     }
 
     private View buildHeader() {
@@ -2511,20 +6304,88 @@ public class MainActivity extends Activity {
                 : "广播模式不能和智连组合：智连只服务具名点对点"));
     }
 
-    /** 开关按钮：关 = 透明底 + 细描边；开 = 蓝紫渐变实底（对齐网页版 .seg button.sel）。 */
-    private void styleChip(TextView v, boolean on, String label) {
+    /** 选中态底色：流动灯效开 = 会移动的三色渐变；关 = 静态 ACC→ACC2。 */
+    private Drawable activeFill(float radiusPx, boolean half, boolean left) {
+        if (Palette.flow) {
+            return new FlowFillDrawable(radiusPx, half, left);
+        }
         GradientDrawable d = new GradientDrawable();
-        d.setCornerRadius(dp(11));
+        d.setOrientation(GradientDrawable.Orientation.LEFT_RIGHT);
+        d.setColors(new int[]{ACC, ACC2});
+        if (half) {
+            setHalfCorners(d, radiusPx, left);
+        } else {
+            d.setCornerRadius(radiusPx);
+        }
+        return d;
+    }
+
+    private static void setHalfCorners(GradientDrawable d, float r, boolean left) {
+        if (left) {
+            d.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
+        } else {
+            d.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
+        }
+    }
+
+    /** ★ 2.59：半边按键（声源格左/右半）初始文本视图。 */
+    private TextView halfChip(String label) {
+        TextView t = new TextView(this);
+        t.setText(Loc.tr(label == null ? "" : label));
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        t.setGravity(Gravity.CENTER);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        t.setSingleLine(true);
+        t.setPadding(dpi(1), 0, dpi(1), 0);
+        return t;
+    }
+
+    /** 半边按键样式：选中的半边亮（流动渐变），未选中半边透明底细描边。 */
+    private void styleHalfChip(TextView v, boolean on, String label, boolean left) {
+        if (v == null) {
+            return;
+        }
+        float r = dp(11);
         if (on) {
-            d.setOrientation(GradientDrawable.Orientation.LEFT_RIGHT);
-            d.setColors(new int[]{ACC, ACC2});
+            Drawable fill = activeFill(r, true, left);
+            if (Palette.flow) {
+                v.setBackground(fill);
+            } else {
+                v.setBackground(new RippleDrawable(ColorStateList.valueOf(Palette.RIPPLE), fill, null));
+            }
             v.setTextColor(ON_TEXT);
         } else {
+            GradientDrawable d = new GradientDrawable();
+            d.setColor(Palette.INPUT_BG);
+            d.setStroke(Math.max(1, dpi(1)), LINE);
+            setHalfCorners(d, r, left);
+            v.setBackground(new RippleDrawable(ColorStateList.valueOf(Palette.RIPPLE), d, null));
+            v.setTextColor(DIM);
+        }
+        setTextIfChanged(v, label);
+    }
+
+    /** 开关按钮：关 = 透明底 + 细描边；开 = 渐变实底（流动灯效开时动态流动）。 */
+    private void styleChip(TextView v, boolean on, String label) {
+        if (v == null) {
+            return;
+        }
+        if (on) {
+            Drawable fill = activeFill(dp(11), false, true);
+            if (Palette.flow) {
+                v.setBackground(fill);
+            } else {
+                v.setBackground(new RippleDrawable(ColorStateList.valueOf(Palette.RIPPLE), fill, null));
+            }
+            v.setTextColor(ON_TEXT);
+        } else {
+            GradientDrawable d = new GradientDrawable();
+            d.setCornerRadius(dp(11));
             d.setColor(Palette.INPUT_BG);
             d.setStroke(Math.max(1, dpi(1)), LINE);
             v.setTextColor(DIM);
+            v.setBackground(new RippleDrawable(ColorStateList.valueOf(Palette.RIPPLE), d, null));
         }
-        v.setBackground(new RippleDrawable(ColorStateList.valueOf(Palette.RIPPLE), d, null));
         setTextIfChanged(v, label);
     }
 
@@ -2549,12 +6410,87 @@ public class MainActivity extends Activity {
         return p;
     }
 
+    /** ★ 2.69：输入框统一成现代圆角样式（聚焦时主题色描边），不再用系统默认下划线输入框。 */
+    private void styleInput(EditText et) {
+        if (et == null) {
+            return;
+        }
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},
+                roundRect(Palette.INPUT_BG, dp(12), ACC, Math.max(1, dpi(1.5f))));
+        states.addState(new int[]{},
+                roundRect(Palette.INPUT_BG, dp(12), LINE, Math.max(1, dpi(1))));
+        et.setBackground(states);
+        et.setTextColor(FG);
+        et.setHintTextColor(DIM);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        et.setPadding(dpi(12), dpi(8), dpi(12), dpi(8));
+        et.setSingleLine(true);
+    }
+
+    /** ★ 2.69：带现代样式的单行输入框。 */
+    private EditText inputBox(String hint, int inputType) {
+        EditText et = new EditText(this);
+        et.setInputType(inputType);
+        et.setHint(Loc.tr(hint));
+        styleInput(et);
+        return et;
+    }
+
+    /** ★ 2.69：统一现代对话框外观（居中圆角大卡片 + 最大宽度限制 + 统一遮罩）。 */
+    private void showModernDialog(final Dialog d, LinearLayout box, float maxWidthDp) {
+        showModernDialog(d, box, maxWidthDp, false);
+    }
+
+    private void showModernDialog(final Dialog d, LinearLayout box, float maxWidthDp, boolean showKeyboard) {
+        box.setBackground(roundRect(Palette.dialogBg(), dp(22), LINE, Math.max(1, dpi(1))));
+        int pad = dpi(18);
+        box.setPadding(pad, pad, pad, pad);
+        box.setElevation(dp(14));
+        d.setContentView(box);
+        Window dw = d.getWindow();
+        if (dw != null) {
+            dw.setBackgroundDrawable(new ColorDrawable(0));
+            dw.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            dw.setDimAmount(0.68f);
+            dw.setGravity(Gravity.CENTER);
+            int sw = getResources().getDisplayMetrics().widthPixels;
+            int w = Math.max(dpi(240), Math.min(sw - dpi(28), dpi(maxWidthDp)));
+            dw.setLayout(w, WRAP);
+            if (showKeyboard) {
+                // 弹出键盘：改名是个纯输入动作，用户不该再点一次输入框
+                dw.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+            }
+        }
+        d.show();
+    }
+
     private float dp(float v) {
         return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
     private int dpi(float v) {
         return Math.round(dp(v));
+    }
+
+    // ★ 2.67：平板自适应布局 —— 以最小宽度 600dp 区分平板与手机（横竖屏都稳定）。
+
+    /** 设备卡片每行列数：手机 1 列；平板竖屏 2 列、横屏 3 列。 */
+    private int gridColumns() {
+        android.content.res.Configuration cfg = getResources().getConfiguration();
+        if (cfg.smallestScreenWidthDp < 600 || cfg.screenWidthDp < 600) {
+            return 1;
+        }
+        return cfg.screenWidthDp > cfg.screenHeightDp ? 3 : 2;
+    }
+
+    /** 顶部按键排布：0 = 手机 3×3；1 = 平板竖屏 2 排；2 = 平板横屏 1 排。 */
+    private int matrixLayoutMode() {
+        android.content.res.Configuration cfg = getResources().getConfiguration();
+        if (cfg.smallestScreenWidthDp < 600) {
+            return 0;
+        }
+        return cfg.screenWidthDp > cfg.screenHeightDp ? 2 : 1;
     }
 
     // ────────────────────────────── 一行设备 ──────────────────────────────
@@ -2599,28 +6535,54 @@ public class MainActivity extends Activity {
 
         PeerRow(Discovery.Peer p) {
             this.peer = p;
+            final boolean compact = gridColumns() > 1;   // ★ 2.67：平板多列卡片（更窄）
             card = card();
+            if (compact) {
+                card.setPadding(dpi(12), dpi(11), dpi(12), dpi(11));
+            }
 
-            LinearLayout head = new LinearLayout(MainActivity.this);
-            head.setOrientation(LinearLayout.HORIZONTAL);
-            head.setGravity(Gravity.CENTER_VERTICAL);
+            if (compact) {
+                // ★ 2.67：多列卡片宽度有限 —— 状态和名字同一行、平台/IP 单独一行整行显示，
+                //   避免长状态（「收听中…（还没收到包）」）把设备信息列挤没。
+                LinearLayout top = new LinearLayout(MainActivity.this);
+                top.setOrientation(LinearLayout.HORIZONTAL);
+                top.setGravity(Gravity.CENTER_VERTICAL);
+                name = text(p.label(), 15f, FG, true);
+                name.setSingleLine(true);
+                name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams nlp = margins(0, WRAP, 0, 0, 0, 0);
+                nlp.weight = 1f;
+                top.addView(name, nlp);
+                state = text("", 12f, OK, true);
+                state.setSingleLine(true);
+                top.addView(state, margins(WRAP, WRAP, dpi(8), 0, 0, 0));
+                card.addView(top);
+                meta = text(metaText(p), 12f, DIM, false);
+                meta.setSingleLine(true);
+                meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                card.addView(meta, margins(MATCH, WRAP, 0, dpi(1), 0, 0));
+            } else {
+                LinearLayout head = new LinearLayout(MainActivity.this);
+                head.setOrientation(LinearLayout.HORIZONTAL);
+                head.setGravity(Gravity.CENTER_VERTICAL);
 
-            LinearLayout col = new LinearLayout(MainActivity.this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams clp = margins(0, WRAP, 0, 0, 0, 0);
-            clp.weight = 1f;
-            head.addView(col, clp);
+                LinearLayout col = new LinearLayout(MainActivity.this);
+                col.setOrientation(LinearLayout.VERTICAL);
+                LinearLayout.LayoutParams clp = margins(0, WRAP, 0, 0, 0, 0);
+                clp.weight = 1f;
+                head.addView(col, clp);
 
-            name = text(p.label(), 15.5f, FG, true);
-            name.setSingleLine(true);
-            col.addView(name);
-            meta = text(metaText(p), 12f, DIM, false);
-            meta.setSingleLine(true);
-            col.addView(meta);
+                name = text(p.label(), 15.5f, FG, true);
+                name.setSingleLine(true);
+                col.addView(name);
+                meta = text(metaText(p), 12f, DIM, false);
+                meta.setSingleLine(true);
+                col.addView(meta);
 
-            state = text("", 12f, OK, true);
-            head.addView(state, margins(WRAP, WRAP, dpi(8), 0, 0, 0));
-            card.addView(head);
+                state = text("", 12f, OK, true);
+                head.addView(state, margins(WRAP, WRAP, dpi(8), 0, 0, 0));
+                card.addView(head);
+            }
 
             // ★ 两条独立电平条（收 / 送）—— 用户原话：
             //   「每个设备都应当配备独立的收/送声音音频条」。原来只有一条，看不出是收还是送。
@@ -2629,12 +6591,12 @@ public class MainActivity extends Activity {
             TextView[] recvTailOut = new TextView[1];
             recvLevel = new LevelBar(MainActivity.this, Math.max(2, dpi(3)));
             card.addView(levelRow("收", recvLevel, "没有在收", recvTailOut),
-                    margins(MATCH, WRAP, 0, dpi(11), 0, 0));
+                    margins(MATCH, WRAP, 0, compact ? dpi(8) : dpi(11), 0, 0));
             recvTail = recvTailOut[0];
             TextView[] sendTailOut = new TextView[1];
             sendLevel = new LevelBar(MainActivity.this, Math.max(2, dpi(3)));
             card.addView(levelRow("送", sendLevel, "没有在送", sendTailOut),
-                    margins(MATCH, WRAP, 0, dpi(5), 0, 0));
+                    margins(MATCH, WRAP, 0, compact ? dpi(4) : dpi(5), 0, 0));
             sendTail = sendTailOut[0];
 
             // ★ 2026-10-16 用户（图6）：「电脑手机现在都只有"送""收"两个条，现在定义为
@@ -2644,7 +6606,7 @@ public class MainActivity extends Activity {
             TextView[] signalTailOut = new TextView[1];
             signalLevel = new LevelBar(MainActivity.this, Math.max(2, dpi(3)));
             card.addView(levelRow("信号", signalLevel, "—", signalTailOut),
-                    margins(MATCH, WRAP, 0, dpi(5), 0, 0));
+                    margins(MATCH, WRAP, 0, compact ? dpi(4) : dpi(5), 0, 0));
             signalTail = signalTailOut[0];
 
             // ★★ 可调音量条（用户原话：「我要求的是各设备【可调节】的音量条。
@@ -2655,10 +6617,10 @@ public class MainActivity extends Activity {
             //    都不碰手机系统音量。
             recvGainBar = new SeekBar(MainActivity.this);
             card.addView(gainRow(p, "我听它的", recvGainBar, true),
-                    margins(MATCH, WRAP, 0, dpi(9), 0, 0));
+                    margins(MATCH, WRAP, 0, compact ? dpi(6) : dpi(9), 0, 0));
             sendGainBar = new SeekBar(MainActivity.this);
             card.addView(gainRow(p, "我送它的", sendGainBar, false),
-                    margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+                    margins(MATCH, WRAP, 0, compact ? dpi(3) : dpi(4), 0, 0));
 
             // ★ 「对方」那一行：两台设备互报的结果。用户原话是"不知道是哪一端没在发"，
             //   这一行就是答案 —— 对方自己说它有没有在发、它收了我多少。
@@ -2666,10 +6628,7 @@ public class MainActivity extends Activity {
             peerLine = text("", 11.5f, DIM, false);
             peerLine.setLineSpacing(dp(3), 1f);
             peerLine.setVisibility(View.GONE);
-            card.addView(peerLine, margins(MATCH, WRAP, 0, dpi(9), 0, 0));
-
-            LinearLayout btns = new LinearLayout(MainActivity.this);
-            btns.setOrientation(LinearLayout.HORIZONTAL);
+            card.addView(peerLine, margins(MATCH, WRAP, 0, compact ? dpi(6) : dpi(9), 0, 0));
 
             listenChip = chip("🎧 收听");
             listenChip.setOnClickListener(new View.OnClickListener() {
@@ -2678,9 +6637,6 @@ public class MainActivity extends Activity {
                     onListenClick(peer);
                 }
             });
-            LinearLayout.LayoutParams llp = margins(0, dpi(44), 0, 0, 0, 0);
-            llp.weight = 1f;
-            btns.addView(listenChip, llp);
 
             sendChip = chip(sendChipLabel(engine.sourceKind()));
             sendChip.setOnClickListener(new View.OnClickListener() {
@@ -2699,9 +6655,6 @@ public class MainActivity extends Activity {
                     return true;
                 }
             });
-            LinearLayout.LayoutParams slp = margins(0, dpi(44), dpi(8), 0, 0, 0);
-            slp.weight = 1f;
-            btns.addView(sendChip, slp);
 
             // ★ 2026-10-18 用户第 6 条：第 4 颗按钮「智连」，**默认关闭**。
             //   手机端**只**自动开"听"（用户原话「手机端只能自动开启'听'，为了用户安全考虑」）——
@@ -2716,17 +6669,57 @@ public class MainActivity extends Activity {
                         toast("广播模式不能和智连组合：智连只服务具名点对点。请先关闭广播。");
                         return;
                     }
+                    if (Engine.isPublicZonePeer(peer) && !engine.isSmart(peer.host)) {
+                        toast("「" + peer.label() + "」已开启域：点对点与广播不可用，请在「域」里互通");
+                        return;
+                    }
+                    if (engine.localPublicZone() && !engine.isSmart(peer.host)) {
+                        toast("本机在域中：点对点与广播不可用，请先在「域」分区关闭域");
+                        return;
+                    }
                     boolean on = engine.toggleSmart(peer.host);
-                    toast(on ? ("已开「智连」：" + peer.label() + " 送声音过来会自动收听")
+                    toast(on ? ("已开「智连」：" + peer.label() + " 与本机相互智连（双向自动收听，对端无需再开）")
                              : ("已关「智连」：" + peer.label() + " 以后要自己点「🎧 收听」"));
                     refreshNow();
                 }
             });
-            LinearLayout.LayoutParams mlp = margins(0, dpi(44), dpi(8), 0, 0, 0);
-            mlp.weight = 1f;
-            btns.addView(smartChip, mlp);
 
-            card.addView(btns, margins(MATCH, WRAP, 0, dpi(12), 0, 0));
+            if (compact) {
+                // ★ 2.67：平板多列时卡片变窄 —— 三颗按键分两排（收听 + 送声音 / 智连），
+                //   字号与高度略收，长文案「送声中 · 手机静音」也能完整显示。
+                listenChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                sendChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                smartChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                LinearLayout topBtns = new LinearLayout(MainActivity.this);
+                topBtns.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams llp = margins(0, dpi(38), dpi(6), 0, 0, 0);
+                llp.weight = 1f;
+                topBtns.addView(listenChip, llp);
+                LinearLayout.LayoutParams slp = margins(0, dpi(38), 0, 0, 0, 0);
+                slp.weight = 1f;
+                topBtns.addView(sendChip, slp);
+                card.addView(topBtns, margins(MATCH, WRAP, 0, dpi(9), 0, 0));
+
+                LinearLayout bottomBtns = new LinearLayout(MainActivity.this);
+                bottomBtns.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams mlp = margins(0, dpi(36), 0, 0, 0, 0);
+                mlp.weight = 1f;
+                bottomBtns.addView(smartChip, mlp);
+                card.addView(bottomBtns, margins(MATCH, WRAP, 0, dpi(6), 0, 0));
+            } else {
+                LinearLayout btns = new LinearLayout(MainActivity.this);
+                btns.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams llp = margins(0, dpi(44), 0, 0, 0, 0);
+                llp.weight = 1f;
+                btns.addView(listenChip, llp);
+                LinearLayout.LayoutParams slp = margins(0, dpi(44), dpi(8), 0, 0, 0);
+                slp.weight = 1f;
+                btns.addView(sendChip, slp);
+                LinearLayout.LayoutParams mlp = margins(0, dpi(44), dpi(8), 0, 0, 0);
+                mlp.weight = 1f;
+                btns.addView(smartChip, mlp);
+                card.addView(btns, margins(MATCH, WRAP, 0, dpi(12), 0, 0));
+            }
             sync();
         }
 
@@ -2774,6 +6767,14 @@ public class MainActivity extends Activity {
                     applySmartAvailability(smartChip, smartAvail);
                 }
             }
+
+            // ★ 2.72（用户第 2 条）：只有「公域」的对方设备不能在点对点里操作；
+            //   私域设备允许点对点。按钮置灰（透明度 0.35）、点不上；
+            //   如果某条点对点连接早就存在（对方后来才进公域），保留那颗亮着的按钮以便用户断开它。
+            final boolean peerZone = Engine.isPublicZonePeer(peer);
+            applyChipEnabled(listenChip, !(peerZone && !listen));
+            applyChipEnabled(sendChip, !(peerZone && !send));
+            applyChipEnabled(smartChip, smartAvail && !(peerZone && !smart));
 
             // ★ 这里**故意没有**"广播开着就把逐台按钮变灰"那套 —— 用户明确否了：
             //   「广播是和路由独立开的…也不能对特定设备关闭听」。广播不碰任何一条路由的开关。
@@ -2845,7 +6846,10 @@ public class MainActivity extends Activity {
             //   混淆"就出在这里。所以这里区分三种：真的在收 / 点了但没收到包 / 没在听。
             //   （broadcasting 上面算音量条时已经取过一次，这里不再查第二遍。）
             boolean reallyReceiving = listen && engine.recvReceivingFrom(peer.host);
-            if (listen && send) {
+            if (peerZone && !listen && !send) {
+                st = "在域 · 点对点与广播不可用";
+                color = WARN;
+            } else if (listen && send) {
                 st = "收听✓ + 送声·" + AudioSend.sourceShortName(engine.activeSourceKind())
                         + (broadcasting ? "（广播）" : "");
                 color = OK;
@@ -2913,6 +6917,20 @@ public class MainActivity extends Activity {
         t.setFocusable(true);
         styleChip(t, false, Loc.tr(label));
         return t;
+    }
+
+    /** ★ 2.71：置灰/恢复一颗芯片（只在实际变化时改，避免 150ms 刷新反复 invalidate）。 */
+    private static void applyChipEnabled(TextView chip, boolean enabled) {
+        if (chip == null) {
+            return;
+        }
+        float wantAlpha = enabled ? 1f : 0.35f;
+        if (chip.isEnabled() != enabled) {
+            chip.setEnabled(enabled);
+        }
+        if (Math.abs(chip.getAlpha() - wantAlpha) > 0.01f) {
+            chip.setAlpha(wantAlpha);
+        }
     }
 
     // ────────────────────────────── 自绘小控件 ──────────────────────────────
@@ -3008,9 +7026,113 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 页面底色：深蓝黑 + 顶部偏蓝、右下偏紫两团辉光（网页版的 CSS 渐变用 Canvas 重画）。 */
+    /**
+     * ★ 2.59：流动灯效的选中态填充（对齐电脑端 active/primary 按钮的移动渐变）。
+     * 颜色取 {@link Palette#flowColor1/2/3}，周期取 flow_speed；关闭流动灯效时不会创建本类。
+     */
+    private static final class FlowFillDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rect = new RectF();
+        private final float radius;
+        private final boolean half;
+        private final boolean left;
+        private final Runnable tick = new Runnable() {
+            @Override
+            public void run() {
+                invalidateSelf();
+            }
+        };
+
+        FlowFillDrawable(float radius, boolean half, boolean left) {
+            this.radius = radius;
+            this.half = half;
+            this.left = left;
+        }
+
+        @Override
+        public void draw(Canvas c) {
+            int w = getBounds().width();
+            int h = getBounds().height();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            rect.set(getBounds());
+            float r = radius;
+            float[] radii;
+            if (half) {
+                radii = left ? new float[]{r, r, 0, 0, 0, 0, r, r}
+                             : new float[]{0, 0, r, r, r, r, 0, 0};
+            } else {
+                radii = new float[]{r, r, r, r, r, r, r, r};
+            }
+            path.reset();
+            path.addRoundRect(rect, radii, Path.Direction.CW);
+            int c1 = Palette.flowColor1();
+            int c2 = Palette.flowColor2();
+            int c3 = Palette.flowColor3();
+            if (Palette.flow) {
+                long period = Palette.flowPeriodMs();
+                float phase = (SystemClock.uptimeMillis() % period) / (float) period;
+                float span = w * 2f;
+                float start = -phase * span;
+                paint.setShader(new LinearGradient(start, 0, start + span, 0,
+                        new int[]{c1, c2, c3, c1}, new float[]{0f, 0.33f, 0.66f, 1f},
+                        Shader.TileMode.CLAMP));
+                c.drawPath(path, paint);
+                if (isVisible() && getCallback() != null) {
+                    unscheduleSelf(tick);
+                    scheduleSelf(tick, SystemClock.uptimeMillis() + 60L);
+                }
+            } else {
+                paint.setShader(new LinearGradient(0, 0, w, 0, c1, c2, Shader.TileMode.CLAMP));
+                c.drawPath(path, paint);
+            }
+        }
+
+        @Override
+        public boolean setVisible(boolean visible, boolean restart) {
+            boolean changed = super.setVisible(visible, restart);
+            unscheduleSelf(tick);
+            if (visible && Palette.flow && getCallback() != null) {
+                scheduleSelf(tick, SystemClock.uptimeMillis() + 60L);
+            }
+            return changed;
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter cf) {
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    /**
+     * 页面底色：深蓝黑 + 顶部偏蓝、右下偏紫两团辉光（网页版的 CSS 渐变用 Canvas 重画）。
+     * ★ 2.59：流动灯效开启时再叠三团跟电脑端同款、随时间缓慢移动的柔光。
+     */
     private static final class PageBg extends Drawable {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Runnable tick = new Runnable() {
+            @Override
+            public void run() {
+                invalidateSelf();
+            }
+        };
+
+        private void blob(Canvas c, int w, int h, float cx, float cy, float rad, int color, int alpha) {
+            p.setShader(new RadialGradient(cx, cy, Math.max(1f, rad),
+                    Palette.withAlpha(color, alpha), Palette.withAlpha(color, 0),
+                    Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, p);
+        }
 
         @Override
         public void draw(Canvas c) {
@@ -3026,7 +7148,35 @@ public class MainActivity extends Activity {
             p.setShader(new RadialGradient(w * 1.10f, h * 1.10f, Math.max(1f, w * 0.72f),
                     Palette.GLOW2, Palette.fade(Palette.GLOW2), Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, p);
+            if (Palette.flow) {
+                long period = Palette.flowPeriodMs();
+                double a = ((SystemClock.uptimeMillis() % period) / (double) period) * Math.PI * 2.0;
+                int light = Palette.light ? 1 : 0;
+                blob(c, w, h, w * (0.30f + 0.24f * (float) Math.sin(a)),
+                        h * (0.16f + 0.18f * (float) Math.cos(a)), w * 0.72f,
+                        Palette.flowColor1(), light == 1 ? 0x30 : 0x58);
+                blob(c, w, h, w * (0.80f - 0.22f * (float) Math.sin(a + 1.0)),
+                        h * (0.82f + 0.14f * (float) Math.cos(a + 1.0)), w * 0.66f,
+                        Palette.flowColor2(), light == 1 ? 0x2C : 0x50);
+                blob(c, w, h, w * (0.50f + 0.30f * (float) Math.cos(a)),
+                        h * (0.50f + 0.28f * (float) Math.sin(a)), w * 0.54f,
+                        Palette.flowColor3(), light == 1 ? 0x22 : 0x3C);
+                if (isVisible() && getCallback() != null) {
+                    unscheduleSelf(tick);
+                    scheduleSelf(tick, SystemClock.uptimeMillis() + 80L);
+                }
+            }
             p.setShader(null);
+        }
+
+        @Override
+        public boolean setVisible(boolean visible, boolean restart) {
+            boolean changed = super.setVisible(visible, restart);
+            unscheduleSelf(tick);
+            if (visible && Palette.flow && getCallback() != null) {
+                scheduleSelf(tick, SystemClock.uptimeMillis() + 80L);
+            }
+            return changed;
         }
 
         @Override

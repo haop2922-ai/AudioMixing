@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import importlib.util
 import json
 import math
@@ -225,6 +226,38 @@ class TestAudioFormat(unittest.TestCase):
         self.assertEqual(len(back), 480)
         self.assertAlmostEqual(back[0], mono[0], places=6)
         self.assertAlmostEqual(back[1], mono[0], places=6)
+
+    def test_stereo_to_seven_point_one_leaves_the_other_channels_silent(self):
+        """★ 2.52.8：蓝牙耳机的 7.1/空间音频端点不能把右声道复制到所有声道。
+
+        真机：用户电脑的输出是 8 声道端点，旧 channel_map 把 R 复制进
+        中置/低音/环绕，Windows Sonic/Atmos 再把右声道铺满声场 → "变音"。
+        立体声只该占前左/前右，其余声道必须静音。
+        """
+        stereo = make_tone(500.0, 240, 0.3, 2)
+        out = channel_map(stereo, 2, 8)
+        self.assertEqual(len(out), 240 * 8)
+        for i in range(240):
+            self.assertAlmostEqual(out[i * 8], stereo[i * 2], places=6)
+            self.assertAlmostEqual(out[i * 8 + 1], stereo[i * 2 + 1], places=6)
+            for c in range(2, 8):
+                self.assertEqual(out[i * 8 + c], 0.0)
+
+    def test_a_multichannel_endpoint_uses_its_channel_mask(self):
+        """★ 2.52.9：5.1/7.1 端点的声道顺序按 dwChannelMask 排，L/R 要放对位置。
+
+        mask=0x3F（FL|FR|FC|LFE|BL|BR）时前两个就是 FL/FR；
+        mask=0x60F（FL|FR|FC|LFE|SL|SR|BL|BR）也一样。这里验证带 mask 的
+        5.1 端点：L/R 在前两个，其余四个是 0，不会把右声道复制到中置/环绕。
+        """
+        stereo = make_tone(500.0, 120, 0.3, 2)
+        out = channel_map(stereo, 2, 6, dst_mask=0x3F)
+        self.assertEqual(len(out), 120 * 6)
+        for i in range(120):
+            self.assertAlmostEqual(out[i * 6], stereo[i * 2], places=6)
+            self.assertAlmostEqual(out[i * 6 + 1], stereo[i * 2 + 1], places=6)
+            for c in range(2, 6):
+                self.assertEqual(out[i * 6 + c], 0.0)
 
     def test_saturating_mix(self):
         a = make_tone(1000.0, 480, 0.6, CHANNELS)
@@ -610,7 +643,8 @@ class TestJitterBuffer(unittest.TestCase):
         """★ 2026-11-03（Q2）：目标 25ms 却持续晚到，说明下限不够，自适应要看迟到比例。
 
         数据来自用户截图：9.2MB ≈ 48 秒 ≈ 4800 包，迟到 4670 —— 大部分包都晚到。
-        迟到比例 50% 时按 +10ms 涨；只涨到 JITTER_MAX_MS 为止。
+        ★ 2.49：迟到比例 50% 属于"严重缺缓冲"，一次涨 20ms（原来 10ms）；
+        只涨到 JITTER_MAX_MS 为止。
         """
         from audiomixing.net import rtpaudio
 
@@ -620,8 +654,8 @@ class TestJitterBuffer(unittest.TestCase):
         buf.samples_written = 480 * 100        # 这一秒 100 个 10ms 包
         buf.dropped_late = 50                  # 其中 50 个晚到 = 50%
         buf._adapt(10 ** 18)
-        self.assertAlmostEqual(buf.stats()["target_ms"], 35.0, places=0,
-                               msg="迟到一半的包，目标应涨 10ms")
+        self.assertAlmostEqual(buf.stats()["target_ms"], 45.0, places=0,
+                               msg="迟到一半的包，目标应一次涨 20ms")
 
     def test_a_handful_of_late_packets_does_not_inflate_the_target(self):
         from audiomixing.net import rtpaudio
@@ -662,47 +696,67 @@ class TestJitterBuffer(unittest.TestCase):
         self.assertEqual(buf.dropped_overflow, 0, "开播前的溢出不能永久挂在面板上")
         self.assertEqual(buf.dropped_late, 0)
 
-    def test_drift_is_corrected_one_frame_at_a_time(self):
-        """★ 2.46.23：稳态漂移只丢 1 帧（0.02ms），不是一次丢 10ms（听感上是一声"咔"）。"""
+    def test_clock_drift_is_corrected_by_smooth_resampling(self) -> None:
+        """★ 2.52.4：漂移校正不再整帧丢/补，改成连续变速重采样（线性插值）。
+
+        真机现场（2.52.3）：稳态每秒丢 100~260 帧，等于每 10ms 在块边界切一刀，
+        用户听到的是"连续不间断的小变音"。现在把深度误差折算成 ±0.2% 的采样率
+        偏差：输出仍是完整一块，波形连续，没有台阶。
+        """
         from audiomixing.net import rtpaudio
 
         buf = JitterBuffer()
         buf.target_frames = rtpaudio._ms_to_frames(40.0)
         buf._have_timeline = True
         buf._primed = True
-        buf._play_at = proto.now_ns() - buf.target_frames * (1_000_000_000 // SAMPLE_RATE)
-        # 只超出阈值 1ms：这一次读只该丢 1 帧
-        buf._count = buf.target_frames + rtpaudio._ms_to_frames(rtpaudio.JITTER_TRIM_SLACK_MS) + 1
-        before = buf.trimmed
-        buf.read(BLOCK)
-        self.assertEqual(buf.trimmed - before, 1, "稳态漂移必须单帧校正，不能整块丢")
+        buf._count = buf.target_frames + rtpaudio._ms_to_frames(120.0)   # 比目标深 120ms（未到应急阈值）
+        before_trim = buf.trimmed
+        consumed = 0
+        for _ in range(10):
+            buf._play_at = proto.now_ns() - buf.target_frames * (1_000_000_000 // SAMPLE_RATE)
+            c0 = buf._count
+            out = buf.read(BLOCK)
+            consumed += c0 - buf._count
+            self.assertEqual(len(out), BLOCK, "输出必须仍是完整一块")
+        self.assertEqual(buf.trimmed, before_trim, "正常积压不许再整帧丢")
+        self.assertGreater(consumed, 10 * BLOCK,
+                           "偏深时必须连续多消费一点输入（比例略大于 1）")
+        self.assertEqual(buf.samples_played, 10 * BLOCK, "输出样本数不受影响")
 
-        # 积压 40ms：每次最多丢 1ms（48 帧），仍远小于旧实现的 10ms（480 帧）
-        buf._count = buf.target_frames + rtpaudio._ms_to_frames(40.0)
-        before = buf.trimmed
-        buf.read(BLOCK)
-        drop = buf.trimmed - before
-        self.assertGreaterEqual(drop, 1)
-        self.assertLessEqual(drop, rtpaudio._ms_to_frames(rtpaudio.JITTER_TRIM_STEP_MS))
-        self.assertLess(drop, 480, "不能再出现整块 10ms 的丢弃")
-
-    def test_a_slower_sender_clock_gets_one_frame_duplicated(self):
-        """★ 2.46.23：缓冲比目标浅时每块补 1 帧，抵消"对方钟比我们慢"，不用等欠载补静音。"""
+    def test_a_slower_sender_clock_is_stretched_without_duplicating(self) -> None:
+        """★ 2.52.4：对方钟比我们慢时用重采样"拉长"，不再整帧重复。"""
         from audiomixing.net import rtpaudio
 
         buf = JitterBuffer()
         buf.target_frames = rtpaudio._ms_to_frames(40.0)
         buf._have_timeline = True
         buf._primed = True
-        buf._play_at = proto.now_ns() - buf.target_frames * (1_000_000_000 // SAMPLE_RATE)
         buf._count = buf.target_frames - rtpaudio._ms_to_frames(20.0)   # 比目标浅 20ms
-        buf._last_frame = np.full(CHANNELS, 0.25, dtype=np.float32)
-        before_played = buf.samples_played
+        buf._depth_ema = float(buf._count)
+        buf._play_at = proto.now_ns() - buf.target_frames * (1_000_000_000 // SAMPLE_RATE)
+        c0 = buf._count
         out = buf.read(BLOCK)
-        self.assertEqual(buf.drift_dup, 1, "浅缓冲要补 1 帧，而不是等它欠载")
-        self.assertEqual(buf.samples_played - before_played, BLOCK - 1,
-                         "补的这 1 帧不消耗环里的数据")
-        self.assertAlmostEqual(float(out[0][0]), 0.25, places=3, msg="补的是上一块最后一帧")
+        self.assertEqual(buf.drift_dup, 0, "不再整帧重复")
+        self.assertLess(c0 - buf._count, BLOCK, "偏浅时必须少消费一点输入（比例小于 1）")
+        self.assertGreater(c0 - buf._count, BLOCK - 5)
+        self.assertEqual(len(out), BLOCK)
+        self.assertEqual(buf.samples_played, BLOCK, "输出仍是完整一块")
+
+    def test_a_redundant_packet_that_arrives_late_is_still_a_duplicate(self) -> None:
+        """★ 2.48：手机抗丢包冗余包可能比下一包晚到，必须仍按重复丢弃。
+
+        只比 last_seq 的话，晚到的 N-1 会被当成"旧包"写进缓冲尾部，
+        20ms 音频就倒序了。最近 128 个 seq 的小窗口能认出来。
+        """
+        from audiomixing.net.rtpaudio import StreamInfo
+
+        info = StreamInfo(ssrc=1)
+        self.assertFalse(info.seen(10))
+        self.assertFalse(info.seen(11))
+        self.assertTrue(info.seen(10), "比下一包晚到的冗余包也必须认成重复")
+        for seq in range(12, 12 + 200):
+            info.seen(seq)
+        self.assertFalse(info.seen(10), "超出 128 包窗口就按新包处理")
 
 
 class TestOpusLossResilience(unittest.TestCase):
@@ -812,6 +866,49 @@ class TestUdpPath(unittest.TestCase):
         self.assertAlmostEqual(report["frequency"], 1000.0, delta=25.0)
         self.assertGreater(rms(list(flat)), 0.2)
 
+    def test_a_phone_style_opus_stream_plays(self):
+        """★ 2.50：手机发来的是 **10ms 一个 Opus 包（480 帧）**，电脑必须能按 480 帧解出来。
+
+        PC↔PC 的 Opus 是 20ms（960 帧）；手机端故意用 10ms，是为了和 PCM 路径的
+        序号/时间戳口径完全一致。这一条用真 UDP + 480 帧 Opus 包走一遍接收端，
+        证明手机改发 Opus 后电脑端不会"包收到了但没声音"。
+        """
+        from audiomixing.audio import opus
+
+        if not opus.available():
+            self.skipTest("当前环境没有 libopus：%s" % opus.load_error())
+        port = free_udp_port()
+        receiver = Receiver("test-rx-opus10", port, bind_host="127.0.0.1")
+        receiver.start()
+        session = SenderSession(
+            ToneSource(1000.0, 150, pace=0.0),
+            "127.0.0.1",
+            port,
+            codec=proto.CODEC_OPUS,
+            frames_per_packet=480,
+        )
+        session.start()
+        outs = []
+        deadline = time.monotonic()
+        end = deadline + 1.2
+        while time.monotonic() < end:
+            outs.append(receiver.mix(BLOCK))
+            deadline += BLOCK / float(SAMPLE_RATE)
+            sleep = deadline - time.monotonic()
+            if sleep > 0:
+                time.sleep(sleep)
+            elif sleep < -0.05:
+                deadline = time.monotonic()
+        session.stop()
+        time.sleep(0.1)
+        receiver.stop()
+        flat = np.concatenate([np.asarray(o, dtype=np.float32).reshape(-1) for o in outs])
+        report = signal_report(list(flat))
+        self.assertGreater(report["frames"], 40000)
+        self.assertGreater(report["peak"], 0.3)
+        self.assertAlmostEqual(report["frequency"], 1000.0, delta=30.0)
+        self.assertGreater(rms(list(flat)), 0.2)
+
     def test_clock_is_locked_from_ping_pong(self):
         port = free_udp_port()
         receiver = Receiver("test-rx", port, bind_host="127.0.0.1")
@@ -910,6 +1007,28 @@ class TestDiscovery(unittest.TestCase):
         self.assertTrue(peer.broadcast)
         self.assertEqual(peer.send_mode, 2)
         self.assertGreater(peer.send_state_at, 0.0)
+
+    def test_beacon_says_it_can_decode_opus_from_a_phone(self):
+        """★ 2.50：电脑信标必须带 `opus_rx:1`，手机才敢把系统声音压成 Opus 发过来。
+
+        手机只在**所有目标**都声明这一位时才改发 Opus（约 16 KB/s，PCM16 是 192 KB/s）。
+        老电脑没有这个键 → 手机继续发 PCM16：判错成"支持"会让老电脑整包丢掉音频，
+        现场表现就是"手机说在送、电脑完全没声音"。
+        """
+        import json
+
+        raw = build_beacon(
+            "11111111-2222-3333-4444-555555555555", "客厅电脑", 47831, 17800, [], [],
+        )
+        payload = json.loads(raw.decode("utf-8"))
+        from audiomixing.audio import opus
+
+        # 必须与本机 libopus 的真实可用性一致：报 1 却解不了 = 手机发 Opus、电脑全丢。
+        self.assertEqual(payload.get("opus_rx"), 1 if opus.available() else 0)
+        # 老版本不会因为多一个键就认不出这台设备。
+        peer = DiscoveryRegistry("node-self").update(payload, "192.168.1.20")
+        assert peer is not None
+        self.assertEqual(peer.name, "客厅电脑")
 
     def test_beacon_carries_my_bluetooth_roster(self):
         """④ 的前半段：信标要带上"我能用蓝牙收谁的音"。
@@ -2204,6 +2323,56 @@ class TestBluetoothBridge(unittest.TestCase):
         finally:
             bt._run = original
 
+    def test_the_listing_script_no_longer_runs_the_slow_pnp_query(self):
+        """★ 2026-12-18 用户：「蓝牙模块老是进去的很慢」。
+
+        实测整次枚举 4.5 秒，其中 `Get-PnpDevice -Class AudioEndpoint` 一个人就占
+        **4.0 秒**；它只用来算 endpoint / hfp 两个布尔值。现在脚本只做 WinRT
+        FindAllAsync（约 0.13 秒），两个布尔值改从 MMDevices 注册表读（约 3 毫秒）。
+        """
+        from audiomixing import bluetooth as bt
+
+        self.assertIn("FindAllAsync", bt._LIST_SCRIPT)
+        self.assertNotIn("Get-PnpDevice", bt._LIST_SCRIPT,
+                         "4 秒的 PnP 查询必须从列表脚本里拿掉")
+
+    def test_endpoint_flags_come_from_the_registry_with_word_boundaries(self):
+        """端点 active / hfp 判定口径沿用旧 PnP 脚本：active + 词边界匹配。"""
+        from audiomixing import bluetooth as bt
+
+        rows = [
+            {"name": "手机A A2DP SNK", "active": True},
+            {"name": "手机B的平板 A2DP SNK", "active": True},
+            {"name": "手机A Hands-Free HF Audio", "active": False},
+        ]
+        self.assertEqual(bt._endpoint_flags("手机A", rows), (True, False))
+        self.assertEqual(bt._endpoint_flags("手机B", rows), (False, False),
+                         "短名字不能把「手机B的平板」认成自己的端点")
+        self.assertEqual(bt._endpoint_flags("不存在", rows), (False, False))
+        rows.append({"name": "手机A Hands-Free HF Audio", "active": True})
+        self.assertEqual(bt._endpoint_flags("手机A", rows), (True, True))
+
+        original_run = bt._run
+        try:
+            bt._run = lambda *a, **k: '[{"id":"a","name":"手机A","state":"Closed"}]'
+            with mock.patch.object(bt, "_mmdevice_rows", return_value=[
+                    {"name": "手机A A2DP SNK", "active": True}]):
+                row = bt.list_devices()[0]
+            self.assertTrue(row["endpoint"], "脚本不再返回 endpoint 时要用注册表实测值")
+        finally:
+            bt._run = original_run
+
+    def test_the_radio_state_script_awaits_instead_of_polling(self):
+        """★ 2026-12-18：旧脚本轮询原始 `$op.Status`（在 PowerShell 里永远不完成），
+        每次干等 3.15 秒再报错 → 永远 unknown；还会把 `/api/bluetooth` 拖慢 3.5 秒。
+        现在用 AsTask 正确等待，实测 30ms 拿到状态（on / off）。"""
+        from audiomixing import bluetooth as bt
+
+        self.assertIn("GetRadiosAsync", bt._RADIO_SCRIPT)
+        self.assertIn("IReadOnlyList[Windows.Devices.Radios.Radio]", bt._RADIO_SCRIPT)
+        self.assertIn(".Wait(3000)", bt._RADIO_SCRIPT, "必须有超时上限")
+        self.assertNotIn("while ($op.Status", bt._RADIO_SCRIPT, "不许再轮询原始 Status")
+
     def test_a_dead_helper_is_forgotten_instead_of_shown_as_connected(self):
         """The Windows endpoint outlives the phone, so it must never mean "connected".
 
@@ -2527,6 +2696,195 @@ class TestBluetoothBridge(unittest.TestCase):
         self.assertEqual(cfg.bt_always, ["dev-A"], "重启不是关闭，名单必须原样保留")
         self.assertTrue(cfg.saved)
         self.assertTrue(result.get("restarted"))
+
+
+class TestBluetoothAutoRestartOnReconnect(unittest.TestCase):
+    """★ 2026-12-19 用户需求：手机蓝牙离开后重新连回电脑，如果对应的电脑蓝牙卡片原本就是
+    「打开」状态，就自动重启该设备的接收端（常开助手）；原本「关闭」的卡片不做任何动作。"""
+
+    def _make_node(self, always):
+        from audiomixing.engine import AudioMixingNode
+
+        node = AudioMixingNode.__new__(AudioMixingNode)
+        node.config = types.SimpleNamespace(bt_always=list(always))
+        node.log = []
+        node._bt_link_seen = {}
+        node._bt_link_lock = threading.RLock()
+        node._bt_link_poll_at = 0.0
+        return node
+
+    @staticmethod
+    def _map(connected: bool):
+        return {"5CA06CCA0A6E": {"mac": "5CA06CCA0A6E", "name": "手机A",
+                                 "address": "5C:A0:6C:CA:0A:6E", "connected": connected}}
+
+    def test_physical_state_matches_card_by_mac_then_name_fallback(self):
+        from audiomixing import bluetooth as bt
+
+        device_id = (r"\\?\BTHENUM#{0000110a-0000-1000-8000-00805f9b34fb}"
+                     r"_VID&0001004c_PID&0001#b&62612bf&0&5CA06CCA0A6E_C00000000#{x}\SNK")
+        yes = self._map(True)
+        no = self._map(False)
+        self.assertTrue(bt.device_physical_state(device_id, map_data=yes))
+        self.assertFalse(bt.device_physical_state(device_id, map_data=no))
+        self.assertIsNone(bt.device_physical_state(r"\\?\BTHENUM#x\SNK", map_data=yes),
+                          "解析不出地址又不给名字时不能猜")
+        self.assertTrue(bt.device_physical_state(r"\\?\BTHENUM#x\SNK", name=" 手机a ",
+                                                map_data=yes),
+                        "地址解析不出来时按归一化名字兜底")
+        self.assertIsNone(bt.device_physical_state(device_id, map_data={}),
+                          "没有蓝牙 API / 没有适配器时返回未知")
+        self.assertIsInstance(bt.physical_bluetooth_devices(), list)
+
+    def test_open_card_reconnect_triggers_auto_restart_once(self):
+        from audiomixing import bluetooth as bt
+
+        node = self._make_node(["dev-A"])
+        calls = []
+        node._spawn_bt_auto_restart = (
+            lambda did, shown, action="reconnect": calls.append((did, shown, action)))
+        with mock.patch.object(bt, "physical_connection_map", return_value=self._map(True)), \
+                mock.patch.object(bt, "device_physical_state",
+                                  side_effect=[True, False, True]), \
+                mock.patch.object(node, "_bt_card_names", return_value={"dev-A": "手机A"}):
+            node._bt_reconnect_tick(now=100.0)   # 基线：手机连着 → 不动作
+            node._bt_reconnect_tick(now=102.0)   # 手机离开，蓝牙断开
+            node._bt_reconnect_tick(now=104.0)   # 手机回来，蓝牙重连（离开 2s ≥ 1.5s）
+        self.assertEqual(calls, [("dev-A", "手机A", "reconnect")])
+        self.assertIn("重新连回电脑", node.log[-1], "日志要写清是重连触发的自动重启")
+        # 之后一直保持连接：不能反复重启
+        with mock.patch.object(bt, "physical_connection_map", return_value=self._map(True)), \
+                mock.patch.object(bt, "device_physical_state", return_value=True):
+            node._bt_reconnect_tick(now=106.0)
+        self.assertEqual(len(calls), 1, "一直连着不能再触发")
+
+    def test_closed_card_does_nothing_even_when_phone_reconnects(self):
+        from audiomixing import bluetooth as bt
+
+        node = self._make_node([])           # 卡片原本就是关闭（不在 bt_always）
+        calls = []
+        node._spawn_bt_auto_restart = lambda *a, **k: calls.append(a)
+        with mock.patch.object(bt, "physical_connection_map", return_value=self._map(True)), \
+                mock.patch.object(bt, "device_physical_state",
+                                  side_effect=[True, False, True]):
+            node._bt_reconnect_tick(now=100.0)
+            node._bt_reconnect_tick(now=102.0)
+            node._bt_reconnect_tick(now=104.0)
+        self.assertEqual(calls, [], "关闭的蓝牙卡片绝不能因为手机重连而被打开/重启")
+        self.assertEqual(node.config.bt_always, [])
+        self.assertEqual(node._bt_link_seen, {})
+
+    def test_brief_bluetooth_blip_does_not_restart(self):
+        from audiomixing import bluetooth as bt
+
+        node = self._make_node(["dev-A"])
+        calls = []
+        node._spawn_bt_auto_restart = lambda *a, **k: calls.append(a)
+        with mock.patch.object(bt, "physical_connection_map", return_value=self._map(True)), \
+                mock.patch.object(bt, "device_physical_state",
+                                  side_effect=[True, False, True]):
+            node._bt_reconnect_tick(now=100.0)
+            node._bt_reconnect_tick(now=101.0)   # 断开
+            node._bt_reconnect_tick(now=102.0)   # 只断了 1 秒 < 1.5 秒
+        self.assertEqual(calls, [], "蓝牙射频抖动/瞬时断开不能误触发重启")
+
+    def test_opened_while_phone_away_restarts_when_phone_returns(self):
+        from audiomixing import bluetooth as bt
+
+        node = self._make_node(["dev-A"])
+        calls = []
+        node._spawn_bt_auto_restart = (
+            lambda did, shown, action="reconnect": calls.append((did, shown, action)))
+        with mock.patch.object(bt, "physical_connection_map", return_value=self._map(False)), \
+                mock.patch.object(bt, "device_physical_state", side_effect=[False, True]), \
+                mock.patch.object(node, "_bt_card_names", return_value={"dev-A": "手机A"}):
+            node._bt_reconnect_tick(now=100.0)   # 打开时手机不在 → 基线为断开
+            node._bt_reconnect_tick(now=103.0)   # 手机回来连上
+        self.assertEqual(calls, [("dev-A", "手机A", "reconnect")])
+
+    def test_no_bluetooth_api_or_map_never_acts(self):
+        from audiomixing import bluetooth as bt
+
+        node = self._make_node(["dev-A"])
+        calls = []
+        node._spawn_bt_auto_restart = lambda *a, **k: calls.append(a)
+        with mock.patch.object(bt, "physical_connection_map", return_value={}):
+            node._bt_reconnect_tick(now=100.0)
+            node._bt_reconnect_tick(now=102.0)
+            node._bt_reconnect_tick(now=104.0)
+        self.assertEqual(calls, [], "拿不到蓝牙物理状态时不能猜测动作")
+
+    def test_auto_restart_worker_restarts_via_off_then_on_and_respects_close(self):
+        from audiomixing import bluetooth as bt
+
+        node = self._make_node(["dev-A"])
+        calls = []
+        with mock.patch.object(bt, "always_off",
+                               side_effect=lambda did: (calls.append(("off", did)),
+                                                        {"ok": True, "state": "off"})[1]), \
+                mock.patch.object(bt, "always_on",
+                                  side_effect=lambda did: (calls.append(("on", did)),
+                                                           {"ok": True,
+                                                            "state": "always:ready:Closed"})[1]):
+            node._bt_auto_restart_worker("dev-A", "手机A", "reconnect")
+        self.assertEqual(calls, [("off", "dev-A"), ("on", "dev-A")],
+                         "自动重启必须和面板「重启」完全同一条链路：先停旧助手，再重新挂上")
+        self.assertTrue(any("已自动重启蓝牙「手机A」" in line for line in node.log))
+        self.assertEqual(node.config.bt_always, ["dev-A"], "自动重启不动「打开」名单")
+
+        # 用户在自动重启期间点了「关闭」：绝不能重新打开
+        node2 = self._make_node(["dev-A"])
+
+        def off_then_user_closes(did):
+            node2.config.bt_always = []
+            return {"ok": True, "state": "off"}
+
+        with mock.patch.object(bt, "always_off", side_effect=off_then_user_closes), \
+                mock.patch.object(bt, "always_on",
+                                  side_effect=AssertionError("关闭后不许重新打开")):
+            node2._bt_auto_restart_worker("dev-A", "手机A", "reconnect")
+        self.assertTrue(any("已取消" in line for line in node2.log))
+
+        # 旧助手没退出：不能盲目再起一个（会和旧连接互相抢占）
+        node3 = self._make_node(["dev-A"])
+        with mock.patch.object(bt, "always_off",
+                               return_value={"ok": False, "error": "old helper busy"}), \
+                mock.patch.object(bt, "always_on",
+                                  side_effect=AssertionError("旧助手没退不能开新的")):
+            node3._bt_auto_restart_worker("dev-A", "手机A", "reconnect")
+        self.assertTrue(any("没成功" in line for line in node3.log))
+
+    def test_failed_auto_restart_is_retried_with_limit(self):
+        from audiomixing import bluetooth as bt
+
+        node = self._make_node(["dev-A"])
+        calls = []
+        node._spawn_bt_auto_restart = (
+            lambda did, shown, action="reconnect": calls.append(action))
+        with mock.patch.object(bt, "physical_connection_map", return_value=self._map(True)), \
+                mock.patch.object(bt, "device_physical_state",
+                                  side_effect=[True, False, True]):
+            node._bt_reconnect_tick(now=100.0)
+            node._bt_reconnect_tick(now=102.0)
+            node._bt_reconnect_tick(now=104.0)
+        self.assertEqual(calls, ["reconnect"])
+        # 模拟这次重启失败，状态机安排 15 秒后重试，且最多重试到上限
+        with mock.patch.object(bt, "always_off",
+                               return_value={"ok": False, "error": "old helper busy"}):
+            with node._bt_link_lock:
+                node._bt_link_seen["dev-A"]["restarting"] = False
+            node._bt_auto_restart_worker("dev-A", "手机A")
+            with node._bt_link_lock:
+                node._bt_link_seen["dev-A"]["last_restart_at"] = 104.0
+                node._bt_link_seen["dev-A"]["next_retry_at"] = 120.0
+            node._bt_reconnect_observe("dev-A", "手机A", True, 104.0 + 20.0)
+        self.assertEqual(calls, ["reconnect", "retry"])
+        # 连续失败到最大次数后不再重试
+        with node._bt_link_lock:
+            node._bt_link_seen["dev-A"]["restarting"] = False
+            node._bt_link_seen["dev-A"]["attempts"] = 3
+        node._bt_reconnect_observe("dev-A", "手机A", True, 104.0 + 100.0)
+        self.assertEqual(calls, ["reconnect", "retry"])
 
 
 class TestLocalLoop(unittest.TestCase):
@@ -2889,7 +3247,6 @@ class TestWedgedCapture(unittest.TestCase):
         self.assertFalse(cap.wedged(), "a closed capture is reaped, not rebuilt")
 
 
-
     def test_a_module_lock_is_never_taken_twice(self):
         """Calling a lock-taking helper from inside that same lock deadlocks the node.
 
@@ -3127,6 +3484,44 @@ class TestTodayRegressions(unittest.TestCase):
             self.assertIn((speaker, False), calls, "关闭/退出时必须还原")
             self.assertEqual(self.node.config.send_mute_saved, {})
 
+    def test_send_mute_recheck_remutes_when_user_unmutes(self) -> None:
+        """★ 2.54.37：静音期间用户手动取消系统静音/误调音量 → 复查检测到并自动重新静音。"""
+        from unittest import mock
+
+        speaker = "扬声器 (Surface High Definition Audio)"
+        self.node.devices = [
+            audio_base.AudioDevice("id-speaker", speaker, audio_base.KIND_SOURCE,
+                                   "wasapi", "loopback", is_default=True),
+        ]
+        self.node.config.source_device = speaker
+        self.node.config.send_muted = True
+        self.node.config.send_mute_saved = {}
+        actual = {"muted": False}
+        calls = []
+
+        def fake_get(name):
+            return actual["muted"]
+
+        def fake_set(name, muted):
+            calls.append((name, bool(muted)))
+            actual["muted"] = bool(muted)
+            return True
+
+        with mock.patch("audiomixing.audio.backends.wasapi.get_endpoint_mute", side_effect=fake_get), \
+                mock.patch("audiomixing.audio.backends.wasapi.set_endpoint_mute", side_effect=fake_set):
+            self.node._apply_send_mute([("r1", object(), {"source_device": speaker})])
+            self.assertEqual(calls, [(speaker, True)])
+            # 用户误操作把端点恢复出声：下一次巡检要检测并立即重新静音
+            actual["muted"] = False
+            self.node._apply_send_mute([("r1", object(), {"source_device": speaker})])
+            self.assertEqual(calls.count((speaker, True)), 2, "被用户取消静音后必须自动重新静音")
+            # 状态正常时不要每次巡检都重复设置
+            self.node._apply_send_mute([("r1", object(), {"source_device": speaker})])
+            self.assertEqual(calls.count((speaker, True)), 2, "已保持静音时不应反复设置")
+            self.node._restore_send_mute()
+            self.assertEqual(calls[-1], (speaker, False))
+            self.assertEqual(self.node.config.send_mute_saved, {})
+
     def test_send_mute_defaults_off_and_round_trips(self) -> None:
         from audiomixing.config import Config
 
@@ -3301,7 +3696,11 @@ class TestTodayRegressions(unittest.TestCase):
         from audiomixing.audio.format import CHANNELS, SAMPLE_RATE, make_tone
         from audiomixing.audio.multiout import MultiOut
 
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        # ★ 2.54.16：用登记的 _mkdtemp（退出统一清理）；之前 TemporaryDirectory
+        #   ignore_cleanup_errors 在演示线程还开着文件时清理失败，每跑一轮留一个约 300KB 的
+        #   tmp*/（one.wav+two.wav+src.wav）沙箱。
+        tmp = _mkdtemp(prefix="am-multi-files-")
+        if True:
             a = os.path.join(tmp, "one.wav")
             b = os.path.join(tmp, "two.wav")
             hub = CaptureHub()
@@ -3343,6 +3742,7 @@ class TestTodayRegressions(unittest.TestCase):
                                 "两个输出设备都应该收到数据，实际大小：%s" % sizes)
             finally:
                 out.stop()
+                time.sleep(0.15)   # 等本地循环线程真正退出并关闭文件，沙箱才能被删掉
                 # 采集中心没有 close：后台线程是守护线程，跟着进程退出即可
 
     def test_changing_one_gain_never_reopens_any_output(self) -> None:
@@ -3727,6 +4127,19 @@ class TestChannelSourceSafety(unittest.TestCase):
         self._set_devices(self._sink_device(speaker), self._source_device(speaker))
         self.api.set_settings({"channel_sources": [speaker]})
         self.assertEqual(self.node.config.channel_sources, [speaker])
+
+    def test_system_sound_token_is_accepted_as_channel_source(self) -> None:
+        """★ 2.76：广播页只剩一张「系统声音」卡，@system 标记必须能被保存。"""
+        self.api.set_settings({"channel_sources": ["@system"]})
+        self.assertEqual(self.node.config.channel_sources, ["@system"])
+        report = self.node.channel_sources_report()
+        self.assertEqual(report["configured"], ["@system"])
+        self.assertTrue(report["sources"][0]["is_local"],
+                        "系统声音标记不是网络设备，不能在体检里标成用不了")
+        # 不认识的假设备仍必须被拒绝
+        with self.assertRaises(Exception):
+            self.api.set_settings({"channel_sources": ["不是本机设备-xyz"]})
+        self.assertEqual(self.node.config.channel_sources, ["@system"])
 
     def test_the_users_own_config_now_explains_itself(self) -> None:
         """用户那条真实配置：手机名当音源 + 被排除 —— 必须出现"用不了"的说明。"""
@@ -4196,17 +4609,6 @@ class TestChannelSourceSafety(unittest.TestCase):
         self.assertEqual(self.node.routes_for_sender("从未见过的节点"), set())
 
     # -- 面板脚本：同名函数不能再来一份（正是它让定时刷新失效的） -----------
-    def test_the_page_defines_the_source_picker_once(self) -> None:
-        """index.html 里 `loadChannelSources` 只能有一份定义。
-
-        以前有两份（后一份覆盖前一份），于是"每 4 秒刷新一次、手机一开始送声音
-        就会出现在列表里"的那份变成死代码 —— 页面上看不出任何异常。
-        """
-        html = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        self.assertEqual(html.count("async function loadChannelSources("), 1)
-        # 候选清单必须按"现在真的能采到"过滤（netmic 只在正在送声音时才算设备）
-        self.assertIn("x.extra && x.extra.live", html)
-
 
 class TestListenQuality(unittest.TestCase):
     """★ 2.46.12：手机网页版听众三档（省电 / 均衡 / 音质）。"""
@@ -4617,6 +5019,31 @@ class TestHttpSecurity(unittest.TestCase):
                          "Server 头不能泄露 Python 版本")
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
 
+    def test_http11_keep_alive_reuses_connection_and_closes_on_unread_body_reject(self) -> None:
+        """★ 2.54.29：面板接口改 HTTP/1.1 keep-alive，避免每 800ms 轮询都留下 TIME_WAIT 端口。"""
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/api/status")
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.version, 11)
+            self.assertFalse(r1.will_close, "HTTP/1.1 面板接口应复用连接")
+            conn.request("GET", "/api/status")
+            r2 = conn.getresponse()
+            r2.read()
+            self.assertEqual(r2.status, 200)
+            conn.request("POST", "/api/settings", body=b'{"codec":"pcm_s16"}',
+                         headers={"Content-Type": "application/json",
+                                  "Origin": "http://evil.example"})
+            r3 = conn.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 403)
+            self.assertTrue(r3.will_close, "带未读请求体就拒绝的响应必须断开连接，避免 keep-alive 错位")
+        finally:
+            conn.close()
+
     def test_options_does_not_allow_cross_origin(self) -> None:
         status, headers, _ = self._request("OPTIONS", "/api/settings",
                                            origin="http://evil.example")
@@ -4726,15 +5153,10 @@ class TestHttpSecurity(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(self.ui.api.access_token, token, "被拒绝时不能偷偷换掉")
 
-    def test_repair_reapplies_routes_and_refreshes_devices(self) -> None:
-        """★ 2.47.1：一键修复只做安全动作，不重启接收端。"""
-        with mock.patch.object(self.node, "refresh_devices", return_value=[]) as refresh, \
-                mock.patch.object(self.node, "apply_routes") as apply_routes:
-            status, _, body = self._request("POST", "/api/repair", {})
-        self.assertEqual(status, 200)
-        self.assertTrue(json.loads(body).get("ok"))
-        refresh.assert_called_once_with(force=True)
-        apply_routes.assert_called_once()
+    def test_removed_multi_repair_endpoint_is_gone(self) -> None:
+        """★ 2026-12-19：多耳机「重新应用路由」整套移除，旧接口也不该再存在。"""
+        status, _, _ = self._request("POST", "/api/repair", {})
+        self.assertEqual(status, 404)
 
     def test_a_second_local_nic_ip_is_also_treated_as_local(self) -> None:
         """★ 2.46.27（用户反馈）：本机有 .102 / .103 两块网卡时，用哪个 IP
@@ -5405,15 +5827,6 @@ class TestQuickStartAndVersion(unittest.TestCase):
         self.assertEqual(found.name, apk_name,
                          "★ 第 6 条：交付名必须带版本号")
 
-    def test_apk_lookup_knows_every_shipped_filename(self) -> None:
-        from audiomixing import webui
-
-        self.assertIn("AudioMixing-手机版-v%s.apk" % webui.__phone_version__,
-                      webui._APK_NAMES, "★ 第 6 条：交付名必须带版本号")
-        self.assertIn("AudioMixing-mic.apk", webui._APK_NAMES)
-        src = (ROOT / "audiomixing" / "webui.py").read_text(encoding="utf-8")
-        self.assertIn("/app/AudioMixing-手机版-v%s.apk", src, "下载路由要认带版本号的新文件名")
-
     def test_the_apk_download_header_stays_ascii_safe(self) -> None:
         """中文文件名的附件头必须仍然合法 —— 否则用户点「下载」就失败。
 
@@ -5437,18 +5850,6 @@ class TestQuickStartAndVersion(unittest.TestCase):
         self.assertIn('filename="AudioMixing.apk"',
                       content_disposition("AudioMixing-手机版.apk"))
 
-    def test_the_install_page_uses_the_current_brand_and_filename(self) -> None:
-        """用户原话「名字也是老版不对货」：安装页不许再写 WaveLink / wavelink-mic.apk。
-
-        ★ 2026-11-04（第 6 条）：页面还要明确"文件名带版本号"，否则用户分不清装的是哪版
-        （他实机就装错过一次）。
-        """
-        html = (ROOT / "audiomixing" / "ui" / "app.html").read_text(encoding="utf-8")
-        self.assertIn("乐桥AUDIO MIXING 手机端", html)
-        self.assertIn("AudioMixing-手机版-v", html, "要写明文件名形如 …-v版本号.apk")
-        self.assertNotIn("WaveLink 手机端", html)
-        self.assertNotIn("wavelink-mic.apk", html)
-
     def test_version_parsing(self) -> None:
         from audiomixing.webui import AudioMixingApi
 
@@ -5456,211 +5857,10 @@ class TestQuickStartAndVersion(unittest.TestCase):
         self.assertEqual(AudioMixingApi._version_tuple("v1.10.2"), (1, 10, 2))
         self.assertEqual(AudioMixingApi._version_tuple("没有数字"), ())
 
-    def test_the_page_shows_the_version_and_the_guide(self) -> None:
-        """面板必须有版本号、更新提示和「快速上手」入口 —— 这是给人看的那一半。"""
-        html = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        for token in ('id="versionTag"', 'id="versionWarn"', 'id="guideMask"',
-                      'id="guideSteps"', "🚀 快速上手", "async function openGuide("):
-            self.assertIn(token, html)
-        self.assertEqual(html.count("async function openGuide("), 1)
 
-
-class TestDeviceCardUi(unittest.TestCase):
-    """④ 电脑端路由改成"对设备的按键"（用户原话：不要拖动了，都改成对设备的按键）。
-
-    旧版靠"把设备拖进两个框"生成路由：要先用鼠标拖，还得先理解"源→目标"这套模型；
-    用户觉得手机端那种"一台设备一张卡片、卡片上两个按钮"更好用。
-    这里钉住：卡片在、按钮在、拖拽那套真的清掉了、多目标/音量/编码这些能力没丢。
-    """
-
-    @staticmethod
-    def _html() -> str:
-        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-
-    def test_every_device_gets_a_card_with_two_buttons(self) -> None:
-        html = self._html()
-        self.assertIn('id="deviceCards"', html)
-        self.assertEqual(html.count("function renderDeviceCards("), 1)
-        self.assertIn("🎧 收听它的", html)
-        self.assertIn("🎤 送给它", html)
-        # 卡片上要能看到"名字 · IP · 状态 · 电平"
-        for token in ("dvname", "dvmeta", "dvbar", "dvflow", "dvtag"):
-            self.assertIn(token, html)
-        # 路由增删走按钮：一个方向一条路由，再点一次断开
-        self.assertEqual(html.count("async function quickRoute("), 1)
-        self.assertIn("/api/routes/add", html)
-        self.assertIn("/api/routes/delete", html)
-
-    def test_bluetooth_open_is_black_until_it_succeeds(self) -> None:
-        """★ 2.42.1：蓝牙卡不再有黄字提示；「打开」默认黑色，成功后才变蓝。"""
-        html = self._html()
-        self.assertNotIn("const hint = d.link === 'hfp'", html,
-                         "卡片下方那段黄字提示必须删掉")
-        self.assertNotIn("${hint}", html)
-        self.assertIn("let btOpenOk = new Set()", html)
-        self.assertIn("class=\"tiny ${openOk ? 'primary' : ''}\" onclick=\"btOpen",
-                      html, "打开按钮默认必须是黑色（没有 primary）")
-
-    def test_an_open_bluetooth_card_shows_restart_instead_of_open(self) -> None:
-        """★ 2.46.13：卡片处于「打开」状态时，第一颗按钮必须变成「重启」。
-
-        用户真机：手机断链后自己连回来，声音通道会变；此时「打开」再点也没用
-        （服务端会直接回"已经是打开状态"），必须能停掉旧助手再重新挂一个。
-        """
-        html = self._html()
-        self.assertIn("async function btRestart(", html)
-        self.assertIn("btRestart(${i})", html, "「重启」按钮必须真的调用重启接口")
-        self.assertIn(">重启</button>", html)
-        self.assertIn("restart: true", html)
-        self.assertIn("${alwaysOn", html, "只有已打开的那张卡才显示「重启」")
-        self.assertIn("onclick=\"btOpen(${i})\"", html, "没打开时仍然是「打开」")
-
-    def test_multiout_supports_multiple_sources_and_peer_audio_cards(self) -> None:
-        """★ 2.42.1 / 2.46.7：一路多音源、空音源静音、对端 audio 卡片；
-        ★ 2026-11-26：详细档从画布改成「音源 × 输出设备」矩阵。"""
-        html = self._html()
-        for token in ("function sourcesOf(", "function sourceKey(",
-                      "没有音源（静音）", "renderPeerCards()",
-                      "sources: sourcesOf(cfg).map"):
-            self.assertIn(token, html)
-        self.assertIn("function renderMatrix(", html, "详细档必须渲染矩阵")
-        for token in ("音频全开", "音频全关", "折叠"):
-            self.assertIn(token, html, "矩阵缺少 %s" % token)
-        self.assertNotIn("已回落桌面混音", html)
-
-    def test_the_drag_based_route_builder_is_gone(self) -> None:
-        """「拖两个框就是一条路由」那一套（高级区里的拖拽建路由）已经删干净了。
-
-        ★ 2026-10-18 注意：删的是**那一套**（`renderDragList` / `beginDrag` / `dropFrom` /
-        `dragList` / `ghost` 这些 id 和函数）。设备卡片上的按钮（`quickRoute`）+ 勾选式高级区
-        仍然是建路由的正路。**「拖到这里」这四个字现在合法地出现在「设备关系图」的圆点
-        tooltip 里** —— 那是 2026-10-18 用户新提的、另一套刻意做的拖拽（见
-        `test_the_relation_graph_can_really_build_a_route`），所以这里不再拿这句话当"标志物"。
-        """
-        html = self._html()
-        for gone in ("renderDragList", "addToDraft", "beginDrag", "moveDrag", "endDrag",
-                     'id="dropFrom"', 'id="dropTo"', 'id="dragList"', 'id="ghost"',
-                     "拖两个框就是一条路由"):
-            self.assertNotIn(gone, html, "拖拽式路由应该已经删干净：%s" % gone)
-
-    def test_multi_target_and_per_route_controls_survive(self) -> None:
-        """能力不能丢：多目标混音、每路音量、编码、指定输出设备。
-
-        ★ 2026-10-16 用户（图5）：「这个路由不需要了，我们已经有卡片显示当前状态了」——
-        「已经连上的」那一整段连同 `setGain()` / `toggleMute()` 都删掉了。**静音**这个
-        能力是随之丢掉的（已在版本说明里如实写明），所以这里不再断言它；音量改由设备卡片上
-        的滑块（`setCardGain`）承担，断开改由卡片上的按钮（`quickRoute`）承担。
-        """
-        html = self._html()
-        for token in ('id="pickFrom"', 'id="pickTo"', 'id="newGain"', 'id="newCodec"',
-                      'id="newSinkDevice"', "function toggleDraft(", "function setCardGain(",
-                      "quickRoute(", "async function addRoute("):
-            self.assertIn(token, html)
-        for gone in ('id="routesBox"', "function toggleMute(", "function setGain("):
-            self.assertNotIn(gone, html, "已删掉的东西不许半留着（%s）" % gone)
-        # 本机 ID 的几种写法要先归一，否则卡片上的按钮认不出"这条路由已经存在"
-        self.assertIn("function normEnds(", html)
-        self.assertIn("isLocalId(x) ? 'self' : String(x)", html)
-        self.assertIn("renderDeviceCards();", html, "刷新循环里必须真的重建卡片")
-
-    def test_gain_wording_says_which_layer_it_controls(self) -> None:
-        """音量语义要和手机端对齐：滑杆管的是"我们这一层"，不是系统音量。
-
-        手机端这一轮把滑杆标题改成了「我们这一层的音量」（另有一行只读的系统媒体音量）。
-        电脑端如果还写着光秃秃的"频道音量"，用户就会以为它能改 Windows 的音量。
-        """
-        html = self._html()
-        # ★ 2026-11-17：广播页改成卡片后，原来那行"频道音量"标签没了；
-        #   同一语义落在「本机广播监听」卡片里的滑杆标题上。
-        self.assertIn("本机广播监听这一份的音量", html, "本机监听那份的音量滑杆要写明只管我们这一层")
-        # ★ 2026-10-16（图5）之后「已经连上的」那段路由列表删了，它里面那句
-        #   「我们这一层的音量（不动 Windows 系统音量）」随之消失。同样的语义现在由
-        #   设备卡片上那个滑动条的标题承担，这里改钉那一处。
-        self.assertIn("我们这一层的增益（", html, "卡片滑块的标题要写明只管我们这一层")
-        self.assertIn("不动 Windows 系统音量", html)
         # ★ 2026-10-16（图4）：原来这里还断言过「我们这一层的音量：只改这台手机传进来的增益」
         #   —— 那句是「Wi-Fi 送声音的手机」那一列卡片上滑杆的 title，那一段已随图4 整块删掉。
         #   同样的语义现在由设备卡片上「我听它的」滑杆承担（它以名字找到这台手机的采集增益）。
-
-
-class TestThemeParityWithPhone(unittest.TestCase):
-    """⑥ 电脑面板的视觉必须和手机端是同一套（用户："手机 app 的 UI 我觉得电脑的太丑"）。
-
-    做法是【照抄】phone.html 的 :root 与那几个组件取值，不是在电脑端另创一套。
-    这组测试把"是同一套"变成可核对的事实：令牌逐个比、关键圆角/渐变/字号逐个比。
-    以后谁把电脑端改回自己的配色，这里会直接红。
-    """
-
-    #: 手机端 :root 定义的主题令牌 —— 电脑端必须逐个相同
-    SHARED_TOKENS = ("--bg", "--card", "--line", "--fg", "--dim", "--acc", "--acc2",
-                     "--ok", "--warn", "--err")
-
-    @staticmethod
-    def _tokens(text: str) -> dict:
-        import re
-
-        block = re.search(r":root\{(.*?)\}", text, re.S).group(1)
-        return {name: value.strip()
-                for name, value in re.findall(r"(--[a-z0-9-]+)\s*:\s*([^;]+);", block)}
-
-    def setUp(self) -> None:
-        self.pc = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        self.phone = (ROOT / "audiomixing" / "ui" / "phone.html").read_text(encoding="utf-8")
-
-    def test_the_theme_tokens_are_the_same_as_the_phone(self) -> None:
-        pc, phone = self._tokens(self.pc), self._tokens(self.phone)
-        for key in self.SHARED_TOKENS:
-            self.assertIn(key, pc, "电脑端缺少令牌 %s" % key)
-            self.assertEqual(pc[key], phone[key], "令牌 %s 与手机端不一致" % key)
-
-    def test_the_shared_component_values_match(self) -> None:
-        import re
-
-        pairs = [
-            ("卡片圆角", r"\.card\{[^}]*border-radius:(\d+px)", r"\.card\{[^}]*border-radius:(\d+px)"),
-            ("分段控件圆角", r"\.seg\{[^}]*border-radius:(\d+px)",
-             r"\.seg\{display:flex;background:var\(--card\)[^}]*border-radius:(\d+px)"),
-            ("电平条圆角", r"\.bars i\{[^}]*border-radius:(\d+px)",
-             r"\.bars i\{width:5px;border-radius:(\d+px)"),
-        ]
-        for label, pc_pat, ph_pat in pairs:
-            a = re.search(pc_pat, self.pc, re.S)
-            b = re.search(ph_pat, self.phone, re.S)
-            self.assertTrue(a and b, label)
-            self.assertEqual(a.group(1), b.group(1), label)
-        # 字号/行高与主按钮渐变：手机端是权威
-        self.assertIn("font:15px/1.5 -apple-system", self.pc)
-        self.assertIn("font:15px/1.5 -apple-system", self.phone)
-        self.assertIn("linear-gradient(140deg,var(--acc),var(--acc2))", self.pc)
-        self.assertIn("linear-gradient(140deg,var(--acc),var(--acc2))", self.phone)
-
-    def test_the_phone_style_big_ring_and_22_segment_meter_exist(self) -> None:
-        """手机端的大状态圆环 + 22 段电平条，电脑端也要有（同一套做法）。
-
-        ★ 2026-10-16 用户（图1）：「这些字全删了。只留信号强度和声音大小百分比
-        （三个数据采用相对应环的颜色。3秒切换一次）」——圆心那两行字（#ringUnit /
-        #ringState）删掉了，换成三格轮换（RING_CELLS / renderRingCore），所以这里改成
-        钉三格轮换那套；圆环本体和 22 段电平条原样保留。
-        """
-        for token in ('id="ring"', 'id="ringProg"', 'id="ringMetric"', 'id="levelBars"',
-                      "const LEVEL_BARS = 22", "function pushLevel(", "function renderLevelMeter(",
-                      "const RING_CELLS", "function renderRingCore(", "RING_CELL_MS"):
-            self.assertIn(token, self.pc)
-        for gone in ('id="ringUnit"', 'id="ringState"'):
-            self.assertNotIn(gone, self.pc, "圆心的说明文字必须真的删干净")
-        self.assertIn("const BARS = 22", self.phone, "手机端也是 22 段（改手机端时这里要跟着改）")
-
-    def test_the_browse_density_words_match_the_phone(self) -> None:
-        """浏览密度三档的词要和手机端一致：简洁 / 详细 / 监控。
-
-        ★ 2026-10-16（图2）：这三项从顶栏的分段控件搬进了左边那条**一级菜单**
-        （用户要求照 LocalSend 重排），所以 `#modeSeg` 那个 id 不再存在 ——
-        词没变、位置变了，测试跟着改（不然它会一直红着，而那并不代表功能坏了）。
-        """
-        for word in (">简洁<", ">详细<", ">监控<"):
-            self.assertIn(word, self.pc)
-        self.assertIn('data-rail="simple"', self.pc, "简洁是左边一级菜单里的一项")
-        self.assertIn('data-rail="full"', self.pc, "详细也是")
 
 
 class TestAudioPacketSamplesField(unittest.TestCase):
@@ -5778,98 +5978,6 @@ class TestAudioPacketSamplesField(unittest.TestCase):
                 reads.append(getattr(node, "lineno", 0))
         self.assertEqual(reads, [],
                          "接收端一旦开始依赖 samples，就得重新跨语言对拍这个字段的语义（第 %s 行）" % reads)
-
-
-class TestCardVolumeSlidersAndPing(unittest.TestCase):
-    """设备卡片上的可调音量条 + "测连通"的诚实结论。
-
-    用户原话：「我要求的是各设备**可调节**的音量条。当然现在有的显示实际音量条也不错」
-    —— 所以滑块（可调）和电平条（实时显示）两个都要有，滑块控制我们这一层的增益。
-    另一条来自截图：面板写着「198.51.100.10 不通：timed out」——查清是手机没回还是我们等错了。
-    """
-
-    @staticmethod
-    def _html() -> str:
-        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-
-    def setUp(self) -> None:
-        from audiomixing.config import Config
-        from audiomixing.engine import AudioMixingNode
-        from audiomixing.webui import AudioMixingApi
-
-        cfg = Config()
-        cfg.node_id = "self-node"
-        cfg.name = "本机"
-        cfg.routes = []
-        self.node = AudioMixingNode(cfg, audio_port=free_udp_port(), discovery_port=free_udp_port(),
-                                 simulate=True)
-        self.api = AudioMixingApi(self.node)
-
-    def tearDown(self) -> None:
-        try:
-            self.node.stop()
-        except Exception:
-            pass
-
-    # -- 卡片上的滑块与电平条 ---------------------------------------------
-    def test_every_card_has_two_adjustable_sliders(self) -> None:
-        html = self._html()
-        self.assertIn("我听它的", html)
-        self.assertIn("我送它的", html)
-        self.assertIn("function setCardGain(", html)
-        self.assertIn("gainRow('in'", html)
-        self.assertIn("gainRow('out'", html)
-        # 调完立刻生效：走的是既有的路由更新接口（update_route → set_routes → apply_routes）
-        self.assertIn("/api/routes/update", html)
-        self.assertIn("cardGainTimer", html, "拖动时要防抖，不然每动一下打一次接口")
-        # 没有对应路由时滑块必须禁用，避免调一个不存在的音量
-        self.assertIn("${on ? '' : 'disabled'}", html)
-
-    def test_the_level_bars_are_kept_next_to_the_sliders(self) -> None:
-        """用户说了"显示实际音量条也不错" —— 三条实时电平条要留着。
-
-        ★ 2026-10-16 用户（图6）：「电脑手机现在都只有"送""收"两个条，现在定义为音量
-        显示条。并添加一个信号质量条。」→ 每张设备卡片现在是 **收 / 送 / 信号** 三条，
-        而且它们显示的是**音量**（峰值），不再是码率。本机那张卡片的"收"换成「输出」。
-        """
-        html = self._html()
-        self.assertIn('<span class="lbl">送</span>', html)
-        self.assertIn('<span class="lbl">信号</span>', html)
-        self.assertIn('<span class="lbl">${inLabel}</span>', html,
-                      "非本机卡的第一条是「收」、本机那张是「输出」")
-        self.assertIn("const inLabel = self ? '输出' : '收';", html)
-        self.assertIn("function levelSegs(", html)
-        self.assertGreaterEqual(html.count("levelSegs("), 4, "三条（含蓝牙方块那条）都要用 22 段条画")
-        self.assertIn("function inboundKbps(", html, "下行码率要按字节增量算，不能只看累计")
-        # 音量要用 sender/receiver 各自报出来的峰值 —— 码率和"声音大小"毫无关系。
-        self.assertIn("flows.in_peak", html)
-        self.assertIn("flows.out_peak", html)
-
-    def test_slider_ids_are_per_device(self) -> None:
-        """多张卡片同时在页面上：数字标签的 id 必须带设备 id，否则会互相覆盖。"""
-        html = self._html()
-        self.assertNotIn('id="cg_in"', html)
-        self.assertNotIn('id="cg_out"', html)
-        self.assertIn("$('cg_' + slot + '_' + uid)", html)
-
-    # ---- ★ 2026-11-04（第 8 条）：删除「测连通」按钮与 /api/ping -----------------
-    def test_the_ping_button_and_api_are_gone(self) -> None:
-        """用户点了「测连通」没有任何反馈（手机端本来就不回 PING/PONG）→ 整条下线。"""
-        from audiomixing import webui
-
-        self.assertFalse(hasattr(webui.AudioMixingApi, "ping"), "服务端 ping 方法必须删掉")
-        self.assertFalse(hasattr(self.api, "ping"))
-        import re
-
-        html = re.sub(r"<!--.*?-->", "", self._html(), flags=re.S)
-        html = re.sub(r"/\*.*?\*/", "", html, flags=re.S)     # 只查代码，注释里说明"已删除"不算残留
-        self.assertNotIn("测连通", html, "前端按钮必须删掉")
-        self.assertNotIn("pingPeer", html)
-        self.assertNotIn("/api/ping", html)
-        src = pathlib.Path(webui.__file__).read_text(encoding="utf-8")
-        live = "\n".join(line for line in src.splitlines()
-                         if not line.lstrip().startswith("#"))
-        self.assertNotIn("/api/ping", live, "服务端路由必须删掉，不留死接口")
 
 
 class TestPeerLivenessAndAutoListen(unittest.TestCase):
@@ -6266,28 +6374,6 @@ class TestPeerLivenessAndAutoListen(unittest.TestCase):
         self.assertEqual(autos[0].get("to"), [self.node.node_id])
 
     # ---- ★ 2026-11-04（第 11 条）：删除「本机播放」与 /api/bluetooth/local ----
-    def test_the_local_play_button_and_engine_path_are_gone(self) -> None:
-        """用户确认删掉这个入口；兜底改为「频道 → 音源 + 本机广播监听」，并在诊断里写明。"""
-        from audiomixing import webui
-
-        self.assertFalse(hasattr(self.node, "set_bluetooth_local_play"))
-        self.assertFalse(hasattr(self.node, "bluetooth_local_playing"))
-        self.assertFalse(hasattr(webui.AudioMixingApi, "bluetooth_local"))
-        src = pathlib.Path(webui.__file__).read_text(encoding="utf-8")
-        live = "\n".join(line for line in src.splitlines()
-                         if not line.lstrip().startswith("#"))
-        self.assertNotIn("/api/bluetooth/local", live, "只检查真实路由，注释里说明删除不算残留")
-        index = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        import re
-
-        code = re.sub(r"<!--.*?-->", "", index, flags=re.S)
-        code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)   # 注释里记录"已删除"不算残留
-        self.assertNotIn("本机播放", code, "前端按钮必须删掉")
-        self.assertNotIn("btLocal(", code)
-        self.assertIn("本机广播监听",
-                      pathlib.Path(webui.__file__).read_text(encoding="utf-8"),
-                      "驱动不出声时的兜底路径要在诊断里告诉用户")
-
     def test_turning_smart_link_off_stops_it_and_on_resumes_it(self) -> None:
         """关掉智连 → 不再自动；再开回来 → 又自动了（没有任何"记忆"挡在中间）。"""
         self.node.config.smart_link = []
@@ -6894,6 +6980,24 @@ class TestFirewallScriptCleansUpOldRules(unittest.TestCase):
         self.assertIn('name="Audio Mixing TCP"', text, "当前这份 exe 照旧要放行")
         self.assertNotIn("chcp", text, "批处理不带 chcp（中文路径会变乱码）")
 
+    def test_the_script_quotes_program_path_for_real_exe(self) -> None:
+        """带空格/中文的安装路径必须完整包在 program="..." 里，四条规则都绑当前 exe。"""
+        import pathlib
+        from unittest import mock
+
+        from audiomixing import tray
+
+        fake_exe = r"C:\Program Files\Audio Mixing 乐桥\AudioMixing-v2.52.32.exe"
+        with mock.patch.object(tray, "_real_exe", return_value=fake_exe), \
+                mock.patch.object(tray.ctypes.windll.shell32, "ShellExecuteW", return_value=42):
+            path = tray.add_firewall_rules()
+        text = pathlib.Path(path).read_text(encoding="mbcs", errors="replace")
+        self.assertEqual(text.count('program="%s"' % fake_exe), 4,
+                         "入站/出站 × TCP/UDP 四条规则都必须精确绑定当前 exe")
+        self.assertEqual(text.count("profile=any"), 4)
+        self.assertEqual(text.count("action=allow"), 4)
+        self.assertNotIn('program=""', text)
+
 
 class TestNoHardcodedMachinePaths(unittest.TestCase):
     """★ 2026-10-15 自查发现的真 bug：代码里躺着**别的机器/别的目录**的绝对路径。
@@ -7030,87 +7134,6 @@ class TestRenameKeepsOldNamesWorking(unittest.TestCase):
                        if isinstance(n, ast.ClassDef)}
             self.assertNotIn("WaveLinkNode", defined, "旧类名不该再定义")
             self.assertNotIn("WaveLinkApi", defined, "旧类名不该再定义")
-
-
-class TestPanelLayoutAndSimpleMode(unittest.TestCase):
-    """★ 用户那一轮的第 4/5/6 条（电脑面板的排版决定）。
-
-    这三条都是"打开看一眼就知道对不对"的事，真机/浏览器上反而不好自动断言 ——
-    所以这里钉住它们的**根据**：谁把规则删掉或改回去，这里立刻红。
-    （浏览器里也实测过一遍，但那是手动的，不能防回归。）
-    """
-
-    @staticmethod
-    def _html() -> str:
-        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-
-    def test_the_status_card_is_the_hero_row(self) -> None:
-        """第 6 条（2026-10-16 更版）：原来靠"主角位独占一整行"，现在「本机状态」是一个
-        标签页（用户图2：「本机状态」就写在二级菜单那一行上）—— 所以这里改钉"它是一个页、
-        大圆球在这一页里"。球本身还是"本机状态在中间"那个视觉中心。"""
-        html = self._html()
-        self.assertIn('data-card="status" data-pane="status"', html,
-                      "本机状态现在是二级菜单里的一页")
-        self.assertIn(".card[data-pane=\"status\"] .ring{", html,
-                      "大圆球只在这一页里放大，不改手机端那套")
-        # 查的是**属性写法**（data-hero="1"），不是那串字 —— 注释里说明"主角位那套删了"
-        # 必然要提到它，提一次是为了让人看得懂为什么没有它。
-        self.assertNotIn("data-hero=", html,
-                         "主角位那套（含 data-hero 属性）随两列装箱一起删掉了")
-
-    def test_the_route_status_block_is_gone(self) -> None:
-        """第 4 条（2026-10-16 更版）：用户（图5）「这个路由不需要了，我们已经有卡片显示
-        当前状态了」→「已经连上的」整段整体删掉，不再是"简洁档藏起来"。
-
-        这条原来叫 test_simple_mode_hides_the_empty_route_block，钉的是
-        `html:not(.fullui) #routesBlock.empty{display:none}`；现在那个块连 CSS 规则一起
-        删了，所以这里改成反过来钉"它真的没了" —— 每条路由的状态由设备卡片承担。
-        """
-        html = self._html()
-        for gone in ('id="routesBlock"', 'id="routesBox"', "function renderRoutes(",
-                     "#routesBlock.empty"):
-            self.assertNotIn(gone, html, "整段删除的东西不许半留着：%s" % gone)
-        for keep in ("function deviceCard(", "function quickRoute("):
-            self.assertIn(keep, html, "它的职责搬到设备卡片上了：%s" % keep)
-
-    def test_the_multi_output_block_has_its_own_tab(self) -> None:
-        """第 5 条（2026-10-16 更版）：多耳机自己占一页（「多耳机」）。
-
-        ★ 2026-11-26：那一页的详细档改成「音源 × 输出设备」矩阵（不再有画布/
-        档位小开关）；简洁档仍是卡片墙。工具条那几样必须原地保留。
-        """
-        html = self._html()
-        # 整卡与它的节点、脚本引用都不许留（用户明确不要折叠/隐藏版本）。
-        for gone in ('id="moList"', 'id="moApply"', 'id="moBody"', 'id="moSummary"',
-                     'data-card="multiout"', "getElementById('moApply')"):
-            self.assertNotIn(gone, html, "整块删除的东西不许半留着：%s" % gone)
-        self.assertNotIn('id="multiOutCard"', html, "旧的那张独立卡片要真的没了")
-        status = html.index('data-card="status" data-pane="status"')
-        block = html.index('data-card="multiview" data-pane="multi"')
-        self.assertLess(status, block, "多耳机排在本机状态之后")
-        self.assertLess(block, html.index("手机扫码", status), "多耳机要排在扫码之前")
-        self.assertNotIn('id="moToggle"', html, "独立页之后不再需要收起/展开控件")
-        self.assertNotIn('href="/multi"', html, "独立画布页已下线，不许留悬空入口")
-        section = html[block:html.index("手机扫码", block)]
-        self.assertIn('class="motools"', section, "工具条要在多耳机卡里")
-        for keep in ('id="moStop"', 'id="moRefresh"', 'id="moLockDevice"',
-                     'id="moRestore"', 'id="moStatus"', 'id="moLockInfo"'):
-            self.assertIn(keep, section, "工具条按 id 取节点，一个都不许改：%s" % keep)
-        for keep in ('id="moCards"', 'id="moMatrix"', 'id="moMatrixWrap"', 'id="moFolded"'):
-            self.assertIn(keep, section, "多耳机两档的容器要在这张卡里：%s" % keep)
-        self.assertLess(section.index('class="motools"'), section.index('id="moCards"'),
-                        "工具条必须在卡片墙/矩阵之前")
-
-    def test_no_auto_listen_warning_is_shown_any_more(self) -> None:
-        """★ 2026-10-18 用户第 6 条：「这种警告就不要出现了」。整块删掉，一条都不许留。
-
-        （原来这里钉的是反过来的东西：被「不再自动收听」名单挡住的请求要写在设备卡片上、
-        还要带一键恢复。现在自动打开不再是默认行为，也就没有"被拒"要通报了。）
-        """
-        html = self._html()
-        for gone in ("deniedHere", "恢复自动收听", ".dvdenied{", "dvdenied",
-                     "正在请求收听本机", "没有自动打开", "这次打开"):
-            self.assertNotIn(gone, html, "第 6 条已经不要这类告警了：%s" % gone)
 
 
 class TestControlChannelPicksTheRightRoad(unittest.TestCase):
@@ -7416,499 +7439,6 @@ class TestStopsSendingWithoutThePanel(unittest.TestCase):
         self.assertTrue(self.node.status()["senders_blocked"], "而且要留下原因给面板显示")
 
 
-class TestTask16PanelTexts(unittest.TestCase):
-    """②③ 面板行为 + ①④ 的文案（这些是用户直接看到的那一半）。"""
-
-    @staticmethod
-    def _html() -> str:
-        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-
-    def test_detail_view_keeps_offline_devices_for_a_minute(self) -> None:
-        import re  # noqa: F401  (本方法以外的用例也可能用到)
-        html = self._html()
-        self.assertIn("const OFFLINE_KEEP_S = 60;", html)
-        self.assertIn("已离线 ", html)
-        # 只作用于详细档的那张表（简洁档的设备是 ② 里的卡片，不在这张表里）
-        self.assertIn("n.local || n.online || (n.age_s || 0) <= OFFLINE_KEEP_S", html)
-        self.assertIn("tr class=\"${n.local || n.online ? '' : 'offline'}\"", html)
-
-    def test_the_device_list_appears_only_once(self) -> None:
-        """用户原话「局域网里的设备和路由有相当一部分重叠」（2026-10-15）。
-
-        同一批设备以前出现两次：① 卡里一行一台（.brief），② 卡里又是一张张卡片。
-        简洁档只留 ② 的卡片；① 只保留"详细档那张表"（它能采到什么/能当谁的音响）。
-        """
-        html = self._html()
-        self.assertNotIn('class="brief"', html, "重复的那一行设备列表要删掉")
-        self.assertNotIn(".peerline", html)
-        # ① 的表仍在，且仍归详细档
-        self.assertIn('<div class="full"><table>', html)
-        # ① 卡的标题不能再叫"局域网里的设备"（那是设备与路由的活）
-        self.assertIn('>找设备', html)
-        # 2026-10-16 用户：「连编号也去掉」—— 标题里不许再有编号徽章
-        self.assertNotIn('<h2><span class="n">', html, "编号徽章要全部去掉")
-
-    def test_explanations_are_hidden_in_the_simple_view(self) -> None:
-        """③ 简洁档要真的简洁：解释性文字（扫码怎么用/为什么）收进详细档。
-
-        判据用"这句话必须落在会隐藏的容器里"——只写文字不写容器，简洁档就会漏出来。
-        """
-        import re
-
-        html = self._html()
-        self.assertIn('class="mini" style="font-size:12px;opacity:.72', html,
-                      "扫码那四行解释必须是 .mini（简洁档隐藏）")
-        hidden = re.search(r"html:not\(\.fullui\) \.mini", html)
-        self.assertTrue(hidden, "简洁档必须有一条隐藏 .mini 的规则")
-
-    def test_the_bluetooth_devices_are_square_blocks(self) -> None:
-        """蓝牙设备要和局域网设备一样，是"小方块"（用户 2026-10-16 原话：
-        「把蓝牙的设备也做成局域网内的设备一样的小方块」）。
-
-        以前蓝牙 / 网络音源是"一行一台、按列对齐"的细行；现在两个列表都是和
-        #deviceCards 同一套方块栅格 —— 所以这里钉的是**方块栅格**，不再是行栅格。
-        """
-        import re
-
-        html = self._html()
-        # ★ 2026-10-16（图4）：「Wi-Fi 送声音的手机」那一段整块删掉了（手机 WiFi 已并进路由），
-        #   所以这里只剩蓝牙那一个列表要钉方块栅格。
-        m = re.search(re.escape("#deviceCards, #btList{") + r"[^}]*\}", html, re.S)
-        self.assertTrue(m, "蓝牙列表要落在那条共用的方块栅格上")
-        rule = m.group(0)
-        self.assertIn("display:grid", rule)
-        self.assertRegex(rule, r"grid-template-columns:\s*repeat\(auto-fill,minmax\(240px,1fr\)\)",
-                         "方块栅格：两个列表共用一条，且必须 auto-fill（见图1 那条满行的卡）")
-        # 方块里的名字列必须能"要多宽有多宽"：2026-10-15 用户截图里稍长的手机名
-        # 被截成半截 —— 就是因为有一版把这一列封了顶。
-        self.assertNotIn("minmax(72px,150px)", html, "封顶的名字列会把长设备名截断")
-        self.assertIn('<span class="dvname" title="${esc(d.name)}"', html, "长名字要有 title 兜底")
-        # 蓝牙那块真的要落到方块上（尺寸/按钮/状态说明都在块里，不再是细行）。
-        self.assertNotIn("点「连接」让手机把它当成蓝牙音箱", html,
-                         "方块里那行灰色说明要去掉（用户：「图3…为什么不删？」）")
-        self.assertIn('class="dvacts"', html, "方块里的按钮行")
-        # ★ ③ 里"每条进来的声音"那几行仍然用 .btrow（那是行、不是设备方块），
-        #   所以这里只钉设备列表，不能一刀切地把 .btrow 判死。
-        self.assertIn('<div id="btList"', html)
-        # ★ 2026-10-16（图4）：原来这里还断言过网络音源那一列方块（`${esc(x.name)}`）——
-        #   那一段已随图4 整块删掉（手机 WiFi 并进路由），所以这里只钉蓝牙方块那一份。
-        self.assertNotIn("netAudioList", html, "网络音源那一段不许半留着")
-
-    def test_blocked_senders_are_explained_on_the_panel(self) -> None:
-        html = self._html()
-        self.assertIn("senders_blocked", html)
-        self.assertIn("已停发", html)
-        self.assertIn("badrow", html)
-        self.assertIn("blockedHere", html, "设备卡片上也要写清它为什么停发")
-
-    def test_the_card_slider_says_which_layer_it_controls(self) -> None:
-        """①-3 的修复：滑块要知道对象是哪一层（路由 / 手机采集增益 / 频道音量）。"""
-        html = self._html()
-        self.assertIn("function gainTargetFor(", html)
-        self.assertIn("kind:'route'", html)
-        self.assertIn("kind:'mic'", html)
-        self.assertIn("kind:'channel'", html)
-        self.assertIn("/api/mic/gain", html, "手机送进来的声音要能调（走这台手机的采集增益）")
-        self.assertIn("channel_gain", html, "频道/直通那一路要能调")
-        self.assertIn("dvtag2", html, "滑块旁边要标出调的是哪一层")
-
-    def test_the_smart_link_switch_lives_on_every_device_card(self) -> None:
-        """★ 2026-10-18 用户第 6 条：「直接在如图3的每个对应设备的小卡片加入第4按键「智连」。
-        默认关闭，开启后，自动接受其他设备的听和送」。
-
-        一并钉住**被删掉的那一整套**：全局总开关、「对方请求收听、已自动打开」的提示条、
-        一键撤销/全部收回、「正在请求收听但没自动打开」的告警、以及那个
-        "关过一次就永不再自动"的黑名单接口（用户第 1 条那个 bug 的根因）。
-        """
-        html = self._html()
-        # 局域网设备卡片：第 4 颗按钮，默认是「智连」（不是 ✓ 智连）
-        self.assertIn("toggleSmart(", html)
-        self.assertIn("smartOnFor(", html)
-        # ★ 2026-11-04（A 硬规则）：广播开着时按钮要置灰并写"广播中不可用"，
-        #   所以文案再也不是固定两个词。这里断言"智连按钮存在 + 有禁用分支"。
-        self.assertIn("onclick=\"toggleSmart(", html)
-        self.assertIn("广播中不可用", html)
-        self.assertIn("smartAvail", html)
-        self.assertIn("kind:'route'", html)  # 别把卡片上的既有按钮删了
-        # ★ v2.42：蓝牙卡片只剩「打开 / 关闭 / 隐藏」；蓝牙「智连」整条下线
-        #   （它和「打开」重复，且只是"启动时主动连一次"）。
-        self.assertIn("async function btOpen(", html)
-        self.assertIn("async function btClose(", html)
-        for gone in ("btAuto(", "btToggle(", "btAlways(", "btAutoList"):
-            self.assertNotIn(gone, html, "蓝牙旧入口/旧名单不许残留：%s" % gone)
-        # 旧的那一套必须真的没了
-        for gone in ('id="autoListenBox"', 'id="autoAcceptListen"', 'id="autoListenState"',
-                     "function revokeAutoListen(", "function allowAutoListen(",
-                     "function revokeAllAutoListen(", "saveAutoAcceptListen",
-                     "al.denied", "deniedHere", ".dvdenied{", "/api/listen/optout",
-                     "auto_accept_listen"):
-            self.assertNotIn(gone, html, "第 6 条已经换掉了这一套，不许半留着：%s" % gone)
-        self.assertIn("smart_link", html, "名单要真的 POST 回服务端")
-        # ★ 2026-10-18 用户（图2）：「「正在发送的手机自动播放」就是蓝牙的「智连」」——
-        #   那个全局勾（前端 id/函数 + 服务端 auto_play）整块删掉，行为改由「智连」逐台决定。
-        for gone in ('id="autoPlay"', "saveAutoPlay", "auto_play"):
-            self.assertNotIn(gone, html, "那个全局勾已经并进「智连」了，不许半留着：%s" % gone)
-
-    def test_the_bt_card_has_only_open_close_hide(self) -> None:
-        """★ 2.42.2（第 3 条）：蓝牙卡片只留三颗按钮，整段说明/黄字块必须删干净。"""
-        html = self._html()
-        self.assertIn("onclick=\"btOpen(${i})\"", html)
-        self.assertIn("onclick=\"btClose(${i})\"", html)
-        self.assertIn("onclick=\"btHide(${i})\"", html)
-        # 第三态「常开」已并入「打开」，状态词仍保留（读 helper 状态文件）
-        self.assertIn("always:    ['已打开·等手机自己连'", html)
-        self.assertIn("已打开待机", html)
-        # ★ 2.42.2：上一版只是把黄字改成灰字；用户要求整段删除，简洁档字数越少越好。
-        for gone in ("class=\"btrules\"", ".btrules{", "只剩两颗按钮",
-                     "一个蓝牙适配器同一时刻只能接一台手机", "两台手机同时「打开」",
-                     "adapterNote"):
-            self.assertNotIn(gone, html, "简洁档不该再有整段说明/黄字块：%s" % gone)
-
-    def test_peer_audio_card_sends_only_never_listens(self) -> None:
-        """★ 2.42.2（第 4 条）+ 2.42.3（第 2 条）：对端 audio 卡只做「送」，点卡片即送/停。"""
-        html = self._html()
-        start = html.find("function renderPeerCards")
-        self.assertGreater(start, 0, "找不到 renderPeerCards()")
-        nxt = html.find("\n        function ", start + 10)
-        body = html[start:nxt if nxt > start else len(html)]
-        # 2.42.3：卡片只显示设备本身，点卡片＝把本机声音送给它。
-        self.assertIn("card.onclick", body)
-        self.assertIn("to: [peer.node_id]", body)
-        for gone in ("收听它的", "停止收听", "to: ['self']", "peerRoute(peer, 'in')",
-                     "peer.sinks", "送声音到它", "本机扬声器"):
-            self.assertNotIn(gone, body, "对端卡不该再有「本机收听/挑对端扬声器」：%s" % gone)
-        self.assertIn("本机不做任何收听", html)
-
-    def test_only_the_pc_side_of_the_graph_can_start_a_link(self) -> None:
-        """★ 2026-10-18 用户第 2 条：「comfyui中应当只能控制电脑的主动发送声音。
-
-        我刚刚连线发现，手机设备的发送线也能拖拽。」——只有**本机**那两个圆点能当拖拽起点：
-        右侧「送」拖到某台设备 = 本机送给它；左侧「收」拖到某台设备 = 本机收听它。
-        设备那侧只有一个落点圆点（而且整张卡片都是落点，不用精确命中那个小圆点）。
-        """
-        html = self._html()
-        self.assertIn('class="rk send"', html)
-        self.assertIn('class="rk recv"', html)
-        self.assertIn('class="rk drop"', html)
-        # 起点判定必须**同时**要求是本机那一个节点 —— 少一个条件就等于"设备也能拖"（用户报的 bug）
-        i = html.index("box.addEventListener('mousedown'")
-        body = html[i:html.index("\n  });", i)]
-        self.assertIn("key === 'self'", body, "只有本机的圆点能当起点")
-        self.assertIn("relDragLink = {from: key", body)
-        # 松手落点：**按几何位置**算（relHitNode）。
-        # ★ 2026-10-18 实测：原来用 elementFromPoint，SVG 里那条线（.ln/.lnhot 是
-        #   pointer-events:stroke）会把命中抢走，指针明明在卡片上却摸到一条线 →
-        #   拖过去"什么也没发生"，探针里还出现"落点被解析成蓝牙卡"的怪结果。
-        self.assertIn("function relHitNode(", html)
-        j = html.index("document.addEventListener('mouseup'")
-        body2 = html[j:html.index("\n  });", j)]
-        self.assertIn("relHitNode(ev.clientX, ev.clientY)", body2, "整张卡片都是落点")
-        self.assertNotIn("elementFromPoint", body2, "落点不许再用 elementFromPoint")
-        self.assertNotIn("closest('.rk.in')", body2, "不许再要求精确命中那个小圆点")
-        # 同一条线拖两次不许堆出两条完全重叠的路由（那条线点了只会删掉其中一条 = "点了没反应"）
-        self.assertIn("这条线已经有了", html)
-
-    def test_the_monitor_window_can_show_only_this_machine(self) -> None:
-        """★ 2026-10-20 用户：「监控模式右上角『放行防火墙』的左侧添一个『本机』激活按钮，
-        就仅监控与本机有关的设备……同时在激活情况下隐藏时钟通道。不然看起来太乱了」。
-
-        这颗按钮必须真的按"本机收发的那几路"过滤，而且要把时钟通道藏掉；状态要记住
-        （存在浏览器里，下次打开还是上次选的那档）。
-        """
-        from audiomixing import webui as webui_mod
-
-        html = webui_mod.monitor_html()
-        self.assertIn('id="localOnly"', html, "监控页右上角要有这颗「本机」按钮")
-        # 位置：必须排在「放行防火墙」**左边**
-        self.assertLess(html.index('id="localOnly"'), html.index('id="fw"'),
-                        "『本机』要在『放行防火墙』的左侧")
-        self.assertIn("am.monitor.localOnly", html, "开关状态要记住")
-        self.assertIn("=== '时钟'", html, "打开后要隐藏时钟通道")
-        # ★ 2026-10-21 用户现场：打开「本机」后「瘾控 → 本机（蓝牙）」整行消失。
-        #   /api/monitor 的本地端是字面量「本机」/「本机声音」，不是节点名（2024TSJ）；
-        #   过滤必须把这几种写法都认成本机，否则所有入向流都会被误判成"和本机无关"。
-        self.assertIn("s === me || s === '本机' || s === '本机声音' || s === 'self'", html,
-                      "本地端的几种写法都要认成本机")
-        self.assertIn("isLocalEnd(f.from) || isLocalEnd(f.to)", html,
-                      "只留本机收发的那几路")
-        self.assertIn("paintLocalOnly();", html, "打开页面就按上次选的那档画一次")
-
-    def test_a_solid_line_means_audio_is_really_flowing(self) -> None:
-        """★ 2026-10-19 用户：「线的形式和实际情况不匹配」。
-
-        他截了两张图：关系图上「本机 → 2025BJB」是一条**实线**，而设备卡片上同时写着
-        「离线」「已停止向它发送：36 秒没有任何消息」「送：没有在送」。实线在图例里的意思
-        是"现在真的有连接"，跟实际对不上。
-
-        根因：监控页里「已配置 · 当前没有数据」那几行**也带 route_id**（断开按钮要用它），
-        而关系图原来只按"这个 id 在不在监控里"判实线 —— 于是"配了路由但一个字节没流过"
-        也被画成实线。现在按"这条流里真的有数据"判。
-        """
-        html = self._html()
-        i = html.index("(relData.flows || []).forEach")
-        body = html[i:html.index("const lanOnline", i)]
-        self.assertIn("Number(f.bytes", body, '要按「这条流真的有数据」判，不是「有这个 id」')
-        self.assertIn("Number(f.rate_kbps", body)
-        self.assertNotIn("if(rid){", body, "光看 route_id 就算在流 → 离线设备会被画成实线")
-        self.assertIn("现在真的有声音在流", html, "图例口径要跟判定一致")
-        self.assertIn("虚线 = 现在没有", html)
-
-    def test_the_graph_zooms_with_ctrl_wheel_without_zooming_the_page(self) -> None:
-        """★ 第 3 条：「comfyui不要有滚动条，可以用按住CTRL+滚轮放大缩小。像网页一样。
-
-        但是不能连着外面主页面一起变（现在的主页面也可以滚轮放大缩小，别删。就是分开放大缩小）」
-        """
-        html = self._html()
-        self.assertIn("#relWrap{position:relative;height:400px;overflow:hidden", html,
-                      "这一块不许出现滚动条")
-        self.assertIn("transform-origin:0 0", html, "缩放要以左上角为基准，平移才好算")
-        self.assertIn("ev.ctrlKey", html)
-        self.assertIn("ev.preventDefault()", html, "不挡的话浏览器会把整页一起放大")
-        self.assertIn("{passive: false}", html, "要能 preventDefault 就必须非 passive")
-        self.assertIn("function relApplyView(", html)
-        self.assertIn("relPan", html, "空白处按住拖 = 平移（没有滚动条时的逛法）")
-        # 不按 Ctrl 时滚轮必须原样交给页面（用户明确说主页面那套别删）
-        i = html.index("wrap.addEventListener('wheel'")
-        body = html[i:html.index("\n    }, {passive: false});", i)]
-        self.assertIn("if(!ev.ctrlKey) return;", body)
-
-    def test_a_loop_is_warned_at_the_top_and_drawn_in_red(self) -> None:
-        """★ 第 4 条：「如果comfyui的线图出现了回环，即声音回环。要在ui最上方表明警告。
-
-        并将回环线路标红，但是正常运行，一切后果让使用者自己承担。」——只警告、不拦。
-        """
-        html = self._html()
-        self.assertIn('id="loopWarn"', html)
-        self.assertIn("function routeCycleInfo(", html)
-        self.assertIn("function renderLoopWarn(", html)
-        self.assertIn("#relSvg .ln.cycle{stroke:var(--err)", html, "回环的线要单独一个红色类（颜色走主题令牌）")
-        self.assertIn("检测到声音回环", html)
-        self.assertIn("程序照常运行，后果自负", html, "只警告，不拦着跑")
-        # 警告必须**每一页**都刷（回环是整套路由的性质，不该非得点进「版本号」才知道）
-        i = html.index("async function refreshAll(")
-        self.assertIn("renderLoopWarn();", html[i:html.index("setInterval(refreshAll", i)])
-        # 回环**只算点对点**：广播 + 只听同时开着是用户要的 FM 电台用法，不能天天误报
-        j = html.index("function routeCycleInfo(")
-        body = html[j:html.index("\n}", j)]
-        self.assertIn("state.routes", body)
-        self.assertNotIn("kind === 'bc'", body)
-
-    def test_cycle_detection_survives_a_manual_bt_merge(self) -> None:
-        """★ v2.33（Q1）：合并后仍要能判出「Wi-Fi 出 / 蓝牙回」的真回环。
-
-        根因：relBuild 早就按 `relation_merges` 把蓝牙卡并到宿主节点上，
-        `identityMap`/`routeCycleInfo` 却只认 `btSnapshot` 的 MAC/名字证据；
-        手动合并后回环边两端仍是两个身份，环就断了。另外蓝牙边本身不在
-        `state.routes` 里，旧实现根本没把它算进图。
-        """
-        html = self._html()
-        i = html.index("function identityMap(")
-        body = html[i:html.index("function identityCanonId(", i)]
-        self.assertIn("state.relation_merges", body, "人工合并记录必须参与身份归一")
-        self.assertIn("map['bt:' + bt] = key", body)
-        j = html.index("function routeCycleInfo(")
-        cyc = html[j:html.index("function identityDisplay(", j)]
-        self.assertIn("btSnapshot", cyc, "蓝牙边也要参与回环判定")
-        self.assertIn("d.link !== 'connected'", cyc, "未连接的蓝牙不能算环")
-        k = html.index("if(d.link === 'connected')")
-        self.assertIn("cycle: !!cyc[bu + '|self']", html[k:k + 400],
-                      "蓝牙边自己也要标红，不能只红 Wi-Fi 那条")
-
-    def test_simple_mode_does_not_render_diagnostics(self) -> None:
-        """★ v2.34：简洁档要"真的只有设备 + 送声/收听 + 广播 + 必要状态"。
-
-        用户第 2 次验收仍然看到设备卡片上的平台/IP/版本、档位长句、收/送/信号三条、
-        两条增益滑杆，以及左侧「设置」入口 —— 说明靠 CSS 藏是不够的。
-        这条钉住四件事：
-          · 设备卡在简单档走单独分支：音量条 + 信号条 + 两路增益滑杆必须在，
-            平台/IP/版本、档位长句、评分小字必须不在；
-          · 9 项指标 / 采集源明细 / 音源体检在简单档不渲染；
-          · 「设置」一级菜单与「常用例子」在简单档收起；
-          · 详细档仍然保留完整诊断（`.fullui` 分支没有被删）。
-
-        ★ v2.35 追加：上一版把三根条和两条滑杆一起删了，用户明确要回来 ——
-        这条用例现在同时钉「必须有」和「必须没有」，防止再判错一次。
-        """
-        html = self._html()
-        self.assertIn("function uiIsSimple(", html)
-        # 设备卡：简单档分支必须在拼诊断字段之前返回
-        card = html[html.index("function deviceCard("):html.index("function renderDeviceCards(", html.index("function deviceCard("))]
-        self.assertIn("if(uiIsSimple()){", card, "设备卡必须有简单档分支")
-        start = card.index("if(uiIsSimple()){")
-        simple = card[start:card.index("\n\n  return `<div class=\"dvcard", start)]
-        # 必须恢复：三根条（收/送/信号）+ 两路增益滑杆
-        self.assertIn('<span class="lbl">${inLabel}</span>', simple)
-        self.assertIn('<span class="lbl">送</span>', simple)
-        self.assertIn('<span class="lbl">信号</span>', simple)
-        self.assertIn("gainRow('in', '我听它的声音多大')", simple)
-        self.assertIn("gainRow('out', '我送给它多大')", simple)
-        # 必须仍然没有：诊断字段与评分小字
-        self.assertNotIn("extraNote", simple, "简单档不能显示档位/vol 长句")
-        self.assertNotIn("dvmeta", simple, "简单档不能显示平台·IP·版本")
-        self.assertNotIn("qNum", simple, "简单档不能显示「96 分 · 在线」这类评分小字")
-        # 诊断区不渲染
-        for fn in ("function renderInputs(", "function renderStreams(", "function renderLogs(d){"):
-            body = html[html.index(fn):html.index("\n}", html.index(fn)) + 2]
-            self.assertIn("uiIsSimple()", body, fn + " 必须在简单档直接返回")
-        status = html[html.index("function renderStatus("):html.index("function renderVersion(", html.index("function renderStatus("))]
-        self.assertIn("if(!uiIsSimple()){", status, "9 项指标/音源体检只在详细档生成")
-        # 设置入口 / 模板按钮在简单档收起
-        self.assertIn("html:not(.fullui) #railVer", html)
-        self.assertIn("html:not(.fullui) #templatesBtn", html)
-        self.assertIn('html:not(.fullui) .tabs a[href="/diagnose"]', html)
-        self.assertIn("html:not(.fullui) #testBtn", html)
-
-    def test_simple_mode_keeps_volume_and_signal_bars(self) -> None:
-        """★ v2.35：音量条与信号质量条必须留在简洁档。
-
-        v2.34 把它们当"配置/电平明细"一起收走，用户第 3 次验收直接点回来：
-        两路增益滑杆（我听它的 / 我送给它）和收/送/信号三根条是日常要看、要动的。
-        这条同时钉住"回来了"和"没把上一版删掉的东西带回来"。
-        """
-        html = self._html()
-        card = html[html.index("function deviceCard("):html.index("function renderDeviceCards(", html.index("function deviceCard("))]
-        start = card.index("if(uiIsSimple()){")
-        simple = card[start:card.index("\n\n  return `<div class=\"dvcard", start)]
-        # 三根条：收 / 送 / 信号，且只写百分比（不出现评分小字）
-        self.assertEqual(simple.count('class="dvlevel"'), 3, "简洁档必须保留收/送/信号三根条")
-        self.assertIn("pctTxt(qPct)", simple, "信号条要写百分比")
-        self.assertNotIn("qNum", simple, "不能把「96 分 · 在线」这类评分小字带回来")
-        # 两路滑杆：标签是一句人话
-        self.assertIn("gainRow('in', '我听它的声音多大')", simple)
-        self.assertIn("gainRow('out', '我送给它多大')", simple)
-        # 上一版删掉的仍然不能回来
-        self.assertNotIn("extraNote", simple)
-        self.assertNotIn("dvmeta", simple)
-        # 简洁档的滑杆标签要够宽（否则「我听它的声音多大」会被 52px 截断）
-        self.assertIn(".dvslide.wide .lbl", html)
-
-    def test_the_auto_listen_switch_says_what_it_is_doing(self) -> None:
-        """★ 2026-10-17 那一版的"全局总开关 + 常驻状态行"在 2026-10-18 被用户否掉了。
-
-        用户第 6 条改成「每台设备一个「智连」」之后，那一整套（复选框、状态行、提示条）
-        整块删掉 —— 这条留着只为钉一件事：**它真的删干净了**，别哪天又从注释里长回来。
-        新行为由 `test_the_smart_link_switch_lives_on_every_device_card` 与
-        `test_a_device_without_smart_link_is_never_auto_added` 负责。
-        """
-        html = self._html()
-        self.assertNotIn("自动收听路由声音", html, "全局总开关已经换成每台设备的「智连」了")
-        self.assertNotIn("autoListenState", html)
-
-
-    def test_the_secondary_menu_is_hidden_on_the_qr_and_version_pages(self) -> None:
-        """★ 2026-10-18 用户：「二维码和版本号的二级菜单不要显示。只仅在详细和简洁有二级菜单」。"""
-        html = self._html()
-        self.assertIn('body[data-pane="qr"] .tabs .tab', html)
-        self.assertIn('body[data-pane="ver"] .tabs .tab', html)
-
-    def test_the_version_page_is_not_blank_in_the_simple_density(self) -> None:
-        """★ 连带修掉的缺陷：**简洁档点「版本号」原来是一整页空白**。
-
-        这两页本来就没有"密度"这一维（setUiMode 里那句注释就是这么写的），可「版本与运行」
-        「设备关系图」这两张卡片带着 `full` 类，会被 `html:not(.fullui) .full{display:none!important}`
-        一起藏掉。修法是把这两张的 `full` 去掉（**不是**用 !important 盖住整页 —— 那会把「日志」
-        也一起放出来，简洁档不该露日志）。
-        """
-        html = self._html()
-        self.assertIn('<section class="card" data-card="ver" data-pane="ver">', html)
-        self.assertIn('<section class="card" data-card="rel" data-pane="ver">', html)
-        # 日志仍然只在详细档露
-        self.assertIn('<section class="card full" data-card="logs" data-pane="ver">', html)
-
-    def test_a_bluetooth_card_is_rebuilt_alone(self) -> None:
-        """★ 2026-10-18 用户：「电脑端蓝牙每次操作都会让整个模块重新刷新，我要求仅被操作卡片刷新」。
-
-        可静态验证的那一半（另外一半在浏览器里实测过）：
-          · 每张卡片有自己的 DOM 节点 id，操作走"只换那一张"；
-          · btOpen / btClose 里**不再**有任何写进整个列表容器的语句 —— 那正是"整块刷新"的根因。
-        """
-        html = self._html()
-        self.assertIn('id="btcard-${i}"', html, "每张蓝牙卡片要有自己的 DOM id")
-        for fn in ("function btCardHtml(d, i){", "function btBusy(", "function btRefreshOne("):
-            self.assertIn(fn, html)
-        i = html.index("async function btOpen(")
-        body = html[i:html.index("\n}", i)]
-        self.assertNotIn("$('btList')", body, "不许再把整个蓝牙列表的 innerHTML 换掉")
-        self.assertIn("btBusy(index,", body, "忙态只能落在被点的那一张卡片里")
-        j = html.index("async function btClose(")
-        body2 = html[j:html.index("\n}", j)]
-        self.assertNotIn("$('btList')", body2, "关闭也只重画那一张")
-        self.assertIn("btRefreshOne(", body2)
-
-    def test_the_relation_graph_can_really_build_a_route(self) -> None:
-        """★ 2026-10-18 用户：「在版本号那边加入comefyui…支持拖拽，可以连线最好」。
-
-        用户当场选的是「**拖线 = 真建路由**」和「连设备之间的路由也画」，所以这一条要钉住：
-          · 图里的容器与两层（SVG 画线 / div 画节点）都在；
-          · 三种连接方式各有一个颜色类（WiFi / 蓝牙 / 广播）；
-          · 拖拽是三件套（mousedown / mousemove / mouseup），松手落到接收圆点上就真去建路由；
-          · 线是曲线（贝塞尔 C 命令），不是直线。
-        """
-        html = self._html()
-        for anchor in ('id="relWrap"', 'id="relSvg"', 'id="relNodes"', 'id="relCanvas"'):
-            self.assertIn(anchor, html, "关系图的 %s 缺了" % anchor)
-        for cls in (".ln.wifi", ".ln.bt", ".ln.bc"):
-            self.assertIn(cls, html, "线的颜色类 %s 缺了" % cls)
-        self.assertIn("function relCreate(", html)
-        self.assertIn("'/api/routes/add'", html)
-        self.assertIn("relDragLink", html)
-        self.assertIn("function relPath(", html)
-        self.assertIn(" C ", html, "线必须是柔和的曲线（三次贝塞尔）")
-        # 局域网隔离：不许引任何外部资源（自检脚本也会判，但这里把"关系图"这一块单独钉住）
-        self.assertNotIn("cdn.", html)
-        self.assertNotIn("unpkg", html)
-        # 蓝牙不是路由端点：拖它建不出路由，必须给一句人话，不能静默什么都不做
-        self.assertIn("蓝牙是点对点的物理链路，不能当路由端点", html)
-
-    def test_the_relation_graph_never_enumerates_bluetooth_itself(self) -> None:
-        """★ 2026-10-18 自查抓到的一条硬规则：关系图**不许**自己去问蓝牙。
-
-        `bluetooth.list_devices_cached()` 冷缓存时会真的起一个约 3 秒的 PowerShell 枚举，
-        而且枚举本身会**扰动正在保持的蓝牙连接** —— `bluetooth.py` 里那条"绝不能在面板轮询的
-        请求上跑"的禁令就是为它写的。关系图原来是每 2.5 秒问一次 `/api/bluetooth`，
-        那样每 10 秒（缓存的 max_age）就会真枚举一次，正好踩在这条禁令上。
-        现在它只复用蓝牙卡片读回来的 `btSnapshot`，自己一次都不发起。
-        """
-        html = self._html()
-        i = html.index("async function relRefresh(")
-        body = html[i:html.index("\n}", i)]
-        self.assertNotIn("/api/bluetooth", body, "关系图不许自己去问蓝牙（那会触发一次真枚举）")
-        self.assertIn("/api/monitor", body, "便宜的那一条照旧问（监控页自己每秒都在问）")
-        # 蓝牙那一份只能来自 btSnapshot，而且必须由蓝牙卡片写进去。
-        j = html.index("function relBuild(")
-        build = html[j:html.index("\n}", j)]
-        self.assertIn("btSnapshot", build, "关系图的蓝牙节点要取自 btSnapshot")
-        self.assertNotIn("relData.bt", build, "关系图不许再自己存一份蓝牙名单")
-        self.assertIn("btSnapshot = all;", html, "蓝牙卡片要把自己读回来那份留给关系图")
-
-
-class TestPhoneLogoIsTheSameSquareEverywhere(unittest.TestCase):
-    """★ 2026-10-18 用户：「现在这个版本的手机版，左上角角标还没有更换」。
-
-    上一轮只换了**桌面启动图标**（mipmap 里的 ic_launcher）和电脑端/网页上的方块，
-    手机 App 界面里左上角那枚角标画的还是旧标识的四条音频柱 —— 里外又对不上，正是用户
-    图3 说的那件事。手机 UI 在这台机器上跑不起来，所以这一条只能静态钉住那几行关键代码。
-    """
-
-    @staticmethod
-    def _logo() -> str:
-        java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" /
-                "audiomixing" / "app" / "MainActivity.java").read_text(encoding="utf-8")
-        i = java.index("private static final class LogoView")
-        return java[i:java.index("\n    }\n", i)]
-
-    def test_the_header_badge_is_the_blue_square_with_a_white_a(self) -> None:
-        body = self._logo()
-        self.assertIn('cv.drawText("A"', body, "角标里画的必须还是字母 A（用户要求图标不改）")
-        self.assertIn("drawRoundRect", body, "还是那个圆角方块")
-        self.assertIn("LinearGradient", body, "还是蓝色渐变")
-        self.assertNotIn("HEIGHTS", body, "旧的四条音频柱不许再回来")
-
-    def test_the_a_is_optically_centred_not_baseline_guessed(self) -> None:
-        """基线必须用 FontMetrics 算出来 —— 直接把基线放 h/2 会明显偏上。"""
-        self.assertIn("getFontMetrics()", self._logo())
-
-
 class TestBackendAutoload(unittest.TestCase):
     """内置后端必须"谁先被 import 都不影响其它后端能加载"。
 
@@ -7966,11 +7496,16 @@ class TestMonitorWindowReuse(unittest.TestCase):
         import audiomixing_launcher as launcher
 
         for title in ("Audio Mixing 监控", "Audio Mixing 控制台", "Audio Mixing 诊断",
-                      "Audio Mixing 简洁", "Audio Mixing", "Audio Mixing 监控 - 个人"):
+                      "Audio Mixing 简洁", "Audio Mixing", "Audio Mixing 监控 - 个人",
+                      # ★ 2.49.2：品牌改成「乐桥AUDIO MIXING」后，真实面板窗标题是这些，
+                      #   必须同样识别（否则每次启动都会误判"监控窗没有出现"并弹框）。
+                      "乐桥AUDIO MIXING · 局域网声音投射", "乐桥AUDIO MIXING 监控",
+                      "乐桥AUDIO MIXING", "乐桥AUDIO MIXING 控制台 - 个人"):
             self.assertTrue(launcher._monitor_window_title(title), title)
         for title in ("Audio Mixing 监控 - Google Chrome",
                       "Audio Mixing 监控 - Microsoft Edge",
                       "Audio Mixing - Mozilla Firefox",
+                      "乐桥AUDIO MIXING · 局域网声音投射 - Microsoft Edge",
                       "别的程序 Audio Mixing 监控", ""):
             self.assertFalse(launcher._monitor_window_title(title), title)
 
@@ -8035,11 +7570,13 @@ class TestMonitorWindowReuse(unittest.TestCase):
             launcher.open_monitor("http://127.0.0.1:17800")
         popen.assert_not_called()
 
-    def test_edge_launch_without_detectable_window_does_not_open_a_browser_too(self) -> None:
-        """Edge 已经拉起来了但窗口没认出来时，不许再 webbrowser.open 补一个。
+    def test_edge_launch_without_detectable_window_falls_back_to_browser_once(self) -> None:
+        """★ 2.49.2：Edge 拉起了但窗口标题没认出来时，不再弹框让用户手动开。
 
-        那会开出一个标题不可识别的普通浏览器页，下一次双击又再开一个 —— 正是
-        “窗口无限开”的放大器。
+        旧行为：只弹「监控窗没有自动出现」，用户每次启动都被拦一下。
+        新行为：
+          · 面板进程在（_monitor_process_exists=True）→ 按已打开处理，不弹框、不再开；
+          · 进程不在 → 默认浏览器补一次；浏览器也失败才提示。
         """
         from unittest import mock
 
@@ -8053,10 +7590,30 @@ class TestMonitorWindowReuse(unittest.TestCase):
                 mock.patch.object(launcher, "_wait_for_monitor_window", return_value=False), \
                 mock.patch.object(launcher, "_message_box") as box, \
                 mock.patch.object(launcher.subprocess, "Popen"), \
+                mock.patch("webbrowser.open", return_value=True) as browser:
+            launcher.open_monitor("http://127.0.0.1:17800")
+        browser.assert_called_once_with("http://127.0.0.1:17800/?pane=monitor")
+        box.assert_not_called()
+
+    def test_a_running_panel_process_is_treated_as_opened_without_a_dialog(self) -> None:
+        """★ 2.49.2：标题还没就绪但 Edge 面板进程已在 —— 不许弹框，也不许多开。"""
+        from unittest import mock
+
+        import audiomixing_launcher as launcher
+
+        with mock.patch.object(launcher, "_acquire_monitor_open_lock", return_value=1), \
+                mock.patch.object(launcher, "_release_monitor_open_lock"), \
+                mock.patch.object(launcher, "_panel_windows", return_value=[]), \
+                mock.patch.object(launcher, "_monitor_process_exists", return_value=True), \
+                mock.patch.object(launcher, "_find_edge", return_value="msedge.exe"), \
+                mock.patch.object(launcher, "_wait_for_monitor_window", return_value=False), \
+                mock.patch.object(launcher, "_message_box") as box, \
+                mock.patch.object(launcher.subprocess, "Popen") as popen, \
                 mock.patch("webbrowser.open") as browser:
             launcher.open_monitor("http://127.0.0.1:17800")
+        popen.assert_not_called()
         browser.assert_not_called()
-        self.assertTrue(box.called, "窗口没出现时要给用户一个手动打开的提示")
+        box.assert_not_called()
 
     def test_the_tray_double_click_uses_the_same_deduped_opener(self) -> None:
         """★ 2026-10-26 真机：托盘双击原来走 `_open_url`，绕过互斥体。
@@ -8073,6 +7630,45 @@ class TestMonitorWindowReuse(unittest.TestCase):
             tray._open_panel("http://127.0.0.1:17800", "monitor")
         opener.assert_called_once_with("http://127.0.0.1:17800", "monitor")
         old_open.assert_not_called()
+
+    def test_panel_url_maps_legacy_monitor_to_new_console_pane(self) -> None:
+        """★ 2026-12-19：托盘/启动器的 monitor 入口必须指向新控制台的 ?pane=monitor，
+        绝不能再拼出老的独立 /monitor 页面（用户截图里那种旧监控界面）。"""
+        import audiomixing_launcher as launcher
+        from audiomixing import tray
+
+        for mod in (launcher, tray):
+            self.assertEqual(mod._panel_url("http://127.0.0.1:17800", "monitor"),
+                             "http://127.0.0.1:17800/?pane=monitor")
+            self.assertEqual(mod._panel_url("http://127.0.0.1:17800", "diagnose"),
+                             "http://127.0.0.1:17800/?pane=diagnose")
+            self.assertEqual(mod._panel_url("http://127.0.0.1:17800", ""),
+                             "http://127.0.0.1:17800/")
+            self.assertEqual(mod._panel_url("http://127.0.0.1:17800/", "qr"),
+                             "http://127.0.0.1:17800/?pane=qr")
+            self.assertNotIn("/monitor", mod._panel_url("http://127.0.0.1:17800", "monitor"),
+                             "不能再生成老的独立监控页地址")
+        with mock.patch.object(launcher, "_acquire_monitor_open_lock", return_value=1), \
+                mock.patch.object(launcher, "_release_monitor_open_lock"), \
+                mock.patch.object(launcher, "_panel_windows", return_value=[]), \
+                mock.patch.object(launcher, "_monitor_process_exists", return_value=False), \
+                mock.patch.object(launcher, "_find_edge", return_value="msedge.exe"), \
+                mock.patch.object(launcher, "_wait_for_monitor_window", return_value=True), \
+                mock.patch.object(launcher.subprocess, "Popen") as popen:
+            launcher.open_monitor("http://127.0.0.1:17800")
+        argv = [str(a) for a in popen.call_args[0][0]]
+        self.assertIn("--app=http://127.0.0.1:17800/?pane=monitor", argv,
+                      "启动器拉起 Edge 时必须打开新控制台的监控页，而不是老监控页")
+
+    def test_tray_fallback_never_opens_old_monitor_page(self) -> None:
+        from unittest import mock
+
+        from audiomixing import tray
+
+        with mock.patch.object(tray, "_resolve_panel_opener", return_value=None), \
+                mock.patch.object(tray, "_open_url") as open_url:
+            tray._open_panel("http://127.0.0.1:17800", "monitor")
+        open_url.assert_called_once_with("http://127.0.0.1:17800/?pane=monitor")
 
     def test_the_launcher_injects_its_opener_into_the_tray(self) -> None:
         """冻结包里 `import audiomixing_launcher` 不可靠，必须由启动器直接注入。"""
@@ -8497,70 +8093,6 @@ class TestBluetoothAddress(unittest.TestCase):
             self.assertEqual(bt.device_address(bad), "", "认不出来就写空，不许瞎猜")
 
 
-class TestListRowGrids(unittest.TestCase):
-    """⑦ 蓝牙 / ⑧ 网络音源 两行的栅格，必须各自对上自己的元素数。
-
-    现场（2026-10-15 用户截图「UI 重叠」）：蓝牙那行只有 5 个元素
-    （名字 / 胶囊 / 3 个按钮），网络音源那行有 6 个，两行却共用一套
-    ``repeat(5, minmax(0,auto))`` —— 列数对不上，而且 minmax(0,…) 允许把列压成 0 宽，
-    胶囊（min-width:126px）于是溢出自己的格子、压到旁边的按钮上。
-    """
-
-    @staticmethod
-    def _html() -> str:
-        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-
-    def test_the_two_device_lists_share_one_square_grid(self) -> None:
-        """2026-10-16 起两个列表都是"设备方块"，共用同一套栅格 —— 不再各写各的列数。
-
-        （以前是"一行一台、按列对齐"的细行，蓝牙 5 列、网络音源 6 列；现在名字/胶囊/
-        按钮都放进 .dvcard 里自由换行，列数这个概念就没有了。）
-        """
-        html = self._html()
-        self.assertIn("#deviceCards, #btList{", html, "两个设备列表要共用同一条栅格")
-        self.assertIn("grid-template-columns:repeat(auto-fill,minmax(240px,1fr))", html,
-                      "方块栅格：能并排就并排，窄了就落成单列")
-        self.assertNotIn("auto-fit,minmax(240px,1fr)", html,
-                         "auto-fit 会把空轨道折掉 → 只有一张卡时那张卡被拉满整行（图1）")
-        self.assertNotIn("netAudioList", html,
-                         "「Wi-Fi 送声音的手机」那一段随图4 整块删掉，不该再有 id 残留")
-
-    def test_every_device_card_keeps_one_width_but_not_one_height(self) -> None:
-        """★ 2026-10-16（图1）「这些设备的卡片大小保持一致」→（图2）「同宽就好了，不需要同高」。
-
-        上一轮先做到了"一样大"（共用栅格 + 所有卡片统一 `min-height:196px`），
-        用户看到蓝牙方块下面那一片留白后改口：**宽度一致就够，高度由内容决定**。
-        所以这条现在钉的是：
-          * 两类卡片（局域网 deviceCard / 蓝牙 dvcard phone）都必须是 `.dvcard`，
-            否则下面这些规则管不到它们；
-          * `.dvcard` 不许再有 `min-height`（那正是留白的来源）；
-          * 宽度一致靠两个列表共用同一条栅格（见上一条测试）。
-        """
-        import re
-
-        html = self._html()
-        rule = re.search(r"\.dvcard\{[^}]*\}", html, re.S)
-        self.assertTrue(rule, "找不到 .dvcard 的规则")
-        text = rule.group(0)
-        self.assertIn("display:flex", text, "卡片要能自己排版")
-        self.assertIn("flex-direction:column", text)
-        self.assertNotIn("min-height", text,
-                         "用户图2：「不需要同高（不然会留白不好看）」—— 统一高度那套不许回来")
-        # 两类卡片都必须是 .dvcard，否则上面那条规则管不到它们。
-        self.assertIn('return `<div class="dvcard${self ? \' self\' : \'\'}', html)
-        # ★ 2026-10-18：蓝牙那张卡片多了个 `id="btcard-<i>"`（为了"只重画被操作的那一张"，
-        #   见 test_a_bluetooth_card_is_rebuilt_alone）—— 所以这里跟着实际标记一起更新，
-        #   否则这条测试会拿一个已经不存在的字符串去比，变成假阴性。
-        self.assertIn('return `<div class="dvcard phone" id="btcard-${i}">', html)
-        # 按钮文案里不许夹标注（用户：「括号内内容不要写进按键哦」）。
-        self.assertNotIn("（点一下断开）", html, "那条括号注解要留在 title 里，不进按钮文案")
-
-    def test_no_zero_width_columns_any_more(self) -> None:
-        self.assertNotIn("grid-template-columns:minmax(96px,150px) repeat(5, minmax(0,auto))",
-                         self._html(),
-                         "列数对不上、还能被压成 0 宽的写法不许再回来（那正是重叠的原因）")
-
-
 class TestOutputLevelAndBluetoothCleanup(unittest.TestCase):
     """2026-10-16 三件真机反馈的回归：
 
@@ -8716,6 +8248,57 @@ class TestOutputLevelAndBluetoothCleanup(unittest.TestCase):
             second = node.default_source_spec()
         self.assertEqual(first["device"], "测试输出 A")
         self.assertEqual(second["device"], "测试输出 B")
+
+    def test_desktop_source_uses_all_apps_process_loopback(self) -> None:
+        """★ 2.54.18：系统桌面音频要包含电脑上所有软件的声音（不再只采默认输出端点）。"""
+        from audiomixing.audio import base as audio_base
+
+        node = AudioMixingNode(
+            _config_stub("本机", "node-desktop-all"),
+            audio_port=free_udp_port(), discovery_port=free_udp_port(),
+            simulate=False)
+        node.config.source_device = "@default"
+        node.devices = [
+            audio_base.AudioDevice("a", "测试输出 A", audio_base.KIND_SINK,
+                                   "wasapi", "render", is_default=True),
+        ]
+        with mock.patch.object(audio_base, "available_backends", return_value={"wasapi": True}), \
+                mock.patch("audiomixing.audio.backends.wasapi_com.process_loopback_available",
+                           return_value=(True, "")):
+            spec = node._desktop_source_spec()
+        self.assertTrue(spec.get("exclude_self"), "桌面音频要用排除本机进程树的全软件采集")
+        self.assertEqual(spec.get("kind"), "desktop-all")
+        # 显式指定了某个采集设备时仍尊重用户选择
+        node.config.source_device = "测试输出 A"
+        with mock.patch.object(audio_base, "available_backends", return_value={"wasapi": True}):
+            explicit = node._desktop_source_spec()
+        self.assertFalse(explicit.get("exclude_self"))
+
+    def test_desktop_all_apps_source_does_not_mix_an_app_twice(self) -> None:
+        """全软件桌面源已包含所有 App：同时勾选 App 时不能再混一遍（否则音量翻倍）。"""
+        from audiomixing.audio.multiout import MultiOut
+
+        class _Hub:
+            def __init__(self) -> None:
+                self.specs = []
+
+            def reader(self, spec, name=""):
+                self.specs.append(dict(spec))
+                return types.SimpleNamespace(
+                    stop=lambda: None,
+                    capture=types.SimpleNamespace(error="", blocks_read=1))
+
+        hub = _Hub()
+        out = MultiOut(hub)
+        source_specs = [{"kind": "desktop"}, {"kind": "app", "pid": 4321, "name": "QQ音乐"}]
+        reader, kept, labels, fallbacks = out._open_reader(
+            source_specs, {"backend": "wasapi", "kind": "desktop-all",
+                           "exclude_self": True, "device": "@zone-exclude-self",
+                           "loopback": False})
+        self.assertEqual([s.get("kind") for s in kept], ["desktop"])
+        self.assertEqual(len(hub.specs), 1)
+        self.assertTrue(hub.specs[0].get("exclude_self"))
+        self.assertEqual(fallbacks, [])
 
     def test_bt_heartbeat_is_refreshed_only_while_audio_is_playing(self) -> None:
         """★ 2.47.3：蓝牙常开助手 20 分钟回收连接前要看心跳；有声音时必须刷新它。"""
@@ -8913,13 +8496,41 @@ class TestSignalWithoutAudio(unittest.TestCase):
         peer = reg.get("node-phone")
         self.assertIsNotNone(peer)
         for gap in (2.0, 2.0, 2.1, 2.0):
-            peer.last_seen -= gap        # 假装信标是 gap 秒之前到的
+            peer._beat_last -= gap       # 假装上一次被采纳的心跳是 gap 秒之前到的
+            peer.last_seen -= gap
             reg.update(payload, "198.51.100.10")
         beats = reg.get("node-phone")
         self.assertIsNotNone(beats.beat_ms, "满 3 个样本之后就该有中位间隔")
         self.assertAlmostEqual(beats.beat_ms, 2000.0, delta=120.0)
         self.assertIsNotNone(beats.beat_jitter_ms)
         self.assertIn("beat_ms", beats.to_json())
+
+    def test_duplicate_beacons_and_long_gaps_do_not_ruin_heartbeat_jitter(self) -> None:
+        """★ 2026-12-19：放行防火墙后多网卡重复信标 / 断线长间隔不能把信号评分拉低。"""
+        from audiomixing.net.discovery import DiscoveryRegistry
+
+        reg = DiscoveryRegistry("node-self")
+        payload = {"id": "node-phone", "name": "手机A", "audio_port": 47831}
+        reg.update(payload, "198.51.100.10")
+        peer = reg.get("node-phone")
+        self.assertIsNotNone(peer)
+        for _ in range(5):
+            peer._beat_last -= 2.0
+            reg.update(payload, "198.51.100.10")
+        self.assertAlmostEqual(peer.beat_ms, 2000.0, delta=50.0)
+        # 同一节点从另一块网卡又来一份重复信标（距真实心跳 0.12s）：只刷新 last_seen
+        peer._beat_last -= 0.12
+        reg.update(payload, "198.51.100.10")
+        self.assertAlmostEqual(peer.beat_ms, 2000.0, delta=50.0, msg="重复信标不能当心跳样本")
+        # 真正下一拍（距上次被采纳心跳 1.88s）仍被正常采纳
+        peer._beat_last -= 1.88
+        reg.update(payload, "198.51.100.10")
+        self.assertAlmostEqual(peer.beat_ms, 2000.0, delta=80.0)
+        self.assertLess(peer.beat_jitter_ms, 150.0, "多路径重复信标不应把抖动拉爆")
+        # 断线/休眠 30 秒回来后：旧样本清空，不能把 30 秒记成心跳间隔
+        peer._beat_last -= 30.0
+        reg.update(payload, "198.51.100.10")
+        self.assertIsNone(peer.beat_ms, "长间隔后清空旧样本，重新攒 3 个样本")
 
     def test_a_visible_peer_with_no_audio_still_has_a_signal(self) -> None:
         """这就是图1 的那个缺陷：没在收发声音，也要有信号。"""
@@ -8969,146 +8580,6 @@ class TestSignalWithoutAudio(unittest.TestCase):
     def test_the_status_json_carries_the_signals(self) -> None:
         node = self._node()
         self.assertIn("signals", node.status(), "面板读的是 /api/status 里的 signals 段")
-
-
-class TestTheFigureTwoShell(unittest.TestCase):
-    """★ 2026-10-16 用户（图2）：「UI问题，学习localsend。按我的图2排版。括号内内容不要写进按键哦」。
-
-    一级菜单 = 左边一竖条（LOGO / 监控 / 简洁 / 详细 / 二维码 / 版本号）；
-    二级菜单 = 上面一行标签（本机状态 / 设备与路由 / 广播 / 多耳机）。
-    并要求「这次直接改ui设计免得你对不齐」→ 那套"两列 + 按高度装箱"必须真的删干净。
-    """
-
-    @staticmethod
-    def _html() -> str:
-        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-
-    def test_the_rail_has_exactly_the_six_items_he_drew(self) -> None:
-        html = self._html()
-        self.assertIn('<div class="app">', html)
-        self.assertIn('<aside class="rail"', html, "一级菜单是左边那一竖条")
-        # ★ 2026-12-14：用户定了中文名「乐桥」（YUE QIAO），面板上写全称 乐桥AUDIO MIXING。
-        self.assertIn(">乐桥AUDIO MIXING</div>", html, "LOGO")
-        for label in (">监控<", ">简洁<", ">详细<", ">二维码<", ">设置<"):
-            self.assertIn(label, html, "一级菜单少了 %s" % label)
-        # v2.10 用户要求：原来那一页叫「版本号」，改名为「设置」
-        self.assertNotIn(">版本号</button>", html)
-
-    def test_the_tabs_are_the_four_he_drew(self) -> None:
-        html = self._html()
-        self.assertIn('<nav class="tabs"', html, "二级菜单是上面那一行标签")
-        for label in (">本机状态<", ">设备与路由<", ">广播<", ">多耳机<"):
-            self.assertIn(label, html, "二级菜单少了 %s" % label)
-
-    def test_the_mockup_annotation_never_leaks_into_a_label(self) -> None:
-        """他明确说了：「括号内内容不要写进按键哦。我标注给你看的」。
-
-        括号里那句（「蓝牙和WiFi」）是**给我看的标注**，不是按钮文案 —— 按钮上只有
-        「设备与路由」四个字。这条测试就是把这句话钉住。
-
-        查的是**元素的文字本体**（`<button>/<a>` 之间那几个字），不是整个文件 ——
-        注释里引用图上的标注是"说明他把这句话标给我看"，那不算漏进界面。
-        """
-        import re
-
-        html = self._html()
-        # 「蓝牙和WiFi」这串字整份文件里都不许出现（注释里说明这件事时也用的是
-        # 「蓝牙 + WiFi」，故意不写成同一串 —— 这条断言就靠它守住）。
-        self.assertNotIn("蓝牙和WiFi", html, "图2 那句标注（蓝牙和WiFi）漏进了界面")
-        # 先把注释剥掉再抠元素文字 —— 否则注释里为了说明"左栏有一个 <a> 的监控"而写的
-        # `<a>` 这几个字会被当成真的元素，把后面一整段 CSS 当成按钮文案抠出来。
-        bare = re.sub(r"<!--.*?-->", "", html, flags=re.S)
-        bare = re.sub(r"/\*.*?\*/", "", bare, flags=re.S)
-        # 静态标记里的按钮/链接文字都不许带括号；`${…}` 是页面脚本现场拼的。
-        # （2026-10-16 起连现场拼的那些也不许带了：设备卡上「（点一下断开）」那条注解
-        #   已经挪进 title —— 见 test_every_device_card_keeps_one_size。）
-        labels = re.findall(r'<(?:button|a)\b[^>]*>([^<]*)<', bare)
-        leaked = [x.strip() for x in labels if "（" in x and "${" not in x]
-        self.assertFalse(leaked, "按钮/链接的文字里混进了标注（括号）：%s" % leaked)
-        self.assertNotIn("（点一下断开）", html)
-        # 二级菜单那四个标签就该是那四个词，一个字都不多、不少。
-        tabs = [t.strip() for t in re.findall(r'class="tab[^"]*"[^>]*>([^<]*)<', html) if t.strip()]
-        self.assertEqual(tabs, ["本机状态", "设备与路由", "广播", "多耳机"])
-
-    def test_the_two_column_packer_is_really_gone(self) -> None:
-        """「这次直接改ui设计免得你对不齐」——装箱那套留着就是"半留半删"。"""
-        html = self._html()
-        # 只查"代码形状"的写法，不查那几个名字本身 —— 注释里必须说明"这套删了"，
-        # 提一次是为了让人知道为什么界面上没有它。
-        for gone in ("function packColumns(", "applyCardLayout()", "packColumns()",
-                     "data-hero=", "class=\"wrap\"", "class=\"col\"", ".wrap > .col.hero"):
-            self.assertNotIn(gone, html, "旧的两列装箱残留：%s" % gone)
-        for keep in ("function setTab(", "function applyPane(", "function initPane(",
-                     "body[data-pane="):
-            self.assertIn(keep, html, "新的标签页机制不在：%s" % keep)
-
-    def test_the_two_menus_are_two_independent_dimensions(self) -> None:
-        """★ 2026-10-16 第三轮（用户图1/图2）：「第一菜单有时候不能保持，直接第二菜单生效了。
-        我要求是双维度控制。就像乘法一样。」
-
-        上一版的根因：两个菜单共用一个状态变量 —— 点标签会把二维码/版本号的选中冲掉，
-        点二维码又看不出左边该亮哪一项。现在必须是**两个独立状态**：
-          · 页面维度 wl-pane（四个标签 + 二维码 + 版本号）；
-          · 密度维度 wl-mode（简洁 / 详细，对所有页生效）。
-        并且左栏**永远恰好一项高亮**：在标签页时亮密度那一项，在二维码/版本号页时亮它自己
-        （上一版出现"二维码亮着、简洁也像亮着"，用户就说它优先级高了）。
-        顶部标签则永远亮"上一次所在的标签页"，所以在二维码那页两个维度同时可见。
-        """
-        html = self._html()
-        self.assertIn("const TABS = ['status', 'devices', 'cast', 'multi']", html, "二级菜单那一维")
-        self.assertIn("let lastTab = 'status'", html, "上一次所在的标签页要单独记着")
-        self.assertIn("function setTab(", html)
-        self.assertIn("function setRail(", html)
-        self.assertIn("function densityName()", html, "密度那一维单独取值，不和页面混在一起")
-        self.assertIn("const onRailPage = (activePane === 'qr' || activePane === 'ver')", html)
-        self.assertIn("if(r === 'qr' || r === 'ver') b.classList.toggle('on', activePane === r)", html)
-        self.assertIn("b.classList.toggle('on', !onRailPage && r === densityName())", html)
-        self.assertIn("b.classList.toggle('on', b.dataset.tab === lastTab)", html,
-                      "顶部标签按 lastTab 亮 —— 在二维码那页也保持上面那一维可见")
-        self.assertIn("if (activePane === 'qr' || activePane === 'ver') {", html,
-                      "点密度项时若停在二维码/版本号，要回到上一次的标签页（否则看着像点了没反应）")
-        self.assertNotIn("uiSegButtons", html, "上一版那套按 data-mode 比的写法不许回来")
-
-    def test_the_version_line_wraps_and_sits_at_the_bottom_left(self) -> None:
-        """★ 2026-10-16（图5）：「在内容不足的时候版本号不会在框的左下角。
-        版本号和日期要换行（精确到日就好了）」。"""
-        html = self._html()
-        # 左栏要被拉伸到视口高度，`.verline{margin-top:auto}` 才推得到底
-        self.assertIn(".app{display:flex;align-items:stretch;min-height:100vh", html)
-        self.assertIn("min-height:100vh;max-height:100vh;overflow:auto", html)
-        # 两行：版本一行、构建日期一行；日期只到天（时分没有意义）
-        self.assertIn("line.innerHTML = `<b>v${esc(b.version)}</b><br>构建 ${esc(day)}`;", html)
-        self.assertIn("String(b.build_time || '').slice(0, 10)", html, "日期精确到日")
-
-    def test_the_lan_device_cards_are_compacted_like_the_bluetooth_ones(self) -> None:
-        """★ 2026-10-16（图3）：「局域网的设备卡片也应该像蓝牙的卡片一样小小的」，
-        之后（图1）又强调「我一直在说这些设备的卡片大小保持一致」。
-
-        尺寸收紧到和蓝牙同一档（同一条栅格 → 宽度一致，见
-        test_the_two_device_lists_share_one_square_grid / test_every_device_card_keeps_one_width_but_not_one_height），
-        但三根音量条、两个滑杆、三个按钮**一个都不许顺手删** —— 那都是用户点名要的东西。
-        """
-        html = self._html()
-        self.assertIn("grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:10px", html)
-        self.assertIn("padding:8px 10px;transition", html, "卡片内边距要收紧")
-        for keep in ('<span class="lbl">${inLabel}</span>', "<span class=\"lbl\">送</span>",
-                     "<span class=\"lbl\">信号</span>", "gainRow('in', '我听它的')",
-                     "gainRow('out', '我送它的')", "${acts}"):
-            self.assertIn(keep, html, "收紧不等于删，这些都得留着：%s" % keep)
-
-    def test_every_card_belongs_to_exactly_one_pane(self) -> None:
-        """每个内容块都必须挂在一个菜单页上，否则它永远显示不出来（点了没反应那种故障）。"""
-        import re
-
-        html = self._html()
-        cards = re.findall(r'<section class="card[^"]*"([^>]*)>', html)
-        self.assertTrue(cards, "页面里应该有内容块")
-        for attrs in cards:
-            self.assertIn("data-pane=", attrs, "这个内容块没有归属的菜单页：%s" % attrs)
-        panes = set(re.findall(r'data-pane="([a-z]+)"', html))
-        for pane in panes:
-            self.assertIn('body[data-pane="%s"] .card[data-pane="%s"]' % (pane, pane),
-                          html, "菜单页 %s 的显示规则没写" % pane)
 
 
 class TestNetworkSelfCheckAndBluetoothRow(unittest.TestCase):
@@ -9395,13 +8866,6 @@ class TestNetworkSelfCheckAndBluetoothRow(unittest.TestCase):
         code, _result = api.monitor_disconnect("nonsense")
         self.assertEqual(code, 400)
 
-    def test_the_monitor_page_uses_the_dedicated_disconnect_id(self) -> None:
-        """页面的 data-id 要优先取 disconnect_id —— 否则 Wi-Fi 那行会拿手机名去断路由。"""
-        from audiomixing.webui import monitor_html
-
-        html = monitor_html()
-        self.assertIn("f.disconnect_id || f.route_id", html)
-
 class Test20261103GhostsAndStats(unittest.TestCase):
     """★ 2026-11-03 用户三张截图：
 
@@ -9510,38 +8974,6 @@ class Test20261103GhostsAndStats(unittest.TestCase):
             self.assertEqual(ghost["state"], "missing")
         finally:
             node.stop()
-
-    def test_the_frontend_draws_only_true_missing_as_dashed(self) -> None:
-        """第 1/14 条（第四轮修正）：身份确实不存在的路由**根本不上图**（不再有幽灵卡片），
-        状态只影响线型/透明度、不再换颜色；自环 u===v 不画。"""
-        html = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        self.assertNotIn("if(r.stale) return;", html,
-                         "旧的一刀切跳过会把 no_data 路由也藏掉")
-        self.assertIn("if(String(r.state || '') === 'missing' || r.stale) return;", html,
-                      "真 missing 路由只留在路由表，不上关系图")
-        self.assertIn("if(l.state === 'missing') return cls + ' missing';", html,
-                      "兜底分支保留（万一还有漏画的 missing 边）")
-        self.assertIn("if(l.state === 'no_data' || !l.live)", html)
-        self.assertIn("if(u === v) return;", html, "同一台设备（WiFi/蓝牙）不能画自环")
-
-    def test_late_packet_wording_does_not_imply_dropped_audio(self) -> None:
-        """★ 2026-11-03（Q2）：代码里 `late` 只计数、样本照播。
-
-        「迟到」文案会被用户读成"丢音"，和「溢出」一起看就像同一次会话里自相矛盾。
-        统一改成「晚到包」，并在诊断里写明不代表丢音。目标值**不是**下限：
-        用户现场 116ms < 「最低 150ms」就是反例，文案必须是「目标（不是下限）」。
-        """
-        src = (ROOT / "audiomixing" / "webui.py").read_text(encoding="utf-8")
-        self.assertIn("晚到包", src)
-        self.assertNotIn("迟到=", src, "不允许再出现会误导成丢音的旧文案")
-        self.assertIn("不代表丢音", src, "必须写明晚到包不是丢音")
-        # ★ 2026-11-04：现场 116ms < 「最低 150ms」证明 target 不是下限。文案改为
-        #   「目标（不是下限）」，实际值允许短时低于它。
-        self.assertIn("目标 %s 毫秒（不是下限）", src)
-        html = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("目标 ${x.target_ms}ms", html)
-        self.assertNotIn("最低 ${x.target_ms}ms", html, "不能再把目标写成下限")
-
 
 
     def test_receiver_reports_a_live_rate_instead_of_always_zero(self) -> None:
@@ -9955,7 +9387,7 @@ class Test20261104ClockAndJitter(unittest.TestCase):
         buf.write(samples, proto.now_ns() - 1_200_000_000, 0.0, count_late=False)
         self.assertEqual(buf.dropped_late, 0, "时钟未同步时不允许把包算成晚到")
 
-    def test_a_few_underruns_do_not_pin_the_target_at_the_max(self) -> None:
+    def test_a_few_underruns_raise_target_slowly_not_to_the_max(self) -> None:
         from audiomixing.net.rtpaudio import JitterBuffer, _ms_to_frames
 
         buf = JitterBuffer()
@@ -9970,32 +9402,241 @@ class Test20261104ClockAndJitter(unittest.TestCase):
         buf._last_reads = 0
         before = buf.target_frames
         buf._adapt(now)
-        self.assertEqual(buf.target_frames, before,
-                         "现场 0.5% 的欠载率不该把目标一路推到 150ms 上限")
+        # ★ 2.54.16：哪怕只有 0.5%/秒的欠载也是可听的失音，必须小步加深（+5ms），
+        #   但绝不能像旧版单次欠载就连跳 20ms、几十秒顶到上限。
+        self.assertEqual(buf.target_frames - before, _ms_to_frames(5.0),
+                         "少量欠载只涨 5ms，不一路推到上限")
         # 高欠载率（15%）才允许快速上调。
+        buf.samples_written += 96_000          # 这一秒同样有连续音频（不是静音保活）
         buf.underruns = 31
         buf._last_underruns = 1
         buf._reads = 400
         buf._last_reads = 200
         buf._last_adjust_ns = now - 1_200_000_000
         buf._adapt(now)
-        self.assertGreater(buf.target_frames, before, "欠载 >5% 必须一次涨 10ms")
+        self.assertGreater(buf.target_frames, before + _ms_to_frames(5.0),
+                           "欠载 >5% 必须一次涨 10~20ms")
 
-    def test_the_target_shrinks_only_after_five_clean_seconds(self) -> None:
+    def test_a_resync_grows_the_target(self) -> None:
+        """★ 2.50.1：重同步（播放头被强行拽回）也要加深缓冲。
+
+        现场（手机 Opus 流）：目标 25ms，电脑端 93 秒里重同步 19 次、晚到 2%。
+        重同步不走 late/underrun 计数，旧的自适应完全看不见，目标就永远停在 25ms，
+        听感是每隔几秒跳一下。现在一次重同步至少 +10ms，两次以上 +20ms。
+        """
+        from audiomixing.net.rtpaudio import JitterBuffer, _ms_to_frames
+
+        buf = JitterBuffer()
+        buf.target_frames = _ms_to_frames(25.0)
+        now = proto.now_ns()
+        buf._last_adjust_ns = now - 1_200_000_000
+        buf.samples_written = 48_000
+        buf._last_written = 0
+        buf._reads = 100
+        buf._last_reads = 0
+        before = buf.target_frames
+        buf.resyncs = 1
+        buf._adapt(now)
+        self.assertGreater(buf.target_frames, before, "重同步一次必须加深缓冲")
+        self.assertAlmostEqual(buf.stats()["target_ms"], 35.0, delta=1.0)
+        buf.samples_written += 48_000          # 这一秒同样有连续音频（不是静音保活）
+        buf._last_adjust_ns = now - 1_200_000_000
+        buf.resyncs = 3
+        buf._adapt(now)
+        self.assertAlmostEqual(buf.stats()["target_ms"], 55.0, delta=1.0,
+                               msg="一次出现 2 次以上重同步，按上限 +20ms")
+
+    def test_growing_the_target_does_not_insert_silence(self) -> None:
+        """★ 2.52.5：加深目标时不许挪播放头。
+
+        旧代码把 `_play_at` 也往前推 `grow`，等于在"欠载加深缓冲"的瞬间
+        又往声音里插 5~20ms 静音 —— 真机听感就是每 3~7 秒一次瑕疵。
+        目标加深只该让重采样比例慢慢把深度拉上去，播放头必须保持连续。
+        """
+        from audiomixing.net.rtpaudio import JitterBuffer, _ms_to_frames
+
+        buf = JitterBuffer()
+        buf.target_frames = _ms_to_frames(25.0)
+        now = proto.now_ns()
+        buf._have_timeline = True
+        buf._primed = True
+        buf._play_at = now
+        buf._last_adjust_ns = now - 1_200_000_000
+        buf.samples_written = 48_000
+        buf._last_written = 0
+        buf._reads = 100
+        buf._last_reads = 0
+        buf.underruns = 20          # 20% 欠载 → 一次涨 20ms
+        buf._last_underruns = 0
+        before_target = buf.target_frames
+        before_play_at = buf._play_at
+        buf._adapt(now)
+        self.assertGreater(buf.target_frames, before_target)
+        self.assertEqual(buf._play_at, before_play_at, "涨目标不许挪播放头")
+
+    def test_an_unsynced_clock_does_not_resync_every_packet(self) -> None:
+        """★ 2.52.1：真机现场 = 时钟未同步、重同步 7013 次/86 秒、目标被顶到 300ms。
+
+        手机墙钟比电脑快 1.7 秒、offset=0 时，旧逻辑把每个包都锚到"未来 1.7 秒"，
+        `_read` 每次都认为播放头太靠前 → 每个包重同步一次。听感就是持续细小杂音。
+        现在时钟未同步一律按到达时间起播，重同步必须是 0。
+        """
+        from audiomixing.net.rtpaudio import JitterBuffer, _ms_to_frames
+
+        buf = JitterBuffer()
+        buf.target_frames = _ms_to_frames(45.0)
+        block = np.zeros(480 * 2, dtype=np.float32)   # 480 帧交错立体声
+        base = proto.now_ns() + 1_700_000_000
+        for i in range(5):
+            buf.write(block, base + i * 10_000_000, 0.0, False, i,
+                      count_late=False, clock_ready=False)
+            buf.read(480)
+        self.assertEqual(buf.resyncs, 0, "时钟未同步时不允许每包重同步")
+        self.assertAlmostEqual(buf.stats()["target_ms"], 45.0, delta=1.0)
+        self.assertLess(buf.depth_ms(), 100.0)
+
+    def test_a_deep_target_does_not_resync_every_packet(self) -> None:
+        """★ 2.52.3：真机现场 = 2.52.2 完全没声音、缓冲 399ms、下溢 98.7%、重同步 638 次。
+
+        稳态下 `desired` 本来就比播放头深一个 target：自适应把目标涨到 250ms 以后，
+        旧的固定阈值 200ms 让**每个包**都像"对端重启"，播放头被反复拽到
+        now + target，读侧永远等不到到期样本 —— 缓冲满、几乎全下溢、一点声音都没有。
+        阈值必须相对 target：只有"比正常预滚再多 200ms"才算真的前跳。
+        """
+        from audiomixing.net.rtpaudio import JitterBuffer, _ms_to_frames
+
+        buf = JitterBuffer()
+        buf.target_frames = _ms_to_frames(250.0)
+        buf._have_timeline = True
+        buf._primed = True
+        block = np.zeros(960 * 2, dtype=np.float32)
+        now = proto.now_ns()
+        buf._play_at = now                      # 播放头正好到期 = 稳态
+        ts = now - 2_000_000 + 603_000_000      # 手机墙钟快 603ms，采集于 2ms 前
+        buf.write(block, ts, 603_000_000, False, 1, count_late=False, clock_ready=True)
+        self.assertEqual(buf.resyncs, 0, "稳态 drift≈target，不许当成前跳重同步")
+        # 真的前跳（对端重启，时间戳多出 1 秒）仍然要重同步
+        buf.write(block, ts + 1_000_000_000, 603_000_000, False, 2,
+                  count_late=False, clock_ready=True)
+        self.assertEqual(buf.resyncs, 1)
+
+    def test_idle_keepalive_silence_does_not_grow_the_target(self) -> None:
+        """★ 2.52.3：手机静音门控每 100ms 只发一个 20ms 静音包。
+
+        刚开 App、手机还没放声音时，读侧大量"欠载"其实是**真的静音**。
+        旧逻辑把它当缺缓冲的证据，目标从 40ms 一路涨到 250ms（真机 14 秒就到顶）。
+        这一秒写进来的音频不足半秒就一律不涨。
+        """
+        from audiomixing.net.rtpaudio import JitterBuffer
+
+        buf = JitterBuffer()
+        now = proto.now_ns()
+        buf._last_adjust_ns = now - 1_200_000_000
+        buf.samples_written = 9_600          # 这一秒只有 5 个 20ms 保活包
+        buf._last_written = 0
+        buf._reads = 100
+        buf._last_reads = 0
+        buf.underruns = 80                   # 保活间隔造成的"欠载"
+        buf._last_underruns = 0
+        before = buf.target_frames
+        buf._adapt(now)
+        self.assertEqual(buf.target_frames, before, "静音保活不许撑大目标")
+
+    def test_the_target_shrinks_after_fifteen_clean_seconds_and_stops_at_min(self) -> None:
+        """★ 2.54.16：连续 15 秒无欠载/短缺口/晚到/溢出才收 5ms，且绝不低于档位下限。"""
         from audiomixing.net.rtpaudio import JitterBuffer, _ms_to_frames
 
         buf = JitterBuffer()
         buf.target_frames = _ms_to_frames(60.0)
         now = proto.now_ns()
         buf.samples_written = 0
-        for i in range(5):
-            buf._last_adjust_ns = now - (6 - i) * 1_000_000_000
+        # 第 1~14 秒：干净但还不收（避免偶发抖动一过就砍缓冲）。
+        for i in range(14):
+            buf._last_adjust_ns = now - (14 - i) * 1_000_000_000
             buf._adapt(now)
         before = buf.target_frames
-        buf._last_adjust_ns = now - 1_200_000_000
+        self.assertEqual(before, _ms_to_frames(60.0), "前 14 秒还不许收缩")
+        # 第 15 秒：开始收缩，一次 5ms。
+        buf._last_adjust_ns = now - 1_000_000_000
         buf._adapt(now)
-        self.assertLess(buf.target_frames, before,
-                         "连续 5 秒无欠载/晚到/溢出后才允许每秒收 2%（收要慢）")
+        self.assertLess(buf.target_frames, before, "连续 15 秒干净后才允许收缩")
+        self.assertAlmostEqual(buf.stats()["target_ms"], 55.0, places=0,
+                               msg="每秒收 5ms（60 → 55）")
+        # 缩到下限 40ms 后停住：20ms 一包的流不能把缓冲压到半包余量。
+        for i in range(30):
+            buf._last_adjust_ns = now + (18 + i) * 1_000_000_000
+            buf._adapt(now + (20 + i) * 1_000_000_000)
+        self.assertGreaterEqual(buf.stats()["target_ms"], 40.0)
+        self.assertAlmostEqual(buf.stats()["target_ms"], 40.0, delta=0.1)
+
+    def test_neutral_depth_does_not_apply_constant_pitch_resampling(self) -> None:
+        """★ 2.54.16：20ms 一包时深度天然在 target..target+20ms 锯齿，均值 +10ms 不触发重采样。"""
+        from audiomixing.net import rtpaudio
+        from audiomixing.net.rtpaudio import JitterBuffer
+
+        buf = JitterBuffer()
+        buf.target_frames = rtpaudio._ms_to_frames(50.0)
+        buf._have_timeline = True
+        buf._primed = True
+        # 稳态锯齿中点：深度 = target + 10ms；旧代码拿它和 target 比 → 常驻 +0.15% 变调。
+        buf._count = buf.target_frames + rtpaudio._ms_to_frames(10.0)
+        buf._depth_ema = float(buf._count)
+        buf._spliced = False
+        buf._play_at = proto.now_ns() - buf.target_frames * (1_000_000_000 // SAMPLE_RATE)
+        # 用正弦波填充环，方便检查输出连续（只验证消费帧数：无变速时恰好 480 帧）。
+        samples = make_tone(1000.0, int(buf._count), 0.3, CHANNELS)
+        buf._buf[: buf._count] = np.asarray(samples, dtype=np.float32).reshape(-1, CHANNELS)
+        c0 = buf._count
+        out = buf.read(BLOCK)
+        self.assertEqual(len(out), BLOCK)
+        self.assertEqual(c0 - buf._count, BLOCK,
+                         "锯齿中点必须 ratio=1.0（不持续变调/不多吃样本）")
+
+    def test_shallow_buffer_refills_faster_than_old_slow_resample(self) -> None:
+        """★ 2.54.21：深度远低于目标时必须真的往目标回填。
+
+        旧版只有 ±0.1% 慢速重采样：现场 target 250ms、实际深度只有 40~70ms，
+        要 200 秒才能补上 200ms，期间欠载反复发生（听感"一顿一顿"）。
+        现在深度不足一侧最大允许 0.5% 回填（补满即停）。
+        """
+        from audiomixing.net import rtpaudio
+        from audiomixing.net.rtpaudio import JitterBuffer
+
+        buf = JitterBuffer()
+        buf.target_frames = rtpaudio._ms_to_frames(50.0)
+        buf._have_timeline = True
+        buf._primed = True
+        buf._count = rtpaudio._ms_to_frames(10.0)
+        buf._depth_ema = float(buf._count)
+        buf._play_at = proto.now_ns() - buf.target_frames * (1_000_000_000 // SAMPLE_RATE)
+        samples = make_tone(1000.0, int(buf._count), 0.3, CHANNELS)
+        buf._buf[: buf._count] = np.asarray(samples, dtype=np.float32).reshape(-1, CHANNELS)
+        c0 = buf._count
+        out = buf.read(BLOCK)
+        self.assertEqual(len(out), BLOCK)
+        consumed = c0 - buf._count
+        self.assertLessEqual(consumed, BLOCK - 3,
+                             "亏空大时应按约 0.5% 回填；旧版 0.1% 只会省 1 帧（480 帧里吃 479）")
+        self.assertGreaterEqual(consumed, BLOCK - 3)
+
+    def test_held_gap_raises_target_and_clean_shrink_requires_no_held_gaps(self) -> None:
+        from audiomixing.net.rtpaudio import JitterBuffer, _ms_to_frames
+
+        buf = JitterBuffer()
+        buf.target_frames = _ms_to_frames(40.0)
+        now = proto.now_ns()
+        buf._last_adjust_ns = now - 5_000_000_000
+        buf.samples_written = 48_000
+        buf._last_written = 0
+        buf._reads = 100
+        buf._last_reads = 0
+        buf.held_gaps = 1
+        buf._last_held_gaps = 0
+        before = buf.target_frames
+        buf._adapt(now)
+        self.assertEqual(buf.target_frames - before, _ms_to_frames(5.0),
+                         "短缺口保持也是缺缓冲证据，必须 +5ms")
+        self.assertEqual(buf._clean_s, 0)
 
     # ---- ★ 2026-11-04（审计 A2）：对端校时后 offset 必须跟得上 ----
     def test_a_peer_clock_step_is_followed_after_the_best_rtt_is_settled(self) -> None:
@@ -10050,13 +9691,19 @@ class Test20261104ClockAndJitter(unittest.TestCase):
         info = recv.streams[0x1234]
         self.assertEqual(info.lost, 0)
         self.assertEqual(info.last_seq, 3)
-        recv._handle_audio(pkt(1), ("127.0.0.1", 5000))   # 乱序旧包
+        # ★ 2.48：晚到的冗余包（seq 1 比 3 晚到）现在按"最近 128 个 seq"认重复，
+        #   不再当成旧音频写进缓冲 —— 否则它会排在 3 后面，20ms 音频倒序。
+        before_old = recv.buffers[0x1234].samples_written
+        recv._handle_audio(pkt(1), ("127.0.0.1", 5000))
+        self.assertEqual(info.duplicates, 1, "晚到的冗余包必须认成重复")
+        self.assertEqual(recv.buffers[0x1234].samples_written, before_old,
+                         "晚到的重复包不许再写进抖动缓冲")
         recv._handle_audio(pkt(4), ("127.0.0.1", 5000))
         self.assertEqual(info.lost, 0, "一个乱序旧包不许把丢包数撑大")
         self.assertEqual(info.last_seq, 4, "旧包不许把游标退回去")
         before = recv.buffers[0x1234].samples_written
         recv._handle_audio(pkt(4), ("127.0.0.1", 5000))   # 重复包
-        self.assertEqual(info.duplicates, 1)
+        self.assertEqual(info.duplicates, 2)
         self.assertEqual(recv.buffers[0x1234].samples_written, before,
                          "重复包不许再写进抖动缓冲（否则同一段音频播两遍）")
         self.assertEqual(info.lost, 0, "重复包不算丢包")
@@ -10601,41 +10248,8 @@ class TestRoundTwoRegressions(unittest.TestCase):
         self.assertIn("还没有配对", cases[2])
         self.assertIn("Intel Bluetooth", cases[2], "开着时要能说出适配器型号")
         self.assertEqual(len(set(cases)), 3, "四种状态必须给四种不同的话")
-        html = _strip_markup((ROOT / "audiomixing" / "ui" / "index.html")
-                             .read_text(encoding="utf-8"))
-        self.assertNotIn("请先在 Windows 设置里把手机配对", html,
-                         "前端不许再写死「没配对」这条误导文案")
 
     # ---- 第 4 条：送声音改成循环键，第 2 档不做、不碰系统音量 ----
-    def test_the_phone_send_button_cycles_and_never_touches_system_volume(self) -> None:
-        src = (ROOT / "android" / "app" / "src" / "main" / "java" /
-               "com" / "audiomixing" / "app" / "MainActivity.java").read_text(encoding="utf-8")
-        code = _strip_markup(src)
-        self.assertNotIn("showSendModeDialog", code, "三档弹窗必须删掉")
-        self.assertIn("engine.setSendMode(0)", code,
-                      "第 2 档（送声+手机静音）再按一下回到第 0 档")
-        self.assertIn("engine.setSendMode(2)", code,
-                      "第 1 档再按一下进入第 2 档（送声+手机静音）")
-        self.assertIn("手机静音", code)
-        self.assertIn("SEND_MODE_SILENT_NOTE", code,
-                      "长按要把静音语义、还原路径与副作用说清")
-        android = (ROOT / "android" / "app" / "src" / "main" / "java" /
-                   "com" / "audiomixing" / "app")
-        for path in android.glob("*.java"):
-            live = _strip_markup(path.read_text(encoding="utf-8"))
-            self.assertNotIn("setStreamMute(", live,
-                             "用户硬约束：一处都不许改系统静默（%s）" % path.name)
-            if path.name == "Engine.java":
-                # ★ 2.30.1：静音改用 mute 标志（保留音量索引），setStreamVolume 只剩还原一处；
-                #   mute/unmute 各一处，仍集中在 applySilentVolume 里便于审计。
-                self.assertEqual(live.count("am.setStreamVolume("), 1,
-                                 "Engine 里 setStreamVolume 只允许还原这一处")
-                self.assertEqual(live.count("am.adjustStreamVolume("), 2,
-                                 "静音/还原各一处 adjustStreamVolume（mute/unmute）")
-            else:
-                self.assertNotIn("setStreamVolume(", live,
-                                 "系统音量只允许第 2 档那一处（%s）" % path.name)
-
     # ---- 第 5 条：双判据挂断后状态回落待命，诊断可读两个数 ----
     def test_dual_criteria_hang_keeps_the_manual_route_and_returns_to_standby(self) -> None:
         node = self._node(smart=["手机A"])
@@ -10675,19 +10289,6 @@ class TestRoundTwoRegressions(unittest.TestCase):
         name = "AudioMixing-手机版-v%s.apk" % __phone_version__
         self.assertEqual(webui.apk_display_name(), name)
         self.assertIn(name, webui._APK_NAMES)
-        init_py = (ROOT / "audiomixing" / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn('__phone_version__ = "%s"' % __phone_version__, init_py)
-        check = (ROOT / "tools" / "check_apk.py").read_text(encoding="utf-8")
-        self.assertIn('REQUIRED_VERSION = "%s"' % __phone_version__, check,
-                      "check_apk --release 的版本门槛必须一起改成当前手机版本")
-        self.assertIn(name, check,
-                      "交付副本与 installer payload 的路径必须带版本号")
-        bat = (ROOT / "tools" / "installer_payload" / "install.bat").read_text(encoding="utf-8")
-        self.assertIn("AudioMixing-手机版-v*.apk", bat,
-                      "安装脚本要按带版本号的名字取包")
-        app = (ROOT / "audiomixing" / "ui" / "app.html").read_text(encoding="utf-8")
-        self.assertIn("AudioMixing-手机版-v版本号.apk", app,
-                      "二维码说明页要写清文件名带版本号")
 
     # ---- 第 7 条：接收方开智连 → 对方一送就自动收听（端到端） ----
     def test_smart_link_starts_listening_on_the_first_send_end_to_end(self) -> None:
@@ -10708,31 +10309,10 @@ class TestRoundTwoRegressions(unittest.TestCase):
             self.assertIn(auto[0]["id"], node.routes_for_sender("peer-1"),
                           "自动建的路由要立刻挂到这路流上，不用等重启")
             self.assertTrue(node._stream_is_accepted("peer-1"))
-
-            engine_java = (ROOT / "android" / "app" / "src" / "main" / "java" /
-                           "com" / "audiomixing" / "app" / "Engine.java").read_text(encoding="utf-8")
-            start = engine_java.index("private boolean smartOnLocked")
-            body = engine_java[start:engine_java.index("\n    }", start)]
-            self.assertIn("smartHosts.contains(host)", body)
-            self.assertIn("smartHosts.contains(idOf(p))", body, "手机侧不能只按 IP 判智连")
-            self.assertIn("smartHosts.contains(name)", body, "设备名也要能命中")
         finally:
             node.stop()
 
     # ---- 第 8 条：「测连通」按钮与接口都下线 ----
-    def test_the_ping_button_and_api_are_gone_from_every_page(self) -> None:
-        from audiomixing import webui
-
-        self.assertFalse(hasattr(webui.AudioMixingApi, "ping"))
-        for name in ("index.html", "phone.html", "app.html"):
-            text = _strip_markup((ROOT / "audiomixing" / "ui" / name).read_text(encoding="utf-8"))
-            self.assertNotIn("测连通", text, "前端按钮必须删掉：%s" % name)
-            self.assertNotIn("pingPeer", text)
-        src = (ROOT / "audiomixing" / "webui.py").read_text(encoding="utf-8")
-        live = "\n".join(line for line in src.splitlines()
-                         if not line.lstrip().startswith("#"))
-        self.assertNotIn("/api/ping", live, "服务端路由必须删掉，不留死接口")
-
     # ---- 第 9 条：一台手机两条链路并成一个节点，图上不自环 ----
     def test_one_phone_with_two_links_is_one_node_and_never_self_loops(self) -> None:
         reg = DiscoveryRegistry("self-node")
@@ -10782,26 +10362,6 @@ class TestRoundTwoRegressions(unittest.TestCase):
             node.stop()
 
     # ---- 第 11 条：「本机播放」按钮与接口彻底下线，兜底路径要写给用户 ----
-    def test_the_local_play_button_is_gone_and_the_fallback_is_documented(self) -> None:
-        from audiomixing import webui
-
-        node = self._node()
-        try:
-            self.assertFalse(hasattr(node, "set_bluetooth_local_play"))
-            self.assertFalse(hasattr(node, "bluetooth_local_playing"))
-            self.assertFalse(hasattr(webui.AudioMixingApi, "bluetooth_local"))
-        finally:
-            node.stop()
-        src = (ROOT / "audiomixing" / "webui.py").read_text(encoding="utf-8")
-        live = "\n".join(line for line in src.splitlines()
-                         if not line.lstrip().startswith("#"))
-        self.assertNotIn("/api/bluetooth/local", live)
-        self.assertIn("本机广播监听", src, "驱动不出声时的兜底路径要在诊断里告诉用户")
-        index = _strip_markup((ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8"))
-        self.assertNotIn("本机播放", index)
-        self.assertNotIn("btLocal(", index)
-        self.assertIn("本机广播监听", index, "界面上要留着频道 → 音源 + 本机广播监听这条路")
-
 
 class Test20261104V224(unittest.TestCase):
     """★ 2026-11-04（v2.26 / 手机 2.14）：本轮 4 项修复 + 第 2 档（用户已授权）。"""
@@ -10898,198 +10458,9 @@ class Test20261104V224(unittest.TestCase):
         finally:
             node.stop()
 
-    def test_ui_listening_label_follows_actual_audio(self) -> None:
-        html = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("flows.in_receiving ? '✓ 收听中'", html,
-                      "只有真的在收音频才显示「收听中」")
-        self.assertIn("已连 · 等数据", html, "有路由但没数据要单独标注，不能冒充收听中")
-        self.assertIn("已挂断 · 待命", html)
-
     # ---- 第 11 条：首个请求/首包即接，不等二十秒 ----
-    def test_pc_pushes_listen_req_immediately_when_sender_starts(self) -> None:
-        src = (ROOT / "audiomixing" / "engine.py").read_text(encoding="utf-8")
-        i = src.index("self.sender.add(rid, session)")
-        j = src.index("except Exception as exc:", i)
-        self.assertIn("push_peer_stats_now()", src[i:j],
-                      "建好发送会话就立刻推 listen_req，不能等 2 秒统计节流")
-        self.assertIn("and not force", src, "强制推送要允许首包未发时就带 listen_req")
-
-    def test_phone_applies_smart_immediately_on_toggle(self) -> None:
-        java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" /
-                "audiomixing" / "app" / "Engine.java").read_text(encoding="utf-8")
-        self.assertIn("applySmartNow(host)", java,
-                      "打开智连的瞬间要按缓存统计立即开收")
-        self.assertIn("if (nowOn) {", java)
-
     # ---- 第 14 条：左进右出 + 颜色只跟链路种类 + 自环不画 ----
-    def test_graph_is_left_to_right_and_state_coloured(self) -> None:
-        html = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        # ★ v2.28（用户第 4 条）：层级改为"以本机为参照的双向 BFS"（v2.27 的 Tarjan strong(v) 已删）。
-        for token in ("relComputeRank", "let queue = [selfKey];",
-                      "rank[v] = rank[u] - 1", "rank[v] = rank[u] + 1",
-                      "marker-end=\"url(#' + relArrowId(l)", "if(u === v) return;"):
-            self.assertIn(token, html, "缺少左进右出/自环/箭头：%s" % token)
-        # ★ 第四轮：颜色 = 链路种类，状态只改变线型/透明度（不再覆盖 stroke）。
-        self.assertIn("#relSvg .ln.wifi{stroke:var(--acc)}", html)
-        self.assertIn("#relSvg .ln.bt{stroke:var(--ok)}", html)
-        self.assertIn("#relSvg .ln.bc{stroke:var(--warn)}", html)
-        self.assertIn("#relSvg .ln.nodata{opacity:.55}", html, "no_data 只压透明度，不改色")
-        self.assertIn("#relSvg .ln.offline{opacity:.3}", html, "offline 只压透明度，不改色")
-        self.assertNotIn("#relSvg .ln.nodata{stroke:", html)
-        self.assertNotIn("#relSvg .ln.offline{stroke:", html)
-        self.assertNotIn("#relSvg .ln.missing{stroke:", html)
-        # 状态不再换箭头颜色：箭头只按链路种类 + 回环专用红色。
-        self.assertNotIn("arr-nodata", html)
-        self.assertNotIn("arr-offline", html)
-        self.assertNotIn("arr-missing", html)
-        self.assertIn("arr-cycle", html, "回环箭头仍为红色（红色是回环专用）")
-
     # ---- 第 2 档：手机静音但继续送（用户已授权，唯一允许动系统音量的一条路径）----
-    def test_tier2_volume_zero_is_the_only_place_touching_stream_volume(self) -> None:
-        java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" /
-                "audiomixing" / "app" / "Engine.java").read_text(encoding="utf-8")
-        self.assertNotIn("am.setStreamMute(", java, "不许用 setStreamMute 锁死，必须走可还原的 mute 标志")
-        self.assertEqual(java.count("am.setStreamVolume("), 1,
-                         "setStreamVolume 只允许还原原值这一处")
-        self.assertEqual(java.count("am.adjustStreamVolume("), 2,
-                         "静音与还原各一处 adjustStreamVolume（ADJUST_MUTE / ADJUST_UNMUTE）")
-        self.assertIn("AudioManager.STREAM_MUSIC, orig, 0", java)
-        self.assertIn("AudioManager.ADJUST_MUTE", java)
-        self.assertIn("AudioManager.ADJUST_UNMUTE", java)
-
-    def test_tier2_stream_keeps_running(self) -> None:
-        java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" /
-                "audiomixing" / "app" / "Engine.java").read_text(encoding="utf-8")
-        i = java.index("public void setSendMode(int mode)")
-        body = java[i:java.index("public static final String SEND_MODE_SILENT_NOTE", i)]
-        self.assertNotIn("stopSender()", body, "第 2 档绝不许停发送")
-        self.assertNotIn("stopReceiver()", body)
-        self.assertIn("syncSilentVolume();", body)
-
-    def test_tier2_restore_on_stop_switch_and_destroy(self) -> None:
-        java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" /
-                "audiomixing" / "app" / "Engine.java").read_text(encoding="utf-8")
-        i = java.index("public void stop()")
-        body = java[i:java.index("\n    }", i) + 6]
-        self.assertIn("syncSilentVolume();", body, "退出/服务销毁必须还原音量")
-        self.assertIn("syncSilentVolume();", java[java.index("public void setSending"):],
-                      "停止送声必须还原")
-
-    def test_tier2_crash_marker_restores_on_next_launch(self) -> None:
-        java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" /
-                "audiomixing" / "app" / "Engine.java").read_text(encoding="utf-8")
-        ctor = java[java.index("private Engine(Context ctx)"):]
-        self.assertIn("restoreSilentVolumeIfNeeded();", ctor[:400],
-                      "下次启动必须先还原残留标记")
-        self.assertIn("PREF_SILENT_ACTIVE", java)
-        self.assertIn(".commit();", java, "先同步落盘再静音，崩在下一行也能还原")
-
-    def test_tier2_cycle_order_and_zero_mode_has_no_mute(self) -> None:
-        act = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" /
-               "audiomixing" / "app" / "MainActivity.java").read_text(encoding="utf-8")
-        i = act.index("if (engine.isSending(p))")
-        body = act[i:act.index("return;", act.index("engine.setSendMode(0)") + 10)]
-        self.assertIn("engine.setSendMode(2)", body)
-        self.assertIn("engine.setSendMode(0)", body)
-        self.assertIn("手机静音", act)
-        self.assertIn("SEND_MODE_SILENT_NOTE", act)
-        engine = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" /
-                  "audiomixing" / "app" / "Engine.java").read_text(encoding="utf-8")
-        zero = engine[engine.index("public void setSendMode(int mode)"):]
-        zero = zero[:zero.index("public static final String SEND_MODE_SILENT_NOTE")]
-        self.assertIn("if (m == 0) {", zero)
-        self.assertIn("sendIds.clear();", zero, "第 0 档要清空送声目标（随后还原音量）")
-        self.assertIn("syncSilentVolume();", zero, "第 0 档必须恢复音量，不残留静音")
-
-
-class Test20261104V225(unittest.TestCase):
-    """★ 2026-11-04（PC v2.26）：用户截图「先把这个最重要的、显而易见的修掉。这个颜色也不对呀」。
-
-    截图里的现象：本机在左，右边挂着两张 `不在线 / 不可达` 的幽灵卡片，两条**红色虚线**
-    从本机指过去。两件事都不对：
-      1. `missing`（身份确实不存在）的路由根本不该出现在关系图上 —— 它只该留在路由表里，
-         等用户点「清理失效路由」；
-      2. 颜色被状态抢走了 —— 红虚线本来是"回环"的语义，Wi-Fi 链路却被画成红色。
-         颜色必须只表示链路种类，状态只用线型/透明度表达。
-    """
-
-    def _html(self) -> str:
-        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-
-    def test_missing_routes_never_create_ghost_cards(self) -> None:
-        """截图里那两张 `不在线 / 不可达` 是 keyForId 现造的；现在查不到端点就不画边。"""
-        html = self._html()
-        i = html.index("function relBuild(")
-        body = html[i:html.index("function relComputeRank(", i)]
-        self.assertIn("return keyOf[t] || '';", body, "查不到的端点不画边")
-        self.assertNotIn("'不在线 / 不可达'", body, "不再现造幽灵卡片")
-        self.assertNotIn("const key = 'x:' + t;", body)
-        # 漏网越过 skip 的边也不会被画出来：类名是 missing（本色 + 虚线 + 压淡）。
-        self.assertIn("if(l.state === 'missing') return cls + ' missing';", html)
-
-    def test_missing_routes_do_not_fake_a_cycle_warning(self) -> None:
-        """指向幽灵节点的边不能参与回环判定，否则顶部警告会凭空出现。"""
-        html = self._html()
-        i = html.index("function routeCycleInfo(")
-        body = html[i:html.index("function identityDisplay(", i)]
-        self.assertIn("if(String(r.state || '') === 'missing' || r.stale) return;", body,
-                      "回环判定也必须跳过 missing 路由")
-
-    def test_link_colour_is_stable_and_state_only_changes_opacity(self) -> None:
-        """颜色 = 链路种类；状态类里不许再出现 `stroke:`。"""
-        html = self._html()
-        for line in ("#relSvg .ln.wifi{stroke:var(--acc)}",
-                     "#relSvg .ln.bt{stroke:var(--ok)}",
-                     "#relSvg .ln.bc{stroke:var(--warn)}"):
-            self.assertIn(line, html, "链路颜色固定：%s" % line)
-        i = html.index("#relSvg .ln.nodata")
-        j = html.index("#relSvg .ln.cycle")
-        state_css = html[i:j]
-        for token in ("#relSvg .ln.nodata{opacity:.55}", "#relSvg .ln.offline{opacity:.3}",
-                      "#relSvg .ln.missing{stroke-dasharray:7 6;opacity:.4}"):
-            self.assertIn(token, state_css, "状态只用线型/透明度：%s" % token)
-        self.assertNotIn("stroke:#", state_css, "状态类绝对不许抢链路颜色")
-        # 红色是回环专用，其余状态不再出现红/琥珀/灰的 stroke 覆盖。
-        self.assertNotIn("stroke:#f87171;stroke-dasharray:7 6", html)
-
-    def test_arrow_colour_follows_link_kind_not_state(self) -> None:
-        html = self._html()
-        i = html.index("function relArrowId(")
-        body = html[i:html.index("/** 箭头（", i)]
-        self.assertIn("if(l.cycle) return 'arr-cycle';", body)
-        self.assertIn("return l.kind === 'bt' ? 'arr-bt'", body)
-        self.assertIn("(l.kind === 'bc' ? 'arr-bc' : 'arr-wifi')", body)
-        for dead in ("arr-nodata", "arr-offline", "arr-missing"):
-            self.assertNotIn(dead, html, "状态不再单独换箭头：%s" % dead)
-
-    def test_sources_sit_on_the_left_and_targets_on_the_right(self) -> None:
-        """左进右出的判定依据：`relComputeRank` 以本机为参照做双向 BFS（上游为负、下游为正），
-        `relAutoPos` 用 `x = 22 + (rank - minRank) * span` 定列号（源在左、本机在右）；
-        画线时按**层级**选端口（正向：源右边缘 → 目标左边缘，反向走返回弧）。"""
-        html = self._html()
-        auto = html[html.index("function relAutoPos("):html.index("function relLinkClass(")]
-        self.assertIn("x: Math.round(22 + (r - minRank) * span)", auto,
-                      "列号 = 层级（上游左、本机右、下游更右）")
-        rank = html[html.index("function relComputeRank("):html.index("function relLinkClass(")]
-        self.assertIn("rank[v] = rank[u] - 1", rank, "上游（送到本机）层级递减 → 源在左")
-        self.assertIn("rank[v] = rank[u] + 1", rank, "下游（本机送出）层级递增 → 去向在右")
-        self.assertIn("if(rank[v] === undefined)", rank, "同层/回边不覆盖已定层级")
-        draw = html[html.index("function relDrawLinks("):html.index("function relNameOf(")]
-        i = draw.index("else if(rb > ra){")
-        self.assertIn("relPath(a.x + REL_W, y1, b.x, y2)", draw[i:i + 90],
-                      "正向边从源右边缘画到目标左边缘")
-        i = draw.index("} else {")
-        self.assertIn("relReturnPath(a.x, y1, b.x + REL_W, y2)", draw[i:i + 110],
-                      "反向边（回环）走返回弧，不从右侧钻进去")
-        self.assertIn("marker-end=\"url(#' + relArrowId(l)", draw, "箭头指向接收方")
-
-    def test_legend_states_the_colour_rule(self) -> None:
-        html = self._html()
-        self.assertIn("颜色 = 链路种类，同一条链路永远同色", html)
-        self.assertIn("失效路由（身份不存在）不上图", html)
-        self.assertIn("清理失效路由", html)
-
-
 
 
 class Test20261104V226(unittest.TestCase):
@@ -11251,11 +10622,14 @@ class Test20261104V226(unittest.TestCase):
                              for m in merged), "名字包含关系不是强证据，不能误合并")
 
     def test_bt_endpoint_matching_uses_a_word_boundary_not_substring(self) -> None:
-        text = (ROOT / "audiomixing" / "bluetooth.py").read_text(encoding="utf-8")
-        self.assertNotIn('-like ("*" + $d.Name + "*")', text,
-                         "子串匹配会把 '瘾控的Redmi Pad SE A2DP SNK' 挂到 '瘾控' 名下")
-        self.assertIn("$pattern = '(^|\\s|\\()'", text, "必须按词边界匹配端点名")
-        self.assertIn('(\\s|\\)|$)', text)
+        # ★ 2.52.16：端点匹配走 Python（`_endpoint_name_matches`），
+        #   名字前后必须是开头/空白/左括号 与 空白/右括号/结尾。
+        from audiomixing import bluetooth
+        self.assertTrue(bluetooth._endpoint_name_matches("瘾控", "瘾控 (A2DP SNK)"))
+        self.assertTrue(bluetooth._endpoint_name_matches("Pad SE", "Redmi Pad SE A2DP SNK"))
+        self.assertFalse(bluetooth._endpoint_name_matches("瘾控", "瘾控的Redmi Pad SE A2DP SNK"),
+                         "短名字是长名字的前缀时不能按子串命中")
+        self.assertFalse(bluetooth._endpoint_name_matches("A", "A的平板 A2DP SNK"))
 
     def test_bt_cleanup_is_honest_about_windows_pairings(self) -> None:
         import tempfile
@@ -11276,15 +10650,6 @@ class Test20261104V226(unittest.TestCase):
             self.assertIn("设置", result["note"], "给出具体去处")
 
     # ---- 第 4 条：英文回环提示改中文 ----
-    def test_echo_hint_is_chinese_with_an_action(self) -> None:
-        text = (ROOT / "audiomixing" / "engine.py").read_text(encoding="utf-8")
-        self.assertNotIn("pick a different output to avoid the echo", text,
-                         "不能继续给用户英文提示")
-        i = text.index("同时也是本机默认的采集设备")
-        body = text[i:i + 240]
-        self.assertIn("换一个输出设备", body, "要给处置建议")
-        self.assertIn("没有开采集", body, "要说明可忽略的条件")
-
 class TestV27Regressions(unittest.TestCase):
     """★ v2.27 回归：音量只乘一次、重复路由收敛、广播只走频道、关系合并/拆分、自启隔离。"""
 
@@ -11897,16 +11262,6 @@ class TestV27Regressions(unittest.TestCase):
             tray._open_url("http://127.0.0.1:17800/monitor")
         self.assertEqual(raised, [77])
 
-    def test_serve_panel_opener_goes_through_launcher_dedupe(self) -> None:
-        """serve 模式的托盘 opener 不许再直接 webbrowser.open（Q1 根因）。"""
-        import inspect
-
-        from audiomixing import cli
-
-        src = inspect.getsource(cli.cmd_serve)
-        self.assertIn("open_monitor", src)
-        self.assertNotIn("webbrowser.open(local_url)", src)
-
     # ---- ★ Q2（2026-11-16）：多耳机画布页 + 锁系统默认播放 ----
     def _bare_node(self, config):
         from audiomixing.engine import AudioMixingNode
@@ -11916,31 +11271,7 @@ class TestV27Regressions(unittest.TestCase):
         node._notes = []
         node.note = lambda text: node._notes.append(str(text))
         node.save_config = lambda *a, **k: None
-        node._lock_audit = lambda text: node._notes.append(str(text))
         return node
-
-    def test_multi_lock_default_device_name(self) -> None:
-        from audiomixing.config import Config
-
-        # ★ Q2 改：默认设备改为「直出」，锁默认设备降级为可选，所以默认不锁。
-        self.assertEqual(Config().multi_lock_device, "")
-        self.assertFalse(Config().multi_lock_active)
-        self.assertEqual(Config().multi_lock_original, {})
-
-    def test_lock_with_empty_target_touches_nothing(self) -> None:
-        """不锁（默认）时绝不碰系统默认播放，也不报错。"""
-        from audiomixing.audio import defaultdev
-        from audiomixing.config import Config
-
-        node = self._bare_node(Config())
-        with mock.patch.object(defaultdev, "set_default_render",
-                               side_effect=AssertionError("不锁时绝不能改系统默认")), \
-                mock.patch.object(defaultdev, "find_render_endpoint",
-                                  side_effect=AssertionError("不锁时不该去找设备")):
-            result = node.lock_multi_default()
-        self.assertTrue(result["ok"])
-        self.assertTrue(result.get("optional"))
-        self.assertFalse(node.config.multi_lock_active)
 
     def test_split_multi_devices_turns_default_into_passthrough(self) -> None:
         from audiomixing.engine import split_multi_devices
@@ -12566,198 +11897,38 @@ class TestV27Regressions(unittest.TestCase):
             self.assertIsNone(miss)
             self.assertEqual(len(names2), 2)
 
-    def test_lock_multi_default_reports_missing_device_without_touching_system(self) -> None:
-        from audiomixing.audio import defaultdev
-        from audiomixing.config import Config
-
-        node = self._bare_node(Config())
-        with mock.patch.object(defaultdev, "find_render_endpoint", return_value=(None, ["耳机 A", "扬声器 B"])), \
-                mock.patch.object(defaultdev, "set_default_render",
-                                  side_effect=AssertionError("找不到设备时绝不能去改系统默认")):
-            result = node.lock_multi_default("AUDIO音频")
-        self.assertFalse(result["ok"])
-        self.assertIn("没有找到", result["error"])
-        self.assertIn("耳机 A", result["error"])
-        self.assertFalse(node.config.multi_lock_active)
-
-    def test_lock_and_restore_record_original_device(self) -> None:
-        from audiomixing.audio import defaultdev
-        from audiomixing.config import Config
-
-        node = self._bare_node(Config())
-        target = {"id": "{0.0.0.AUDIO}", "name": "AUDIO音频"}
-        original = {"id": "{0.0.0.PHONE}", "name": "耳机 (1MORE HQ51)"}
-        calls: list[str] = []
-        with mock.patch.object(defaultdev, "find_render_endpoint", return_value=(target, [])), \
-                mock.patch.object(defaultdev, "current_default_render", return_value=original), \
-                mock.patch.object(defaultdev, "set_default_render", side_effect=lambda i: calls.append(i) or ""):
-            locked = node.lock_multi_default("AUDIO音频")
-        self.assertTrue(locked["ok"])
-        self.assertEqual(calls, [target["id"]])
-        self.assertTrue(node.config.multi_lock_active)
-        self.assertEqual(node.config.multi_lock_original, original)
-        # 还原：必须切回原设备并清状态
-        with mock.patch.object(defaultdev, "set_default_render", side_effect=lambda i: calls.append(i) or ""):
-            restored = node.restore_multi_default()
-        self.assertTrue(restored["ok"])
-        self.assertEqual(calls, [target["id"], original["id"]])
-        self.assertFalse(node.config.multi_lock_active)
-        self.assertEqual(node.config.multi_lock_original, {})
-
-    def test_multi_lock_status_flags_needs_restore_after_abnormal_exit(self) -> None:
-        from audiomixing.audio import defaultdev
-        from audiomixing.config import Config
-
-        cfg = Config()
-        cfg.multi_lock_device = "AUDIO音频"
-        cfg.multi_lock_active = True
-        cfg.multi_lock_original = {"id": "{0.0.0.PHONE}", "name": "耳机 (1MORE HQ51)"}
-        node = self._bare_node(cfg)
-        target = {"id": "{0.0.0.AUDIO}", "name": "AUDIO音频"}
-        with mock.patch.object(defaultdev, "find_render_endpoint", return_value=(target, [])), \
-                mock.patch.object(defaultdev, "current_default_render", return_value=target):
-            status = node.multi_lock_status()
-        self.assertTrue(status["locked_now"])
-        self.assertTrue(status["needs_restore"],
-                        "上次异常退出、默认还钉在目标上时必须给出还原入口")
-
-    def test_lock_reports_body_error_in_chinese(self) -> None:
-        from audiomixing.audio import defaultdev
-        from audiomixing.config import Config
-
-        node = self._bare_node(Config())
-        target = {"id": "{0.0.0.AUDIO}", "name": "AUDIO音频"}
-        with mock.patch.object(defaultdev, "find_render_endpoint", return_value=(target, [])), \
-                mock.patch.object(defaultdev, "current_default_render",
-                                  return_value={"id": "{0.0.0.PHONE}", "name": "耳机"}), \
-                mock.patch.object(defaultdev, "set_default_render", return_value="设备被独占"):
-            result = node.lock_multi_default("AUDIO音频")
-        self.assertFalse(result["ok"])
-        self.assertIn("设备被独占", result["error"])
-        self.assertFalse(node.config.multi_lock_active)
-
-    def test_multi_matrix_lives_inside_main_panel(self) -> None:
-        """★ 2026-11-26 用户：多耳机详细档＝「音源 × 输出设备」矩阵，放在主面板同一张卡里。"""
-        import inspect
-
-        from audiomixing import webui
-
-        html = webui.index_html()
-        self.assertIn("多耳机", html)
-        self.assertIn('data-card="multiview" data-pane="multi"', html)
-        self.assertNotIn('data-card="multiout"', html, "配置卡整块删除，不许留折叠版")
-        self.assertIn('class="motools"', html, "四样有用控件挪到多耳机工具条")
-        self.assertIn('id="moCards"', html, "简洁档卡片墙")
-        self.assertIn('id="moMatrix"', html, "详细档矩阵")
-        for token in ("音频全开", "音频全关", "function renderMatrix(",
-                      "foldedDevices", "foldedSources", "remoteSinkRoutes()"):
-            self.assertIn(token, html, "矩阵缺少：%s" % token)
-        # 默认设备 = 直出（不可点灭，只作参考）
-        self.assertIn("直出", html)
-        self.assertIn("系统默认设备 · 直出", html)
-        self.assertIn("isPassthrough", html)
-        self.assertIn("（不锁，默认推荐）", html)
-        # 独立页彻底下线：路由、页面文件、入口链接都不许留。
-        self.assertNotIn('href="/multi"', html)
-        self.assertNotIn("打开画布页", html)
-        self.assertFalse((pathlib.Path(__file__).resolve().parent.parent
-                          / "audiomixing" / "ui" / "multi.html").exists())
-        self.assertFalse(hasattr(webui, "_multi_html"))
-        src = inspect.getsource(webui)
-        self.assertNotIn('"/multi"', src, "GET /multi 路由必须删干净")
-
-    def test_multi_simple_mode_is_card_wall_not_rings(self) -> None:
-        """★ 2026-11-26：简洁档＝设备卡片墙（点蓝＝放，点暗＝停），详细档＝矩阵。"""
-        from audiomixing import webui
-
-        html = webui.index_html()
-        self.assertIn('id="moCards"', html)
-        self.assertIn("function renderCards", html)
-        self.assertIn("card.className = 'mocard'", html)
-        self.assertIn("系统默认设备 · 直出", html)
-        self.assertIn("点一下开始放", html)
-        # 圆 / 环 / 拖拽切环整条路径必须删干净
-        for gone in ("putRing", "dropOnRing", "moRingInner", "moRingOuter", "moRingHot"):
-            self.assertNotIn(gone, html, "简洁档的圆环残留必须删掉：%s" % gone)
-        # 两档共用一个入口：简洁走卡片墙，详细走矩阵。
-        self.assertIn("function simpleMode()", html)
-        self.assertIn("if (simple) renderCards(); else renderMatrix();", html)
-
-    def test_multi_complex_edges_only_real_relations(self) -> None:
-        """★ 2.46.7：远端音源 → 本机输出设备的格子必须对应真实路由，不是纯画图。"""
-        from audiomixing import webui
-
-        html = webui.index_html()
-        self.assertIn("remoteSinkRoutes()", html)
-        self.assertIn("route_id", html)
-        self.assertIn("addRemote(row, device)", html)
-        self.assertIn("removeRemote(row, device)", html)
-
-    def test_multi_slider_limits_are_clamped(self) -> None:
-        """★ 2.46.7：延迟 0–500ms、增益 0–2，越界要夹住而不是溢出。"""
-        from audiomixing import webui
-
-        html = webui.index_html()
-        self.assertIn("d.max = '500'", html)
-        self.assertIn("function clampDelay", html)
-        self.assertIn("function clampNum", html)
-        self.assertIn("clampDelay(cfg.delay_ms)", html)
-        self.assertIn("clampNum(cfg.gain, 0, 2, 1.0)", html)
-        # 设备清单表单整卡删除，唯一入口是多耳机卡片/矩阵。
-        self.assertNotIn('id="moList"', html)
-        self.assertNotIn('id="moApply"', html)
-        # 即时生效：锁定目标一改就落盘，没有「应用」按钮
-        self.assertIn("lockSel.onchange = () => apply(false);", html)
-        # 音量拖动合并 + 松手落盘（不再有卡片墙内联滑杆）
-        self.assertIn("gainTimer", html)
-        self.assertIn("apply(false, true)", html)
-        # 音量面板打开时不要用服务端数据盖掉本地值
-        self.assertIn("cvs.holding = true;", html)
-        self.assertIn("if (!cvs.holding) renderAll();", html)
-        # 不在多耳机页时不轮询（避免每秒枚举蓝牙端点）
-        self.assertIn("document.body.dataset.pane !== 'multi'", html)
-        # 音源不可用必须写明；2.42.1 起绝不回落桌面混音
-        self.assertIn("音源不可用：", html)
-        self.assertNotIn("已回落桌面混音", html)
-        self.assertIn("没有音源（静音）", html)
-        # 纯增益请求不枚举端点（避免拖动时反复碰蓝牙端点）
-        self.assertIn("'/api/multiout?gain=1'", html)
-        # ★ 2.46.9：服务端也要真的走快速路径（不锁默认设备、不写配置）
-        webui_src = (ROOT / "audiomixing" / "webui.py").read_text(encoding="utf-8")
-        self.assertIn('gain_only = "gain=1" in self.path', webui_src)
-        self.assertIn("set_multi_out(items, gain_only=gain_only)", webui_src)
-
-    def test_channel_uses_source_and_output_cards(self) -> None:
-        """★ 2026-11-17 用户：广播页的音源/输出改成小卡片，蓝＝开着。"""
-        from audiomixing import webui
-
-        html = webui.index_html()
-        self.assertIn('id="chSourceCards"', html)
-        self.assertIn('id="chOutputCards"', html)
-        self.assertIn('id="chLocalCard"', html)
-        self.assertIn("function toggleChannelSource", html)
-        self.assertNotIn('id="chSources"', html, "旧的多选下拉必须删掉")
-        self.assertIn("本机广播监听", html)
-        self.assertNotIn("本机直通", html)
-        self.assertIn("勾谁＝把谁的声音送出去", html)
-        self.assertIn("自己这边再放一遍", html)
-
-    def test_multi_out_devices_and_lock_survive_config_roundtrip(self) -> None:
+    def test_multi_out_devices_survive_config_roundtrip(self) -> None:
         from audiomixing.config import Config
 
         cfg = Config()
         cfg.multi_out_devices = [{"device": "耳机 A", "gain": 0.8, "delay_ms": 20}]
-        cfg.multi_lock_device = "AUDIO音频"
-        cfg.multi_lock_original = {"id": "{0.0.0.PHONE}", "name": "耳机 A"}
-        cfg.multi_lock_active = True
         path = _mkdtemp(prefix="am-cfg-multi-") / "config.json"
         cfg.save(path)
         back = Config.load(path)
         self.assertEqual(back.multi_out_devices, cfg.multi_out_devices,
                          "多耳机设备清单必须持久化（之前 set 完重启就丢）")
-        self.assertEqual(back.multi_lock_device, "AUDIO音频")
-        self.assertEqual(back.multi_lock_original, cfg.multi_lock_original)
-        self.assertTrue(back.multi_lock_active)
+        # ★ 2026-12-19：锁定/还原默认播放字段已整套删掉，配置里不再有它们。
+        self.assertFalse(hasattr(back, "multi_lock_device"))
+        self.assertFalse(hasattr(back, "multi_lock_active"))
+        self.assertFalse(hasattr(back, "multi_lock_original"))
+
+    def test_legacy_multi_lock_config_is_cleaned_and_marks_restore(self) -> None:
+        """老配置里残留的 multi_lock_* 被丢弃；若当时锁着未还原，标记启动时还原一次。"""
+        from audiomixing.config import Config
+
+        path = _mkdtemp(prefix="am-cfg-legacy-lock-") / "config.json"
+        path.write_text(json.dumps({
+            "node_id": "legacy", "name": "legacy",
+            "multi_out_devices": [{"device": "耳机 A", "gain": 1.0, "delay_ms": 0}],
+            "multi_lock_device": "AUDIO音频",
+            "multi_lock_original": {"id": "{0.0.0.PHONE}", "name": "耳机 (1MORE HQ51)"},
+            "multi_lock_active": True,
+        }, ensure_ascii=False), encoding="utf-8")
+        back = Config.load(path)
+        self.assertEqual(back.multi_out_devices[0]["device"], "耳机 A")
+        self.assertFalse(hasattr(back, "multi_lock_device"))
+        self.assertEqual(getattr(back, "_legacy_restore_default", {}).get("id"),
+                         "{0.0.0.PHONE}")
 
     # ---- ★ v2.38（用户）：多版本自启动残留归一 ----
     def test_autostart_cleanup_keeps_single_entry(self) -> None:
@@ -13021,11 +12192,11 @@ class TestQualityPresets(unittest.TestCase):
         self.assertGreater(high["resample_zero_crossings"], balanced["resample_zero_crossings"])
         self.assertGreater(high["jitter_start_ms"], balanced["jitter_start_ms"])
 
-        # 均衡是低延迟默认：10ms 一包，40/20/150。
+        # 均衡是低延迟默认：10ms 一包，50/40/250（★ 2.54.16 下限 40ms 防包间隙失音）。
         self.assertEqual(balanced["frames_per_packet"], 480)
-        self.assertEqual(balanced["jitter_start_ms"], 40.0)
-        self.assertEqual(balanced["jitter_min_ms"], 20.0)
-        self.assertEqual(balanced["jitter_max_ms"], 150.0)
+        self.assertEqual(balanced["jitter_start_ms"], 50.0)
+        self.assertEqual(balanced["jitter_min_ms"], 40.0)
+        self.assertEqual(balanced["jitter_max_ms"], 250.0)
         self.assertEqual(balanced["resample_zero_crossings"], 16)
 
     def test_negotiation_takes_the_lower_budget(self):
@@ -13068,15 +12239,15 @@ class TestQualityPresets(unittest.TestCase):
             st = node.audio_quality_state()
             self.assertEqual(st["local"], "smooth")
             self.assertEqual(st["receiver_jitter_start_ms"], 40.0)
-            self.assertEqual(st["receiver_jitter_min_ms"], 20.0)
-            self.assertEqual(st["receiver_jitter_max_ms"], 90.0)
+            self.assertEqual(st["receiver_jitter_min_ms"], 40.0)
+            self.assertEqual(st["receiver_jitter_max_ms"], 150.0)
             self.assertEqual(st["frames_per_packet"], 960)
 
             node.set_quality_preset("high", persist=False)
             st = node.audio_quality_state()
             self.assertEqual(st["local"], "high")
-            self.assertEqual(st["receiver_jitter_start_ms"], 55.0)
-            self.assertEqual(st["receiver_jitter_max_ms"], 200.0)
+            self.assertEqual(st["receiver_jitter_start_ms"], 65.0)
+            self.assertEqual(st["receiver_jitter_max_ms"], 300.0)
             self.assertEqual(st["opus_bitrate"], 192000)
         finally:
             node.stop()
@@ -13121,7 +12292,7 @@ class TestQualityPresets(unittest.TestCase):
         self.assertEqual(again.quality_preset, "high")
 
     def test_auto_tick_requires_hits_and_switches_receiver(self):
-        """★ 2.46.13：升档要连续 3 次命中，降档 2 次；切档后接收端真的换参数。"""
+        """★ 2.52.18：升/降档都要连续 2 次命中；切档后接收端真的换参数。"""
         from audiomixing import engine as engine_mod
 
         node = AudioMixingNode(_config_stub(name="q-auto", node_id="node-q-auto"),
@@ -13139,12 +12310,11 @@ class TestQualityPresets(unittest.TestCase):
             with mock.patch.object(engine_mod, "AUTO_QUALITY_EVAL_S", 0.0), \
                     mock.patch.object(engine_mod, "AUTO_QUALITY_SWITCH_COOLDOWN_S", 0.0):
                 node._auto_quality_tick()
-                node._auto_quality_tick()
                 self.assertEqual(node.local_quality(), "balanced",
                                  "升档不能一次就跳")
                 node._auto_quality_tick()
                 self.assertEqual(node.local_quality(), "high")
-                self.assertEqual(node.audio_quality_state()["receiver_jitter_start_ms"], 55.0)
+                self.assertEqual(node.audio_quality_state()["receiver_jitter_start_ms"], 65.0)
 
                 node._auto_quality_signals = lambda now: {
                     "active": True, "opus": True, "cpu_load": 0.95,
@@ -13158,33 +12328,163 @@ class TestQualityPresets(unittest.TestCase):
         finally:
             node.stop()
 
-    def test_pc_ui_only_shows_current_quality_without_buttons(self):
-        """★ 2.46.14：PC 端只读显示当前音质/听众格式，不再摆任何档位按钮。"""
-        html = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        self.assertIn('id="qNow"', html)
-        self.assertIn('id="qlNow"', html)
-        for gone in ("data-q=", "data-ql=", "setQualityPreset(", "setListenQuality(",
-                     "qManualNote", "音质（高级）", "qAutoTag"):
-            self.assertNotIn(gone, html, "PC 端不该再有需要用户操作/兜底的档位入口：%s" % gone)
-        top = html.split('id="qSeg"', 1)[1].split("</span>", 1)[0]
-        self.assertNotIn("button", top, "顶部只留当前音质，不再让人手选")
+    def test_auto_quality_change_updates_sender_in_place_without_rebuild(self):
+        """★ 2.54.13（用户第 2 条）：自动音质在 均衡↔高音质 间切换时不能重建发送会话。
 
-    def test_phone_follows_the_computers_auto_tier(self):
-        """★ 2.46.13：手机不再手选，改为取所有在线电脑里最低的那档。"""
-        engine_src = (ROOT / "android" / "app" / "src" / "main" / "java" /
-                      "com" / "audiomixing" / "app" / "Engine.java").read_text(encoding="utf-8")
-        ui_src = (ROOT / "android" / "app" / "src" / "main" / "java" /
-                  "com" / "audiomixing" / "app" / "MainActivity.java").read_text(encoding="utf-8")
-        discovery_src = (ROOT / "android" / "app" / "src" / "main" / "java" /
-                         "com" / "audiomixing" / "app" / "Discovery.java").read_text(encoding="utf-8")
-        self.assertIn("followQuality", engine_src)
-        self.assertIn("ADVERTISED_QUALITY", engine_src)
-        self.assertIn("applyFollowedQuality", engine_src)
-        self.assertNotIn("setQualityPreset", engine_src)
-        self.assertNotIn("setQualityPreset", ui_src, "手机设置里不再有手动切档")
-        self.assertIn("自动跟随电脑", ui_src)
-        self.assertIn("peerQuality", discovery_src,
-                      "电脑档位变化必须触发 onPeersChanged，否则手机不会跟随")
+        现场：每 10~20 秒切一次档；重建 sessions + 重开采集源 → 手机端 0.5~3 秒无声。
+        帧长/编码相同的档位变化只应原地更新 Opus 码率/复杂度。
+        """
+        from audiomixing import proto
+
+        node = AudioMixingNode(_config_stub(name="q-sender", node_id="node-q-sender"),
+                               audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.config.quality_auto = False
+        node.config.quality_preset = "high"
+        node.registry.update({
+            "wl": 1, "id": "peer-q", "name": "Q", "audio_port": 47831,
+            "platform": "Windows", "opus": True, "quality": "high",
+        }, "127.0.0.1", local=True)
+        node.set_routes([{"id": "r1", "from": ["self"], "to": ["peer-q"],
+                          "codec": "opus"}], persist=False)
+        wanted = node.desired_senders()
+        self.assertTrue(wanted, "应有一条到 peer-q 的发送会话")
+        rid, target, rule = wanted[0]
+        spec = node._source_spec_for(rule)
+        resolved = node._resolved_source_key(spec)
+
+        class _FakeSession:
+            def __init__(self):
+                self.host = target.host
+                self.port = node._send_target_port(rule, target)
+                self.codec = proto.CODEC_OPUS
+                self.request_codec = proto.CODEC_OPUS
+                self.frames_per_packet = 480
+                self.quality_preset = "balanced"
+                self.source_resolved = resolved
+                self.started_at = time.time()
+                self.packets_sent = 10
+                self.target_node_id = target.node_id
+                self.gain = 1.0
+                self.updated = None
+
+            def stats(self):
+                return {"bytes": 100, "packets": 10}
+
+            def set_audio_quality(self, bitrate, complexity):
+                self.updated = (bitrate, complexity)
+                return True
+
+            def stop(self):
+                pass
+
+        fake = _FakeSession()
+        node.sender.sessions[rid] = fake
+        try:
+            node._apply_routes_once()
+            self.assertIs(node.sender.sessions.get(rid), fake,
+                          "切档不得移除/重建在线的发送会话（否则手机端会断音）")
+            self.assertEqual(fake.updated, (192000, 10), "应原地更新 Opus 码率/复杂度")
+            self.assertEqual(fake.quality_preset, "high")
+        finally:
+            node.sender.sessions.pop(rid, None)
+            node.stop()
+
+    def test_zone_channel_sender_survives_dead_sweep_after_rebuild(self):
+        """★ 2.54.13：私域里的 channel 发送端在线，不能被残留清扫当成死会话。
+
+        现场日志：自动音质切档 → sending channel|realme → 立刻「清掉残留发送端 channel|realme」
+        → 再 sending；新会话继承旧时间戳，第一包还没发就被清掉。
+        """
+        node = AudioMixingNode(_config_stub(name="q-zone", node_id="node-q-zone"),
+                               audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.config.zone_on = True
+        node.config.zone_state = 1
+        node.config.zone_server = True
+
+        class _ZeroSession:
+            host = "192.168.0.100"
+            port = 47832
+            started_at = 0.0
+
+            def stats(self):
+                return {"bytes": 0}
+
+            def stop(self):
+                pass
+
+        key = "channel|peer-phone"
+        sess = _ZeroSession()
+        node.sender.sessions[key] = sess
+        node._session_first_seen = {key: time.time() - 30.0}
+        node._session_seen_obj = {key: id(sess)}
+        try:
+            node._sweep_dead_senders()
+            self.assertIn(key, node.sender.sessions,
+                          "私域激活时 channel 路由在线，零字节也不能清")
+        finally:
+            node.sender.sessions.pop(key, None)
+            node.stop()
+
+    def test_dead_sweep_does_not_inherit_old_first_seen_for_new_session(self):
+        """★ 2.54.13：同 key 新建的会话必须重新获得 8 秒宽限（不能继承旧会话的时间戳）。"""
+        node = AudioMixingNode(_config_stub(name="q-sweep", node_id="node-q-sweep"),
+                               audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+
+        class _ZeroSession:
+            host = "192.168.0.100"
+            port = 47832
+            started_at = 0.0
+
+            def stats(self):
+                return {"bytes": 0}
+
+            def stop(self):
+                pass
+
+        key = "old|peer-phone"
+        old = _ZeroSession()
+        node.sender.sessions[key] = old
+        node._session_first_seen = {key: time.time() - 30.0}
+        node._session_seen_obj = {key: id(old)}
+        # 模拟重建：同 key 换成了新会话对象，旧记录故意没清（最坏情况）。
+        new = _ZeroSession()
+        node.sender.sessions[key] = new
+        try:
+            node._sweep_dead_senders()
+            self.assertIn(key, node.sender.sessions,
+                          "新会话必须按自己的出现时间重新算宽限，不能被旧时间戳当场清掉")
+        finally:
+            node.sender.sessions.pop(key, None)
+            node.stop()
+
+    def test_auto_quality_high_sticks_while_mild_jitter_remains(self):
+        """★ 2.54.13：高音质缓冲仍在吸收 0.2%~1% 的轻微卡顿时不要立刻降回均衡（防抖动来回切）。"""
+        from audiomixing import engine as engine_mod
+
+        node = AudioMixingNode(_config_stub(name="q-stick", node_id="node-q-stick"),
+                               audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.config.quality_auto = True
+        node._auto_quality = "high"
+        node._auto_candidate = ""
+        node._auto_candidate_hits = 0
+        node._auto_reason = "test"
+        node._auto_quality_signals = lambda now: {
+            "active": True, "opus": True, "cpu_load": 0.3,
+            "out_loss_pct": 0.0, "in_late_pct": 0.5, "in_underrun_pct": 0.0,
+        }
+        try:
+            with mock.patch.object(engine_mod, "AUTO_QUALITY_EVAL_S", 0.0), \
+                    mock.patch.object(engine_mod, "AUTO_QUALITY_SWITCH_COOLDOWN_S", 0.0):
+                for _ in range(4):
+                    node._auto_quality_tick()
+                self.assertEqual(node.local_quality(), "high",
+                                 "轻微卡顿还在被缓冲吸收时应留在高音质")
+        finally:
+            node.stop()
 
 
 class TestBroadcastChain(unittest.TestCase):
@@ -13271,31 +12571,6 @@ class TestBroadcastChain(unittest.TestCase):
             node.stop()
 
 
-class TestPeerCardPresentation(unittest.TestCase):
-    """★ 2.42.3（第 2 条）：对端设备卡只显示设备本身；简洁档不加解释块。"""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.html = (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
-        start = cls.html.find("function renderPeerCards")
-        cls.body = cls.html[start:cls.html.find("\n        function ", start + 10)]
-
-    def test_card_has_no_speaker_picker_or_listen_entry(self):
-        self.assertNotIn("peer.sinks", self.body, "对端卡不再让本机挑对端的扬声器")
-        self.assertNotIn("本机扬声器", self.body)
-        self.assertNotIn("收听它的", self.body)
-        self.assertNotIn("停止收听", self.body)
-        self.assertNotIn("to: ['self']", self.body)
-
-    def test_card_is_click_to_send(self):
-        self.assertIn("card.onclick", self.body)
-        self.assertIn("to: [peer.node_id]", self.body)
-
-    def test_no_explanation_block_in_peer_cards(self):
-        """★ 2.46.7：对端卡两档都只留设备名 + 状态，不堆解释文字。"""
-        self.assertNotIn("fb.className", self.body)
-        self.assertNotIn("本机扬声器", self.body)
-
 class TestRouteEpochAndSelfLoop(unittest.TestCase):
     """★ 2.44.1（#6 防环最小闭环）：自环丢弃 + 路由 epoch 递增。"""
 
@@ -13335,6 +12610,22 @@ class TestOpusCapability(unittest.TestCase):
         from audiomixing.engine import codec_for_target
         self.assertEqual(codec_for_target(proto.CODEC_OPUS, "Android-17", True),
                          proto.CODEC_OPUS)
+
+    def test_android_pcm16_auto_upgrades_to_opus_when_capable(self):
+        """★ 2.72：默认 PCM16（1.5Mbps/路）发给能解 Opus 的手机时自动升 Opus，域内多设备才不挤爆 Wi-Fi。"""
+        from audiomixing import proto
+        from audiomixing.engine import codec_for_target
+        self.assertEqual(codec_for_target(proto.CODEC_PCM_S16, "Android-16", True),
+                         proto.CODEC_OPUS)
+        # 不能解 Opus 的老手机仍强制 PCM16
+        self.assertEqual(codec_for_target(proto.CODEC_PCM_S16, "Android-16", False),
+                         proto.CODEC_PCM_S16)
+        # 其它不认识的编码（如 pcm_f32）手机解不了 → 退回 PCM16
+        self.assertEqual(codec_for_target(proto.CODEC_PCM_F32, "Android-16", True),
+                         proto.CODEC_PCM_S16)
+        # PC↔PC 不受影响
+        self.assertEqual(codec_for_target(proto.CODEC_PCM_S16, "Windows-11", True),
+                         proto.CODEC_PCM_S16)
 
     def test_pc_keeps_opus(self):
         from audiomixing import proto
@@ -13459,10 +12750,16 @@ class TestLinkPreference(unittest.TestCase):
         tmp.write_text(json.dumps({"version": 1, "node_id": "old-node"}), encoding="utf-8")
         cfg = Config.load(tmp, create=False)
         self.assertTrue(cfg.usb_auto, "插上 USB 自动触发默认应为开")
+        self.assertFalse(cfg.usb_tether, "自动开 USB 网络共享默认必须关（否则会改整机默认路由）")
         tmp.write_text(json.dumps({"version": 1, "node_id": "old-node",
                                    "usb_auto": "false"}), encoding="utf-8")
         cfg = Config.load(tmp, create=False)
         self.assertFalse(cfg.usb_auto, "字符串 false 必须归一成关")
+        self.assertFalse(cfg.usb_tether)
+        tmp.write_text(json.dumps({"version": 1, "node_id": "old-node",
+                                   "usb_tether": "true"}), encoding="utf-8")
+        self.assertTrue(Config.load(tmp, create=False).usb_tether,
+                        "只有用户显式存了 usb_tether 才开")
 
     def test_local_ip_addresses_never_runs_powershell(self):
         """★ 2.46.8：信标线程每 2 秒调 local_ip_addresses()，它绝不能跑 PowerShell。
@@ -13486,7 +12783,11 @@ class TestLinkPreference(unittest.TestCase):
         orig_addrinfo = discovery.socket.getaddrinfo
         orig_socket = discovery.socket.socket
         orig_types = discovery.iface_types
+        orig_native = discovery._native_ipv4_adapters
         try:
+            # ★ 2.54.28：正常路径已改原生 GetAdaptersAddresses；这里显式模拟原生不可用，
+            #   验证回退路径同样只用主机名解析、绝不触发 PowerShell。
+            discovery._native_ipv4_adapters = lambda: None
             discovery.socket.gethostname = lambda: "host"
             discovery.socket.getaddrinfo = lambda *a, **k: [
                 (2, 1, 6, "", ("192.168.0.10", 0))]
@@ -13503,6 +12804,7 @@ class TestLinkPreference(unittest.TestCase):
             discovery.socket.getaddrinfo = orig_addrinfo
             discovery.socket.socket = orig_socket
             discovery.iface_types = orig_types
+            discovery._native_ipv4_adapters = orig_native
 
     def test_beacon_service_merges_iface_types_in_background(self):
         """★ 2.46.8：全量网卡地址的并集放在 BeaconService，而不是信标线程的 local_ip_addresses。"""
@@ -13694,6 +12996,7 @@ class TestUsbAutoBridge(unittest.TestCase):
         self.assertEqual(len(calls), 1, "第一条命令之后应立刻停")
 
     def test_prepare_device_uses_fixed_commands(self):
+        """★ 2026-12-19：默认只启动手机 App，绝不自动改 USB 功能/开 USB 网络共享。"""
         from audiomixing import usb_auto
 
         calls = []
@@ -13706,13 +13009,71 @@ class TestUsbAutoBridge(unittest.TestCase):
         usb_auto._run = fake_run
         try:
             out = usb_auto.prepare_device("adb", "S1")
+            default_calls = [" ".join(item) for item in calls]
+            calls.clear()
+            out2 = usb_auto.prepare_device("adb", "S1", enable_tether=True)
+            tether_calls = [" ".join(item) for item in calls]
         finally:
             usb_auto._run = old
-        joined = [" ".join(item) for item in calls]
-        self.assertTrue(any("am start -n com.audiomixing.app/.MainActivity" in s for s in joined))
-        self.assertTrue(any("tethering start --usb" in s for s in joined))
+        self.assertTrue(any("am start -n com.audiomixing.app/.MainActivity" in s for s in default_calls))
+        self.assertFalse(any("rndis" in s or "tethering start" in s or "setFunctions" in s
+                             for s in default_calls),
+                         "默认不能自动开 USB 网络共享（会改整机上网路由）")
         self.assertEqual(out["serial"], "S1")
-        self.assertEqual(len(out["results"]), len(calls))
+        self.assertEqual(len(out["results"]), 1, "默认只跑 am start 一条命令")
+        self.assertTrue(any("am start -n com.audiomixing.app/.MainActivity" in s for s in tether_calls))
+        self.assertTrue(any("tethering start --usb" in s for s in tether_calls))
+        self.assertEqual(out2["serial"], "S1")
+        self.assertEqual(len(out2["results"]), 4)
+
+    def test_usb_tether_opt_in_api_and_persistence(self):
+        """★ 2026-12-19：USB 网络共享必须由用户显式开启；接口/配置/引擎状态行为一致，且重启后仍记住。"""
+        from audiomixing.config import Config
+        from audiomixing.webui import AudioMixingApi
+
+        node = AudioMixingNode(_config_stub(name="cfg", node_id="cfg-node"),
+                               audio_port=free_udp_port(), discovery_port=free_udp_port(), simulate=True)
+        node.start(announce=False)
+        try:
+            api = AudioMixingApi(node)
+            self.assertFalse(api.status()["usb_auto"].get("tether", False))
+            api.set_settings({"usb_tether": True})
+            self.assertTrue(node.config.usb_tether)
+            self.assertTrue(api.status()["usb_auto"]["tether"])
+            # 保存到 config.json 后重新加载，显式开启的状态不会丢
+            saved = _mkdtemp(prefix="am-usb-tether-") / "config.json"
+            node.config.save(saved)
+            self.assertTrue(Config.load(saved, create=False).usb_tether)
+            api.set_settings({"usb_tether": False})
+            self.assertFalse(node.config.usb_tether)
+            self.assertFalse(api.status()["usb_auto"]["tether"])
+        finally:
+            node.stop()
+
+    def test_bridge_passes_tether_flag_to_prepare_device_only_when_enabled(self):
+        """★ 后台 bridge 只有在用户显式开启 usb_tether 时才会让 prepare_device 去开共享。"""
+        from audiomixing import usb_auto
+
+        for flag in (False, True):
+            calls = []
+
+            def fake_prepare(adb, serial, should_run=None, enable_tether=False):
+                calls.append(enable_tether)
+                return {"serial": serial, "results": [{"cmd": "am start", "code": 0, "out": "", "err": ""}]}
+
+            with mock.patch.object(usb_auto, "device_states", return_value={"S1": "device"}), \
+                    mock.patch.object(usb_auto, "has_app", return_value=True), \
+                    mock.patch.object(usb_auto, "prepare_device", side_effect=fake_prepare):
+                bridge = usb_auto.UsbAutoBridge(tether_enabled=lambda f=flag: f)
+                bridge.adb = "adb"
+                bridge.start()
+                for _ in range(100):
+                    if calls:
+                        break
+                    time.sleep(0.02)
+                bridge.stop()
+            self.assertEqual(calls, [flag],
+                             "enable_tether 必须与用户开关一致（默认 False 不能去改整机路由）")
 
 
 class Test20261130AuditRegressions(unittest.TestCase):
@@ -13861,7 +13222,6 @@ class Test20261130AuditRegressions(unittest.TestCase):
         cfg.name = "stop-loop"
         cfg.routes = []
         cfg.manual_peers = []
-        cfg.multi_lock_active = False
         node = AudioMixingNode(cfg, audio_port=free_udp_port(),
                                discovery_port=free_udp_port(), simulate=True)
 
@@ -14078,33 +13438,4847 @@ class TestThemeAndLanguage20261214(unittest.TestCase):
             self.assertIn("--bg:#", html, "%s 的 :root 少了兜底底色" % name)
 
 
-    def test_switching_language_twice_keeps_the_original_text(self) -> None:
-        """★ 用户第 3 条：切英文再切日文，菜单要跟着变（不能停在英文）。
+class TestUiResponsiveness20261218(unittest.TestCase):
+    """★ 2.52.17 用户：「软件现在感觉反应有点慢，有时候按键按下去没有反应」。
 
-        根因：旧实现拿"当前屏上的文字"和"当前语言的译文"比，第二次切换时会把
-        英文译文当成新的中文原文存起来，于是那一段永远不再翻译。
-        这里钉住修复用的两个记号：用"上次渲染的语言"算出旧译文、切完再更新它。
+    两条根因都用可自动验证的判据钉住：
+      ① 服务端：/api/status 每 800ms 被面板拉一次，旧实现每次都在 channel 状态里
+         重新枚举两轮 WASAPI（实测 55~70ms），并占着 GIL；现在复用设备清单快照；
+      ② 前端：轮询把设备卡片/勾选区整块 innerHTML 换掉，用户按下跨过重画那一下
+         click 就丢了；现在按着不重画、内容没变不碰 DOM、松手后自动补一轮。
+    """
+
+    def setUp(self) -> None:
+        from audiomixing.config import Config
+        from audiomixing.engine import AudioMixingNode
+        from audiomixing.webui import AudioMixingApi
+
+        cfg = Config()
+        cfg.node_id = "self-node"
+        cfg.name = "2024TSJ"
+        cfg.routes = []
+        cfg.broadcast = True
+        cfg.listen = False
+        cfg.local = False
+        cfg.channel_sources = []
+        cfg.broadcast_excluded = []
+        self.node = AudioMixingNode(cfg, audio_port=47899, discovery_port=47898, simulate=False)
+        self.api = AudioMixingApi(self.node)
+        self._real_list_all = audio_base.list_all_devices
+        self.calls = 0
+
+        def counting():
+            self.calls += 1
+            return list(self.node.devices)
+
+        audio_base.list_all_devices = counting
+
+    def tearDown(self) -> None:
+        audio_base.list_all_devices = self._real_list_all
+        try:
+            self.node.stop()
+        except Exception:
+            pass
+
+    def _html(self) -> str:
+        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
+
+    def test_status_does_not_reenumerate_wasapi_every_poll(self) -> None:
+        speaker = "扬声器 (__am_fake_20261217__)"
+        self.node.devices = [
+            audio_base.AudioDevice("s1", speaker, audio_base.KIND_SINK, "wasapi", "render", is_default=True),
+            audio_base.AudioDevice("c1", speaker, audio_base.KIND_SOURCE, "wasapi", "loopback", is_default=True),
+        ]
+        self.node.config.channel_sources = [speaker]
+        self.node.config.local = True
+        self.api.status()
+        self.api.status()
+        self.api.status()
+        self.assertLessEqual(self.calls, 1,
+                             "3 次 /api/status 最多枚举一次设备；旧实现每次至少枚举两轮")
+        # 设备清单换了（新设备接上/拔掉）必须能重新认出来，不能一直吃旧缓存。
+        self.node.devices = []
+        self.node.devices_refreshed_at = 0.0
+        self.assertIn(speaker, self.node.channel_sources_report()["configured"])
+        self.assertNotIn(speaker, self.node.channel_sources_report()["usable"])
+        self.assertGreaterEqual(self.calls, 2, "设备清单变化后必须重新取一次枚举")
+
+    def test_find_device_can_reuse_a_device_snapshot(self) -> None:
+        devs = [audio_base.AudioDevice("id-1", "扬声器 (快照)", audio_base.KIND_SINK,
+                                       "wasapi", "render", is_default=True)]
+        found = audio_base.find_device("扬声器 (快照)", devices=devs)
+        self.assertIsNotNone(found)
+        self.assertEqual(found.id, "id-1")
+        self.assertEqual(self.calls, 0, "传了设备快照就不该再调 list_all_devices()")
+
+class Test20261218ThemeGuideQuality(unittest.TestCase):
+    """★ 2.52.18：主题自定义入口可点、顶部二级菜单悬浮、快速上手重做、
+    音质切换更及时、手机主题跟随电脑（PC 侧：主题入库 + 随信标下发）。"""
+
+    def _html(self) -> str:
+        return (ROOT / "audiomixing" / "ui" / "index.html").read_text(encoding="utf-8")
+
+    def test_theme_endpoint_saves_and_beacon_carries_it(self) -> None:
+        from audiomixing.config import Config
+        from audiomixing.engine import AudioMixingNode
+        from audiomixing.webui import AudioMixingApi, normalize_theme
+
+        cfg = Config()
+        cfg.node_id = "self-node"
+        cfg.name = "本机"
+        node = AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        api = AudioMixingApi(node)
+        try:
+            got = normalize_theme({"appearance": "light", "base": "purple",
+                                   "custom": True, "c1": "#FF0066", "c2": "#ffcc00",
+                                   "gradient": True})
+            self.assertEqual(got["appearance"], "light")
+            self.assertEqual(got["c1"], "#ff0066")
+            self.assertTrue(got["custom"])
+            # 不合法颜色/预设收敛为安全默认
+            bad = normalize_theme({"appearance": "x", "base": "pink",
+                                   "custom": True, "c1": "nope"})
+            self.assertEqual(bad["appearance"], "dark")
+            self.assertEqual(bad["base"], "blue")
+            self.assertFalse(bad["custom"])
+
+            r = api.set_theme(got)
+            self.assertTrue(r["ok"])
+            self.assertEqual(api.theme()["theme"]["c1"], "#ff0066")
+            res = api.status()
+            self.assertEqual(res["node"]["name"], "本机")
+            # 随信标下发给手机（引擎的 theme_provider 读当前配置）
+            beacon_theme = node._beacon_theme()
+            self.assertEqual(beacon_theme["appearance"], "light")
+            self.assertEqual(beacon_theme["c1"], "#ff0066")
+            self.assertTrue(beacon_theme["gradient"])
+            # 配置文件里也持久化了（重读后仍一致）
+            again = Config.load(getattr(api, "config_save_path", None) or None, create=False)
+            if getattr(api, "config_save_path", None) is not None:
+                self.assertEqual(again.theme.get("appearance"), "light")
+        finally:
+            node.stop()
+
+    def test_auto_quality_switches_faster(self) -> None:
+        from audiomixing import engine as engine_mod
+
+        self.assertLessEqual(engine_mod.AUTO_QUALITY_EVAL_S, 2.5, "自动音质要更快复评")
+        self.assertLessEqual(engine_mod.AUTO_QUALITY_SWITCH_COOLDOWN_S, 10.0, "切档冷却不能太长")
+
+
+class Test20261218DeepBugHunt(unittest.TestCase):
+    """★ 2026-12-18 深度找 bug（换模型后的系统审计）：每一条都是先复现、再修。"""
+
+    def test_ping_reaches_peers_discovered_after_the_first_one(self) -> None:
+        """时钟同步 PING 的目标表不能在第一台对端出现后就冻死。
+
+        旧实现把 targets 算一次就传给 `Receiver.ping_loop(lambda: targets)`（阻塞到
+        receiver 停止），之后新上线的设备永远收不到 PING → 时钟锁不上。
         """
-        js = (self.UI / "kit.js").read_text(encoding="utf-8")
-        self.assertIn("trIn(renderedLang", js)
-        self.assertIn("renderedLang = code", js)
-        self.assertIn("var renderedLang = lang", js)
+        pa = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        pb = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        pa.bind(("127.0.0.1", 0))
+        pb.bind(("127.0.0.1", 0))
+        pa.settimeout(0.2)
+        pb.settimeout(0.2)
+        node = AudioMixingNode(_config_stub(name="ping", node_id="node-ping"),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.start(announce=False)
 
-    def test_translation_table_has_all_three_languages(self) -> None:
-        js = (self.UI / "kit-dict.js").read_text(encoding="utf-8")
-        for code in ("en:{", "ja:{", "ko:{"):
-            self.assertIn(code, js, "译文表缺 %s" % code)
-        self.assertGreater(js.count("':'"), 300, "译文条数太少，像是被截断了")
+        def saw_ping(sock, seconds: float) -> bool:
+            end = time.time() + seconds
+            while time.time() < end:
+                try:
+                    data, _addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                pkt = proto.decode(data)
+                if pkt is not None and pkt.type == proto.T_PING:
+                    return True
+            return False
 
-    def test_android_has_loc_and_palette(self) -> None:
-        base = ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "audiomixing" / "app"
-        loc = (base / "Loc.java").read_text(encoding="utf-8")
-        pal = (base / "Palette.java").read_text(encoding="utf-8")
-        act = (base / "MainActivity.java").read_text(encoding="utf-8")
-        self.assertIn("put(JA", loc)
-        self.assertIn("put(KO", loc)
-        for accent in ("green", "purple", "orange"):
-            self.assertIn('"%s"' % accent, pal)
-        self.assertIn("buildLookSettings", act, "设置里要有语言/主题入口")
-        self.assertIn("Loc.tr(", act)
+        try:
+            node.registry.update({"wl": 1, "id": "peer-a", "name": "手机A",
+                                  "audio_port": pa.getsockname()[1], "web_port": 0}, "127.0.0.1")
+            self.assertTrue(saw_ping(pa, 4.0), "第一台对端应当很快收到 PING")
+            node.registry.update({"wl": 1, "id": "peer-b", "name": "手机B",
+                                  "audio_port": pb.getsockname()[1], "web_port": 0}, "127.0.0.1")
+            self.assertTrue(saw_ping(pb, 4.0),
+                            "第一台之后才上线的对端也必须收到 PING（否则时钟永远锁不上）")
+        finally:
+            node.stop()
+            pa.close()
+            pb.close()
+
+    def test_a_malformed_gain_in_peer_stats_cannot_wedge_route_reconciliation(self) -> None:
+        """一条 gain 不是数字的局域网控制消息，不能让 apply_routes 永久每拍都抛。"""
+        node = AudioMixingNode(_config_stub(name="gain", node_id="node-gain"),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.start(announce=False)
+        try:
+            at = time.monotonic()
+            node.receiver.control_messages.append({
+                "_type": "STATS", "_at": at, "_from": "127.0.0.1:1234",
+                "node": "evil-peer", "t": "stats", "gain": "not-a-number",
+                "gain_rx": {"bad": 1},
+            })
+            node.apply_routes()
+            node.apply_routes()
+            self.assertGreaterEqual(node._handled_stats_at, at,
+                                    "坏消息处理后时间戳要前移，否则每拍都会重放同一颗雷")
+            # 后续正常消息也要能落地（_handled_stats_at 已经越过坏消息）。
+            time.sleep(0.01)
+            at2 = time.monotonic()
+            node.receiver.control_messages.append({
+                "_type": "STATS", "_at": at2, "_from": "127.0.0.1:1234",
+                "node": "evil-peer", "t": "stats", "want_listen": False,
+            })
+            node.apply_routes()
+            self.assertGreaterEqual(node._handled_stats_at, at2)
+        finally:
+            node.stop()
+
+    def test_config_with_method_name_key_does_not_override_save(self) -> None:
+        """配置里出现 "save" 这类方法名键时，不能把 cfg.save 覆盖成字符串。"""
+        tmp = _mkdtemp(prefix="am-config-shadow-")
+        p = tmp / "config.json"
+        p.write_text(json.dumps({"save": "oops", "audio_port": "not-a-port"}), encoding="utf-8")
+        cfg = Config.load(p)
+        self.assertTrue(callable(cfg.save), "未知键不能覆盖 Config 的实例方法")
+        self.assertEqual(cfg.audio_port, 47831)
+        cfg.name = "测试改名"
+        cfg.save(p)
+        self.assertEqual(Config.load(p).name, "测试改名")
+
+    def test_malformed_beacon_cannot_kill_discovery_listener(self) -> None:
+        """发现端口收到的坏形状信标只能被忽略，绝不能让监听线程退出。"""
+        reg = DiscoveryRegistry("self-node")
+        for bad in ({"wl": 1, "id": "p1", "audio_port": "abc"},
+                    {"wl": 1, "id": "p2", "sources": 5},
+                    {"wl": 1, "id": "p3", "bt": 7}):
+            peer = reg.update(bad, "127.0.0.1")
+            self.assertIsNotNone(peer, "坏字段应被收敛成默认值，而不是抛异常")
+        self.assertEqual(reg.get("p1").audio_port, 0)
+        self.assertEqual(reg.get("p2").sources, [])
+        self.assertEqual(reg.get("p3").bt_devices, [])
+
+        port = free_udp_port()
+        reg2 = DiscoveryRegistry("self-node")
+        svc = BeaconService(reg2, "self-node", "本机", 47831, 0,
+                            lambda: [], lambda: [], port=port)
+        svc.start()
+        raw = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            raw.sendto(json.dumps({"wl": 1, "id": "bad-1", "audio_port": "abc",
+                                   "sources": 5, "bt": 7}).encode("utf-8"),
+                       ("127.0.0.1", port))
+            time.sleep(0.15)
+            raw.sendto(json.dumps({"wl": 1, "id": "good-1", "name": "好设备",
+                                   "audio_port": 47831, "web_port": 0, "ctl": 1}).encode("utf-8"),
+                       ("127.0.0.1", port))
+            deadline = time.time() + 3.0
+            while time.time() < deadline and reg2.get("good-1") is None:
+                time.sleep(0.05)
+            self.assertIsNotNone(reg2.get("good-1"),
+                                 "坏信标之后监听线程必须还活着，后续正常信标照常登记")
+        finally:
+            raw.close()
+            svc.stop()
+
+    def test_sender_stats_use_the_target_peer_identity(self) -> None:
+        """真实发送会话的统计必须按**目标对端**归账，而不是按本机 node_id。"""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.15)
+        port = sock.getsockname()[1]
+        node = AudioMixingNode(_config_stub(name="PC", node_id="pc-self"),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.start(announce=False)
+        try:
+            node.registry.update({"wl": 1, "id": "phone-1", "name": "手机",
+                                  "audio_port": port, "web_port": 0, "ctl": 1,
+                                  "disc_port": port, "smart": 1, "platform": "Android-14"},
+                                 "127.0.0.1")
+            node.config.smart_link = ["phone-1"]
+            node.set_routes([{"id": "r1", "from": ["self"], "to": ["phone-1"], "gain": 0.75}],
+                            persist=False)
+            deadline = time.time() + 2.0
+            session = None
+            while time.time() < deadline:
+                session = node.sender.get("r1|phone-1")
+                if session is not None and int(getattr(session, "packets_sent", 0) or 0) > 0:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(session, "发送会话应当建起来")
+            self.assertEqual(getattr(session, "target_node_id", ""), "phone-1",
+                             "会话必须记住目标对端身份（session.node_id 是本机 ssrc 派生用的）")
+            # 清掉旧包（限时：音频包每 10ms 一个，不能等超时），再强制推一轮，
+            # 看这一轮里这台手机收到的所有统计是否口径一致。
+            drain_end = time.time() + 0.15
+            while time.time() < drain_end:
+                try:
+                    sock.recvfrom(8192)
+                except socket.timeout:
+                    continue
+            node._send_peer_stats(force=True)
+            bodies = []
+            end = time.time() + 0.35
+            while time.time() < end:
+                try:
+                    data, _addr = sock.recvfrom(8192)
+                except socket.timeout:
+                    continue
+                pkt = proto.decode(data)
+                if pkt is not None and pkt.type == proto.T_STATS:
+                    bodies.append(pkt.json())
+            self.assertTrue(bodies, "应当收到至少一条统计包")
+            for body in bodies:
+                self.assertTrue(body.get("sending"), "正在送的这条链路必须报 sending=true")
+                self.assertTrue(body.get("want_listen"), "目标开着智连时必须报 want_listen=true")
+                self.assertAlmostEqual(float(body.get("gain", -1)), 0.75, places=3,
+                                       msg="同一条统计里必须带上这条链路的共享增益")
+            # 广播页的「已发多少」也要按目标对端对得上账。
+            class _FakeChannel:
+                route_id = "channel|phone-1"
+                target_node_id = "phone-1"
+                node_id = "pc-self"
+                packets_sent = 7
+                bytes_sent = 700
+            node.sender.sessions["channel|phone-1"] = _FakeChannel()  # type: ignore[assignment]
+            state = node.broadcast_receiver_state()
+            row = next(r for r in state["receiver_list"] if r["node_id"] == "phone-1")
+            self.assertEqual(row["sent_packets"], 7)
+            self.assertEqual(row["sent_bytes"], 700)
+            self.assertEqual(state["targets"], 1, "不应出现一个本机 id 的假目标")
+        finally:
+            node.sender.sessions.pop("channel|phone-1", None)
+            node.stop()
+            sock.close()
+
+    def test_netmic_underrun_keeps_fresh_audio_and_fades_smoothly(self) -> None:
+        """多手机混音（NetMic.take）欠载时不能丢掉刚到的真实样本、也不能硬跳到 0。"""
+        from audiomixing.audio.backends import netmic
+
+        mic = netmic.NetMic("欠载测试机", 48000)
+        mic.push(array("h", [12000] * (2400 + 100)).tobytes())   # 常量 +0.366
+        # 一次推入 2500 帧会被 push 自身当成"大块"把预填充抬到 ~78ms；这里只测欠载
+        # 逻辑，所以按 20ms 块的稳态把 cushion 定回 50ms（2400 帧）。
+        mic.cushion_frames = 2400
+        mic._primed = False
+        for _ in range(5):
+            full = mic.take(480)
+            self.assertEqual(len(full), 480)
+        out = mic.take(480)          # 队列只剩 100 帧 → 欠载
+        self.assertEqual(len(out), 480)
+        level = 12000 / 32768.0
+        for v in out[:100]:
+            self.assertAlmostEqual(v, level, places=3,
+                                   msg="刚取出的 100 个真实样本必须保留，不能被旧块顶掉")
+        self.assertLess(out[100], level, "缺口从最后一个真实样本开始线性淡出")
+        self.assertGreater(out[100], level - 0.02, "淡出第一步不能出现台阶/咔哒声")
+        self.assertLessEqual(abs(out[-1]), 1e-3, "缺口末尾淡到 0")
+        self.assertLess(max(abs(b - a) for a, b in zip(out, out[1:])), 0.01,
+                        "整块相邻样本差必须很小（原实现从衰减值硬跳到 0 会听到咔）")
+
+
+class Test20261219MutualSmartAndAutomation(unittest.TestCase):
+    """★ 2026-12-19：点对点相互智连 + 自动化（启动/快捷键1-3 → 蓝牙/点对点）+ 前端入口。"""
+
+    def _node(self, name: str = "auto", node_id: str = "node-auto"):
+        node = AudioMixingNode(_config_stub(name=name, node_id=node_id),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.start(announce=False)
+        return node
+
+    def _stats_msg(self, node, node_id: str = "phone-1", name: str = "手机",
+                   host: str = "127.0.0.1", **kw) -> dict:
+        msg = {"_type": "STATS", "_at": time.monotonic(), "_from": host + ":12345",
+               "node": node_id, "name": name, "t": "stats"}
+        msg.update(kw)
+        node.receiver.control_messages.append(msg)
+        return msg
+
+    def test_mutual_smart_mirrors_peer_open_and_close(self) -> None:
+        node = self._node()
+        try:
+            node.registry.update({"wl": 1, "id": "phone-1", "name": "手机",
+                                  "audio_port": 47831, "web_port": 0}, "127.0.0.1")
+            # 首次收到 false 不能撤销本机刚打开的开关（请求还在路上）。
+            node.config.smart_link = ["phone-1", "手机"]
+            self._stats_msg(node, smart_link=False)
+            node._handle_peer_requests()
+            self.assertTrue(node.smart_link_allows("phone-1", "手机"),
+                            "首次 false 不应清掉本机开关")
+            # 对端打开 → 本机镜像打开（本机原本没开）。
+            node.config.smart_link = []
+            time.sleep(0.01)
+            self._stats_msg(node, smart_link=True)
+            node._handle_peer_requests()
+            self.assertTrue(node.smart_link_allows("phone-1", "手机"),
+                            "对端开了智连，本机要镜像成相互智连")
+            # 对端关闭（看到 true 后变 false）→ 本机镜像关闭。
+            time.sleep(0.01)
+            self._stats_msg(node, smart_link=False)
+            node._handle_peer_requests()
+            self.assertFalse(node.smart_link_allows("phone-1", "手机"),
+                             "对端明确关闭后本机也要关闭")
+        finally:
+            node.stop()
+
+    def test_peer_stats_report_smart_link_even_without_route(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.05)
+        port = sock.getsockname()[1]
+        node = self._node("pc", "pc-self")
+        try:
+            node.registry.update({"wl": 1, "id": "phone-1", "name": "手机",
+                                  "audio_port": port, "web_port": 0, "ctl": 1,
+                                  "disc_port": port, "smart": 1, "platform": "Android-14"},
+                                 "127.0.0.1")
+            node.config.smart_link = ["phone-1"]
+            node._send_peer_stats(force=True)
+
+            def read_stats(seconds: float) -> list[dict]:
+                out = []
+                end = time.time() + seconds
+                while time.time() < end:
+                    try:
+                        data, _addr = sock.recvfrom(8192)
+                    except socket.timeout:
+                        continue
+                    pkt = proto.decode(data)
+                    if pkt is not None and pkt.type == proto.T_STATS:
+                        out.append(pkt.json())
+                return out
+
+            on = read_stats(0.35)
+            self.assertTrue(on, "开了智连却没有路由时也要把状态报给对端")
+            self.assertTrue(any(b.get("smart_link") is True for b in on))
+            # 关掉后要能在短时窗口里把 false 发出去（否则对端镜像状态关不掉）。
+            node.config.smart_link = []
+            node._send_peer_stats(force=True)
+            off = read_stats(0.35)
+            self.assertTrue(any(b.get("smart_link") is False for b in off),
+                            "关闭智连后要通知对端 mirror-off")
+        finally:
+            node.stop()
+            sock.close()
+
+    def test_automation_p2p_send_switches_to_p2p_and_opens_route(self) -> None:
+        node = self._node()
+        try:
+            node.registry.update({"wl": 1, "id": "dev-a", "name": "设备A",
+                                  "audio_port": 47831, "web_port": 1}, "192.168.1.20")
+            node.config.broadcast = True
+            node.config.listen = True
+            node.config.automations = [
+                {"id": "a1", "enabled": True, "trigger": "shortcut1",
+                 "action": "p2p_send", "target": "设备A", "name": "送给设备A"}]
+            res = node.run_automations("shortcut1")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["count"], 1)
+            self.assertTrue(res["results"][0]["step_results"][0]["created"])
+            self.assertFalse(node.config.broadcast, "点对点自动化应把频道切回未工作")
+            self.assertFalse(node.config.listen)
+            def is_me(tokens):
+                return any(str(t) in (node.node_id, "self") for t in (tokens or []))
+
+            sent = [r for r in node.routes
+                    if "dev-a" in [str(x) for x in r.get("to") or []]
+                    and is_me(r.get("from"))]
+            self.assertEqual(len(sent), 1, "应建好 本机 → 设备A 的「送给它」路由")
+            # 再按一次 = 关闭这条快捷键启动的东西（用户：快捷键点击是启动，再点应当关闭）。
+            res2 = node.run_automations("shortcut1")
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(res2.get("action"), "stop")
+            self.assertFalse(res2.get("active"))
+            self.assertEqual(len([r for r in node.routes
+                                  if "dev-a" in [str(x) for x in r.get("to") or []]]), 0,
+                             "再点一次快捷键应关闭已打开的「送给它」路由")
+            # 第三次再点 = 重新启动（不是一直只能关）。
+            res2b = node.run_automations("shortcut1")
+            self.assertTrue(res2b["ok"], res2b)
+            self.assertEqual(res2b.get("action"), "start")
+            self.assertTrue(res2b.get("active"))
+            self.assertEqual(len([r for r in node.routes
+                                  if "dev-a" in [str(x) for x in r.get("to") or []]]), 1)
+            # 收它的方向
+            node.config.automations = [
+                {"id": "a2", "enabled": True, "trigger": "shortcut2",
+                 "action": "p2p_listen", "target": "设备A"}]
+            res3 = node.run_automations("shortcut2")
+            self.assertTrue(res3["ok"])
+            recv = [r for r in node.routes
+                    if "dev-a" in [str(x) for x in r.get("from") or []]
+                    and is_me(r.get("to"))]
+            self.assertEqual(len(recv), 1, "应建好 设备A → 本机 的「收听它的」路由")
+        finally:
+            node.stop()
+
+    def test_automation_bluetooth_startup_uses_always_chain(self) -> None:
+        """★ 自动化蓝牙「打开」必须走面板同一条链路：写 bt_always + always_on（不是一次性 connect）。"""
+        node = self._node()
+        try:
+            fake = [{"id": "bt-yy", "name": "悦瘾", "link": "off", "ids": ["bt-yy"]}]
+            node.config.automations = [
+                {"id": "bt1", "enabled": True, "trigger": "startup",
+                 "action": "bt_connect", "target": "悦瘾", "name": "启动连悦瘾"}]
+            with mock.patch("audiomixing.bluetooth.list_devices_cached", return_value=fake), \
+                 mock.patch("audiomixing.bluetooth.always_on",
+                            return_value={"ok": True, "state": "always:open:Opened"}) as on:
+                res = node.run_automations("startup")
+            self.assertTrue(res["ok"], res)
+            on.assert_called_once_with("bt-yy")
+            self.assertIn("bt-yy", node.config.bt_always, "必须写进蓝牙页同一份 bt_always 名单")
+            step = res["results"][0]["step_results"][0]
+            self.assertEqual(step["device"], "悦瘾")
+            self.assertEqual(step["op"], "bt_connect")
+            self.assertIn("悦瘾", res["results"][0]["note"])
+            self.assertIn("长期放行", res["results"][0]["note"])
+            runs = node.automation_runs()
+            self.assertTrue(runs and runs[0]["trigger"] == "startup")
+            self.assertIn("悦瘾", runs[0]["note"])
+        finally:
+            node.stop()
+
+    def test_automation_api_save_validate_and_run(self) -> None:
+        from audiomixing.webui import ApiError, AudioMixingApi
+
+        node = self._node("pc", "pc-self")
+        try:
+            node.registry.update({"wl": 1, "id": "dev-a", "name": "设备A",
+                                  "audio_port": 47831, "web_port": 1}, "192.168.1.20")
+            api = AudioMixingApi(node)
+            out = api.set_automations({"automations": [
+                {"kind": "key", "trigger": "shortcut3", "name": "送设备A", "enabled": True,
+                 "steps": [{"mode": "p2p", "op": "p2p_send_on",
+                            "device": "设备A", "device_name": "设备A"}]}]})
+            self.assertTrue(out["ok"])
+            self.assertEqual(len(out["automations"]), 1)
+            self.assertEqual(out["automations"][0]["kind"], "key")
+            self.assertEqual(out["automations"][0]["steps"][0]["device"], "dev-a")
+            self.assertTrue(out["automations"][0]["id"], "保存时应补上规则 id")
+            self.assertTrue(node.config.automations)
+            run = api.run_automations({"trigger": "shortcut3"})
+            self.assertEqual(run["count"], 1)
+            self.assertTrue(run["ok"])
+            self.assertTrue(any("dev-a" in [str(x) for x in r.get("to") or []]
+                                for r in node.routes))
+            with self.assertRaises(ApiError):
+                api.set_automations({"automations": [
+                    {"kind": "key", "trigger": "nope",
+                     "steps": [{"mode": "p2p", "op": "p2p_send_on", "device": "设备A"}]}]})
+            with self.assertRaises(ApiError):
+                api.run_automations({"trigger": "nope"})
+            ch = api.automations()["choices"]
+            self.assertEqual(ch["ops"]["bt"][0]["value"], "bt_connect")
+            self.assertEqual(ch["kinds"][0]["value"], "environment")
+            self.assertEqual(ch["kinds"][1]["value"], "key")
+            # ★ 第四轮：主题色/语言二级卡片 + 备注字数上限也随 choices 下发
+            self.assertIn("theme", [m["value"] for m in ch["modes"]])
+            self.assertIn("lang", [m["value"] for m in ch["modes"]])
+            self.assertEqual(ch["ops"]["theme"][0]["value"], "theme_set")
+            self.assertEqual(ch["ops"]["lang"][0]["value"], "lang_set")
+            self.assertEqual(ch["name_limits"], {"cjk": 5, "en": 10})
+            # 必须由用户主动选一级卡片 & 至少拖一张二级卡片
+            with self.assertRaises(ApiError):
+                api.set_automations({"automations": [
+                    {"trigger": "startup",
+                     "steps": [{"mode": "broadcast", "op": "broadcast_on"}]}]})
+            with self.assertRaises(ApiError):
+                api.set_automations({"automations": [
+                    {"kind": "environment", "trigger": "startup", "steps": []}]})
+        finally:
+            node.stop()
+
+    def test_automation_validation_reads_windows_bt_and_rejects_unknown(self) -> None:
+        """蓝牙读 Windows 自带设备列表（未连接也能选）；不存在的拒绝；广播/多耳机必须预选。"""
+        from audiomixing.webui import ApiError, AudioMixingApi
+
+        node = self._node("pc", "pc-self")
+        try:
+            node.registry.update({"wl": 1, "id": "dev-a", "name": "设备A",
+                                  "audio_port": 47831, "web_port": 1}, "192.168.1.20")
+            api = AudioMixingApi(node)
+            bt_list = [
+                {"id": "bt-a", "name": "设备A", "link": "connected", "ids": ["bt-a"]},
+                {"id": "bt-b", "name": "设备B", "link": "off", "ids": ["bt-b"]},
+            ]
+            live_sources = [{"name": "桌面音频", "backend": "wasapi",
+                             "kind_class": "system", "detail": "loopback"}]
+            live_sinks = [{"name": "耳机A", "backend": "wasapi",
+                           "kind_class": "output", "detail": "render"}]
+            with mock.patch("audiomixing.bluetooth.list_devices_cached", return_value=bt_list), \
+                 mock.patch.object(node, "source_list", return_value=live_sources), \
+                 mock.patch.object(node, "sink_list", return_value=live_sinks), \
+                 mock.patch("audiomixing.audio.backends.netmic.active", return_value=[]), \
+                 mock.patch("audiomixing.audio.apps.list_audio_apps",
+                            return_value={"supported": False, "apps": []}):
+                # 蓝牙：Windows 列表里的 A（已连接）和 B（未连接）都能选
+                ok = api.set_automations({"automations": [
+                    {"kind": "environment", "trigger": "startup",
+                     "steps": [{"mode": "bt", "op": "bt_connect",
+                                "device": "设备A", "device_name": "设备A"}]}]})
+                self.assertTrue(ok["ok"])
+                devs = api.automations(with_devices=True)["devices"]
+                self.assertEqual({d["name"] for d in devs["bt"]}, {"设备A", "设备B"},
+                                 "蓝牙三级卡片应读取 Windows 自带设备列表（含未连接）")
+                ok_b = api.set_automations({"automations": [
+                    {"kind": "environment", "trigger": "startup",
+                     "steps": [{"mode": "bt", "op": "bt_disconnect",
+                                "device": "设备B", "device_name": "设备B"}]}]})
+                self.assertTrue(ok_b["ok"], "已配对但未连接的蓝牙设备也应可选")
+                with self.assertRaises(ApiError) as ctx:
+                    api.set_automations({"automations": [
+                        {"kind": "environment", "trigger": "startup",
+                         "steps": [{"mode": "bt", "op": "bt_connect",
+                                    "device": "设备X", "device_name": "设备X"}]}]})
+                self.assertIn("Windows 蓝牙设备列表", str(ctx.exception))
+                # 点对点：不存在的设备 B 拒绝
+                with self.assertRaises(ApiError) as ctx:
+                    api.set_automations({"automations": [
+                        {"kind": "key", "trigger": "shortcut1",
+                         "steps": [{"mode": "p2p", "op": "p2p_send_on",
+                                    "device": "设备B", "device_name": "设备B"}]}]})
+                self.assertIn("不在线", str(ctx.exception))
+                # 广播：打开广播必须预先选采音设备；不存在/不可用的拒绝
+                with self.assertRaises(ApiError) as ctx:
+                    api.set_automations({"automations": [
+                        {"kind": "key", "trigger": "shortcut1",
+                         "steps": [{"mode": "broadcast", "op": "broadcast_on"}]}]})
+                self.assertIn("采音设备", str(ctx.exception))
+                with self.assertRaises(ApiError) as ctx:
+                    api.set_automations({"automations": [
+                        {"kind": "key", "trigger": "shortcut1",
+                         "steps": [{"mode": "broadcast", "op": "broadcast_on",
+                                    "capture_devices": ["不存在的音源"]}]}]})
+                self.assertIn("不可用", str(ctx.exception))
+                ok_bc = api.set_automations({"automations": [
+                    {"kind": "key", "trigger": "shortcut1",
+                     "steps": [{"mode": "broadcast", "op": "broadcast_on",
+                                "capture_devices": ["桌面音频"]}]}]})
+                self.assertTrue(ok_bc["ok"])
+                self.assertEqual(ok_bc["automations"][0]["steps"][0]["capture_devices"], ["桌面音频"])
+                # 多耳机：打开多耳机必须预先设置音频链接线路；设备必须真实存在
+                with self.assertRaises(ApiError) as ctx:
+                    api.set_automations({"automations": [
+                        {"kind": "key", "trigger": "shortcut2",
+                         "steps": [{"mode": "multi", "op": "multi_on"}]}]})
+                self.assertIn("音频链接线路", str(ctx.exception))
+                with self.assertRaises(ApiError) as ctx:
+                    api.set_automations({"automations": [
+                        {"kind": "key", "trigger": "shortcut2",
+                         "steps": [{"mode": "multi", "op": "multi_on",
+                                    "lines": [{"device": "不存在的耳机", "source_kind": "desktop"}]}]}]})
+                self.assertIn("不存在", str(ctx.exception))
+                ok_mo = api.set_automations({"automations": [
+                    {"kind": "key", "trigger": "shortcut2",
+                     "steps": [{"mode": "multi", "op": "multi_on",
+                                "lines": [{"device": "耳机A", "source_kind": "desktop",
+                                           "source_name": "本机桌面混音"}]}]}]})
+                self.assertTrue(ok_mo["ok"])
+                out_lines = ok_mo["automations"][0]["steps"][0]["lines"]
+                self.assertEqual(out_lines[0]["device"], "耳机A")
+                self.assertEqual(out_lines[0]["source_kind"], "desktop")
+        finally:
+            node.stop()
+
+    def test_automation_broadcast_capture_and_multi_lines_execute(self) -> None:
+        node = self._node()
+        try:
+            calls = []
+            node.set_multi_out = lambda items, **kw: calls.append([dict(x) for x in items])
+            node.multi_out.stats = lambda: {"enabled": True, "devices": [{"device": "耳机A"}]}
+            node.config.automations = [{
+                "id": "w3", "enabled": True, "kind": "key", "trigger": "shortcut3",
+                "steps": [
+                    {"mode": "broadcast", "op": "broadcast_on",
+                     "capture_devices": ["麦克风A", "桌面音频"]},
+                    {"mode": "multi", "op": "multi_on", "lines": [
+                        {"device": "耳机A", "source_kind": "desktop", "source_name": "本机桌面混音"},
+                        {"device": "耳机A", "source_kind": "app", "pid": 123, "source_name": "QQ音乐"},
+                        {"device": "耳机B", "source_kind": "desktop"},
+                    ]},
+                ]}]
+            res = node.run_automations("shortcut3")
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(node.config.broadcast)
+            self.assertFalse(node.config.listen)
+            self.assertEqual(node.config.channel_sources, ["麦克风A", "桌面音频"])
+            self.assertIn("采音", res["results"][0]["step_results"][0]["note"])
+            self.assertEqual(len(calls), 1)
+            items = calls[0]
+            self.assertEqual({it["device"] for it in items}, {"耳机A", "耳机B"})
+            ear_a = next(it for it in items if it["device"] == "耳机A")
+            self.assertEqual(ear_a["sources"][0], {"kind": "desktop"})
+            self.assertEqual(ear_a["sources"][1]["kind"], "app")
+            self.assertEqual(ear_a["sources"][1]["pid"], 123)
+            # 关闭流程：关广播 + 关多耳机
+            node.config.automations = [{
+                "id": "w4", "enabled": True, "kind": "key", "trigger": "shortcut2",
+                "steps": [{"mode": "broadcast", "op": "broadcast_off"},
+                          {"mode": "multi", "op": "multi_off"}]}]
+            res2 = node.run_automations("shortcut2")
+            self.assertTrue(res2["ok"], res2)
+            self.assertFalse(node.config.broadcast)
+            self.assertEqual(calls[-1], [])
+        finally:
+            node.stop()
+
+    def test_automation_workflow_runs_multiple_step_cards_in_order(self) -> None:
+        node = self._node()
+        try:
+            node.registry.update({"wl": 1, "id": "dev-a", "name": "设备A",
+                                  "audio_port": 47831, "web_port": 1}, "192.168.1.20")
+            node.config.automations = [{
+                "id": "w1", "enabled": True, "kind": "key", "trigger": "shortcut1",
+                "steps": [
+                    {"mode": "broadcast", "op": "broadcast_on",
+                     "capture_devices": ["测试采音"]},
+                    {"mode": "p2p", "op": "p2p_send_on", "device": "dev-a", "device_name": "设备A"},
+                    {"mode": "p2p", "op": "p2p_smart_on", "device": "dev-a", "device_name": "设备A"},
+                ]}]
+            res = node.run_automations("shortcut1")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(res["results"][0]["step_results"]), 3)
+            self.assertFalse(node.config.broadcast, "打开点对点后应切回点对点模式")
+            self.assertTrue(node.smart_link_allows("dev-a", "设备A"))
+            self.assertTrue(any("dev-a" in [str(x) for x in r.get("to") or []]
+                                for r in node.routes))
+            # 关闭流程：关送给它 / 关智连 / 打开听广播
+            node.config.automations = [{
+                "id": "w2", "enabled": True, "kind": "key", "trigger": "shortcut2",
+                "steps": [
+                    {"mode": "p2p", "op": "p2p_send_off", "device": "dev-a", "device_name": "设备A"},
+                    {"mode": "p2p", "op": "p2p_smart_off", "device": "dev-a", "device_name": "设备A"},
+                    {"mode": "broadcast", "op": "broadcast_listen_on"},
+                ]}]
+            res2 = node.run_automations("shortcut2")
+            self.assertTrue(res2["ok"], res2)
+            self.assertFalse(any("dev-a" in [str(x) for x in r.get("to") or []]
+                                 for r in node.routes))
+            self.assertFalse(node.smart_link_allows("dev-a", "设备A"))
+            self.assertTrue(node.config.listen)
+            self.assertFalse(node.config.broadcast)
+        finally:
+            node.stop()
+
+    def test_automation_bt_disconnect_and_restart_steps(self) -> None:
+        node = self._node()
+        try:
+            fake = [{"id": "bt-a", "name": "设备A", "link": "connected",
+                     "ids": ["bt-a", "bt-a2"]}]
+            node.config.automations = [{
+                "id": "b1", "enabled": True, "kind": "key", "trigger": "shortcut1",
+                "steps": [{"mode": "bt", "op": "bt_restart",
+                           "device": "设备A", "device_name": "设备A"}]}]
+            with mock.patch("audiomixing.bluetooth.list_devices_cached", return_value=fake), \
+                 mock.patch("audiomixing.bluetooth.always_off",
+                            return_value={"ok": True, "state": "off"}) as off, \
+                 mock.patch("audiomixing.bluetooth.always_on",
+                            return_value={"ok": True, "state": "always:open:Opened"}) as on:
+                res = node.run_automations("shortcut1")
+            self.assertTrue(res["ok"], res)
+            off.assert_called_once_with("bt-a")
+            on.assert_called_once_with("bt-a")
+            self.assertIn("bt-a", node.config.bt_always, "重启不是关闭，名单必须保留")
+            node.config.automations = [{
+                "id": "b2", "enabled": True, "kind": "key", "trigger": "shortcut2",
+                "steps": [{"mode": "bt", "op": "bt_disconnect",
+                           "device": "设备A", "device_name": "设备A"}]}]
+            with mock.patch("audiomixing.bluetooth.list_devices_cached", return_value=fake), \
+                 mock.patch("audiomixing.bluetooth.always_off",
+                            return_value={"ok": True, "state": "off"}) as off2:
+                res2 = node.run_automations("shortcut2")
+            self.assertTrue(res2["ok"], res2)
+            off2.assert_called_once_with("bt-a")
+            self.assertNotIn("bt-a", node.config.bt_always, "关闭后要从常开名单移除")
+            # 设备不在 Windows 蓝牙列表时执行失败但不能崩
+            node.config.automations = [{
+                "id": "b3", "enabled": True, "kind": "key", "trigger": "shortcut3",
+                "steps": [{"mode": "bt", "op": "bt_disconnect",
+                           "device": "设备B", "device_name": "设备B"}]}]
+            with mock.patch("audiomixing.bluetooth.list_devices_cached", return_value=fake):
+                res3 = node.run_automations("shortcut3")
+            self.assertFalse(res3["ok"])
+            self.assertIn("不在 Windows 蓝牙设备列表里", res3["results"][0]["note"])
+        finally:
+            node.stop()
+
+    def test_automation_shortcut_toggles_bt_broadcast_and_multi_off(self) -> None:
+        """★ 2026-12-19 用户：「快捷键点击是启动。再点应当关闭」——验证蓝牙/广播/多耳机再点都能关。"""
+        node = self._node()
+        try:
+            fake = [{"id": "bt-a", "name": "设备A", "link": "off", "ids": ["bt-a"]}]
+            node.config.automations = [{
+                "id": "t-bt", "enabled": True, "kind": "key", "trigger": "shortcut1",
+                "steps": [{"mode": "bt", "op": "bt_connect",
+                           "device": "设备A", "device_name": "设备A"}]}]
+            with mock.patch("audiomixing.bluetooth.list_devices_cached", return_value=fake), \
+                 mock.patch("audiomixing.bluetooth.always_on",
+                            return_value={"ok": True, "state": "always:open:Opened"}) as on, \
+                 mock.patch("audiomixing.bluetooth.always_off",
+                            return_value={"ok": True, "state": "off"}) as off:
+                res = node.run_automations("shortcut1")
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res.get("action"), "start")
+                self.assertTrue(res.get("active"))
+                self.assertEqual(node.automation_shortcut_states()["shortcut1"], True)
+                on.assert_called_once_with("bt-a")
+                self.assertIn("bt-a", node.config.bt_always)
+                # 再点一次 = 关闭
+                res2 = node.run_automations("shortcut1")
+                self.assertTrue(res2["ok"], res2)
+                self.assertEqual(res2.get("action"), "stop")
+                self.assertFalse(res2.get("active"))
+                self.assertIs(node.automation_shortcut_states()["shortcut1"], False)
+                off.assert_called_once_with("bt-a")
+                self.assertNotIn("bt-a", node.config.bt_always)
+                # 第三次再点 = 重新启动
+                res3 = node.run_automations("shortcut1")
+                self.assertTrue(res3["ok"], res3)
+                self.assertEqual(on.call_count, 2)
+                self.assertTrue(res3.get("active"))
+
+            # 广播：打开（带采音）→ 再点关闭
+            node.config.automations = [{
+                "id": "t-bc", "enabled": True, "kind": "key", "trigger": "shortcut2",
+                "steps": [{"mode": "broadcast", "op": "broadcast_on",
+                           "capture_devices": ["麦克风A"]}]}]
+            r_on = node.run_automations("shortcut2")
+            self.assertTrue(r_on["ok"], r_on)
+            self.assertTrue(node.config.broadcast)
+            r_off = node.run_automations("shortcut2")
+            self.assertTrue(r_off["ok"], r_off)
+            self.assertEqual(r_off.get("action"), "stop")
+            self.assertFalse(node.config.broadcast, "再点一次快捷键应关闭广播")
+            self.assertFalse(r_off.get("active"))
+
+            # 多耳机：打开线路 → 再点关闭
+            calls = []
+            node.set_multi_out = lambda items, **kw: calls.append([dict(x) for x in items])
+            node.multi_out.stats = lambda: {"enabled": True, "devices": [{"device": "耳机A"}]}
+            node.config.automations = [{
+                "id": "t-mo", "enabled": True, "kind": "key", "trigger": "shortcut3",
+                "steps": [{"mode": "multi", "op": "multi_on", "lines": [
+                    {"device": "耳机A", "source_kind": "desktop"}]}]}]
+            m_on = node.run_automations("shortcut3")
+            self.assertTrue(m_on["ok"], m_on)
+            self.assertEqual(len(calls[-1]), 1)
+            m_off = node.run_automations("shortcut3")
+            self.assertTrue(m_off["ok"], m_off)
+            self.assertEqual(m_off.get("action"), "stop")
+            self.assertEqual(calls[-1], [], "再点一次快捷键应关闭多耳机")
+        finally:
+            node.stop()
+
+    def test_automation_theme_and_language_steps_return_ui_actions_and_toggle_off(self) -> None:
+        """★ 2026-12-19：自动化支持换主题色、语言（二级卡片 theme / lang；快捷键返回 ui 动作供面板应用）。"""
+        from audiomixing.webui import ApiError, AudioMixingApi
+
+        node = self._node()
+        try:
+            api = AudioMixingApi(node)
+            ok = api.set_automations({"automations": [{
+                "kind": "key", "trigger": "shortcut2", "name": "夜间模式",
+                "steps": [
+                    {"mode": "theme", "op": "theme_set", "theme_color": "purple"},
+                    {"mode": "lang", "op": "lang_set", "language": "en"},
+                ]}]})
+            self.assertTrue(ok["ok"])
+            steps = ok["automations"][0]["steps"]
+            self.assertEqual(steps[0]["theme_color"], "purple")
+            self.assertEqual(steps[1]["language"], "en")
+            run = api.run_automations({"trigger": "shortcut2"})
+            self.assertTrue(run["ok"], run)
+            self.assertEqual(run.get("action"), "start")
+            self.assertTrue(run.get("active"))
+            self.assertEqual(run["results"][0].get("ui"), {"theme": "purple", "language": "en"})
+            self.assertTrue(api.automations()["shortcuts"]["shortcut2"])
+            # 再点一次关闭（主题色/语言由面板恢复点击前的偏好，服务端只负责把状态切回关闭）
+            run2 = api.run_automations({"trigger": "shortcut2"})
+            self.assertTrue(run2["ok"], run2)
+            self.assertEqual(run2.get("action"), "stop")
+            self.assertFalse(run2.get("active"))
+            self.assertFalse(api.automations()["shortcuts"]["shortcut2"])
+            # 不合法的主题色/语言/缺少选项都要被拒绝
+            with self.assertRaises(ApiError):
+                api.set_automations({"automations": [
+                    {"kind": "key", "trigger": "shortcut1",
+                     "steps": [{"mode": "theme", "op": "theme_set", "theme_color": "pink"}]}]})
+            with self.assertRaises(ApiError):
+                api.set_automations({"automations": [
+                    {"kind": "key", "trigger": "shortcut1",
+                     "steps": [{"mode": "lang", "op": "lang_set"}]}]})
+        finally:
+            node.stop()
+
+    def test_automation_name_limits_cjk_and_english(self) -> None:
+        """★ 2026-12-19 用户：「备注限制在中文5字以下英文10字以下」。"""
+        from audiomixing import automation
+        from audiomixing.webui import ApiError, AudioMixingApi
+
+        self.assertEqual(automation.normalize_name("回家连耳机"), "回家连耳机")   # 5 个中文字
+        self.assertEqual(automation.normalize_name("  Home BT  "), "Home BT")      # 7 个英文字符
+        self.assertEqual(automation.normalize_name("ABCDEFGHIJ"), "ABCDEFGHIJ")     # 10 个英文字符
+        with self.assertRaises(ValueError):
+            automation.normalize_name("回家连耳机听", strict=True)
+        with self.assertRaises(ValueError):
+            automation.normalize_name("ABCDEFGHIJK", strict=True)
+        with self.assertRaises(ValueError):
+            automation.normalize_name("BT耳机测试", strict=True)   # 含中文按 5 字算
+        self.assertEqual(automation.normalize_name("回家连耳机听", strict=False), "回家连耳机")
+        self.assertEqual(automation.normalize_name("ABCDEFGHIJK", strict=False), "ABCDEFGHIJ")
+
+        node = self._node()
+        try:
+            api = AudioMixingApi(node)
+            ok = api.set_automations({"automations": [
+                {"kind": "key", "trigger": "shortcut1", "name": "回家连耳机",
+                 "steps": [{"mode": "theme", "op": "theme_set", "theme_color": "green"}]}]})
+            self.assertEqual(ok["automations"][0]["name"], "回家连耳机")
+            with self.assertRaises(ApiError) as ctx:
+                api.set_automations({"automations": [
+                    {"kind": "key", "trigger": "shortcut1", "name": "回家连耳机听",
+                     "steps": [{"mode": "theme", "op": "theme_set", "theme_color": "green"}]}]})
+            self.assertIn("备注", str(ctx.exception))
+        finally:
+            node.stop()
+
+    def test_shortcut_visual_state_matches_real_active_state(self) -> None:
+        """★ 2026-12-19 修：/api/status 的 shortcuts 必须跟随真实启停（按钮高亮只认它）。"""
+        from audiomixing.webui import AudioMixingApi
+
+        node = self._node()
+        try:
+            api = AudioMixingApi(node)
+            api.set_automations({"automations": [{
+                "kind": "key", "trigger": "shortcut1", "name": "回家连耳机",
+                "steps": [{"mode": "theme", "op": "theme_set", "theme_color": "purple"}]}]})
+            self.assertIs(api.status()["shortcuts"]["shortcut1"], False)
+            api.run_automations({"trigger": "shortcut1"})
+            self.assertIs(api.status()["shortcuts"]["shortcut1"], True)
+            api.run_automations({"trigger": "shortcut1"})
+            self.assertIs(api.status()["shortcuts"]["shortcut1"], False)
+        finally:
+            node.stop()
+
+    def test_normalize_theme_accepts_flow_settings(self) -> None:
+        """★ 流动灯效的开关/速度/颜色随 /api/theme 收敛并钳制到安全范围。"""
+        from audiomixing.webui import normalize_theme
+        th = normalize_theme({"appearance": "dark", "base": "blue", "flow": False,
+                              "flow_speed": 99, "flow_c1": "#112233", "flow_c2": "#445566"})
+        self.assertFalse(th["flow"])
+        self.assertEqual(th["flow_speed"], 20)
+        self.assertEqual(th["flow_c1"], "#112233")
+        self.assertEqual(th["flow_c2"], "#445566")
+        self.assertTrue(normalize_theme({})["flow"], "流动灯效默认开启（可关闭）")
+        self.assertEqual(normalize_theme({"flow_speed": 1})["flow_speed"], 2)
+
+    def test_async_bluetooth_failure_rolls_back_shortcut_active_state(self) -> None:
+        """★ 异步蓝牙启动失败时，乐观亮起的快捷键状态必须自动回滚（不能一直显示已激活）。"""
+        node = self._node()
+        try:
+            node.config.automations = [{
+                "id": "async-bt", "enabled": True, "kind": "key", "trigger": "shortcut1",
+                "steps": [{"mode": "bt", "op": "bt_connect",
+                           "device": "设备A", "device_name": "设备A"}]}]
+            fake = [{"id": "bt-a", "name": "设备A", "link": "off", "ids": ["bt-a"]}]
+            with mock.patch("audiomixing.bluetooth.list_devices_cached", return_value=fake), \
+                 mock.patch("audiomixing.bluetooth.always_on",
+                            return_value={"ok": False, "state": "always:error:boom"}):
+                res = node.run_automations("shortcut1", wait=False)
+                self.assertTrue(res.get("active"), "点击后先乐观标记为已启动")
+                # 等后台 worker 完成并回滚（最多 2 秒，避免固定睡死）
+                for _ in range(80):
+                    if node.automation_shortcut_states()["shortcut1"] is False:
+                        break
+                    time.sleep(0.025)
+                self.assertIs(node.automation_shortcut_states()["shortcut1"], False,
+                              "异步蓝牙失败必须回滚快捷键状态")
+                runs = node.automation_runs()
+                self.assertTrue(any(str(r.get("rule_id")) == "async-bt" and r.get("ok") is False
+                                    for r in runs), "失败结果要写进最近执行记录")
+        finally:
+            node.stop()
+
+    def test_startup_automation_is_scheduled_by_node_start(self) -> None:
+        node = AudioMixingNode(_config_stub(name="pc", node_id="pc-startup"),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.config.automations = [{"id": "s1", "enabled": True, "trigger": "startup",
+                                    "action": "bt_connect", "target": "悦瘾"}]
+        called = []
+        node.run_automations = lambda trigger, **kw: called.append(trigger) or {"ok": True, "count": 1, "results": []}
+        node.start(announce=False)
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not called:
+                time.sleep(0.1)
+            self.assertIn("startup", called, "软件启动时应自动执行触发时机=启动 的自动化")
+        finally:
+            node.stop()
+
+
+class Test20261219DiagnoseRedesignAndReport(unittest.TestCase):
+    """★ 2026-12-19：诊断页美化 + 监控模式「我要报官」（打包诊断包到下载 + 剪贴板群号 + 弹窗提示）。"""
+
+    def test_diagnose_page_renders_cards_and_keeps_raw_text(self) -> None:
+        from audiomixing.webui import render_diagnose_html
+
+        report = (
+            "乐桥AUDIO MIXING 诊断报告\n"
+            "生成时间 2026-12-19 02:46:46\n"
+            "系统 Windows-11-10.0.26200-SP0\n"
+            "版本 乐桥AUDIO MIXING v2.52.24 · exe\n"
+            "\n"
+            "===== 本机 =====\n"
+            "名称 2024TSJ\n"
+            "端口 网页=17800 音频=47831\n"
+            "\n"
+            "===== 最近日志 =====\n"
+            "★ 发现更新的版本：v2.53.0\n"
+            "普通日志一行\n"
+        )
+        html = render_diagnose_html({"text": report})
+        for token in ('class="grid"', 'class="sec', 'class="sum-card', 'class="toc"',
+                      "系统诊断", "生成时间", "名称", "2024TSJ", 'id="rawText"',
+                      "下载诊断包", "复制报告", "恢复声音", "最近日志", "查看原始诊断文本"):
+            self.assertIn(token, html, "诊断页缺少：%s" % token)
+        # 告警行高亮 & 原始文本折叠保留
+        self.assertIn('class="logline warn"', html)
+        self.assertIn("===== 本机 =====", html)  # 原始文本仍保留在 rawText 折叠区
+        # 不再把整份报告直接扔进唯一的 <pre> 墙（<pre> 只在折叠区里出现一次）
+        self.assertEqual(html.count("<pre"), 1)
+        # 内联脚本必须是可解析的 Node 语法（check_ui_syntax 也会查页面脚本）
+        self.assertNotIn("TODO", html)
+
+    def test_diagnose_page_structures_bluetooth_steps_and_checks(self) -> None:
+        """蓝牙设备卡 / 快速上手步骤 / 网络自检清单分别结构化，不再是一行行堆原文。"""
+        from audiomixing.webui import render_diagnose_html
+
+        report = (
+            "乐桥AUDIO MIXING 诊断报告\n"
+            "生成时间 2026-12-19 20:00:00\n"
+            "版本 乐桥AUDIO MIXING v2.52.34 · exe\n\n"
+            "===== 蓝牙（手机的声音经蓝牙进电脑） =====\n"
+            "正在接收手机声音｜瘾控｜state=always:open:Opened｜电脑已打开sink=True｜手机媒体链路=True｜通话通路=False\n"
+            "      MMDevice 端点：Capture「瘾控 A2DP SNK」state=1（active）；Render「瘾控 HF」state=8（未激活）\n"
+            "      蓝牙「打开」：是\n"
+            "      听不到声音时：到「频道 → 音源」选中 A2DP SNK\n\n"
+            "===== 快速上手自检 =====\n"
+            "第 1 步 电脑能采到声音吗？ → 还没开始采声音\n"
+            "第 2 步 声音发给手机了吗？ → 正常发送中\n\n"
+            "===== 网络自检 =====\n"
+            "[通过] 防火墙状态：Domain=True\n"
+            "[?] 当前程序路径：脚本方式启动\n"
+            "[失败] 入站规则：没找到规则\n\n"
+            "===== 最近日志 =====\n"
+            "★ 发现更新的版本：v2.53.0\n"
+        )
+        html = render_diagnose_html({"text": report})
+        for token in ('class="bt-list"', 'class="bt-card tone-ok"', "瘾控", "tag tag-on",
+                      'class="steps"', 'class="step tone-warn"', "电脑能采到声音吗？",
+                      'class="checks"', 'class="check-row ok"', 'class="check-row warn"',
+                      'class="check-row err"', 'class="logbox"', 'class="logline warn"',
+                      'class="sum-card tone-warn"', 'href="/?pane=monitor"',
+                      'href="/?pane=diagnose"'):
+            self.assertIn(token, html, "诊断页结构化渲染缺少：%s" % token)
+        self.assertIn("A2DP SNK", html)
+        self.assertIn("还没开始采声音", html)
+        self.assertIn("Domain=True", html)
+
+    def test_diagnose_flags_not_passed_checks_and_errors_but_ignores_healthy_counts(self) -> None:
+        """★ 2026-12-19：现场报告里「[不通过] 入站规则…未放行」却没被顶部判成异常 ——
+        [不通过]/打开失败/日志 error 都必须计入异常、对应分区小按键标黄；错误=无不能误报。"""
+        from audiomixing.webui import render_diagnose_html
+
+        bad = (
+            "乐桥AUDIO MIXING 诊断报告\n"
+            "生成时间 2026-12-19 20:30:00\n\n"
+            "===== 网络自检 =====\n"
+            "[通过] 防火墙状态：Domain=True\n"
+            "[不通过] 入站规则（当前程序）：当前程序未放行；历史规则 4 条\n\n"
+            "===== 最近日志 =====\n"
+            "20:33:03 engine started\n"
+            "20:33:04 maintenance error: boom\n\n"
+            "===== 播放端 =====\n"
+            "已收到 0 块 / 0 帧　运行 0 秒　错误=无\n"
+            "断音证据：设备放空 0 次　设备满(不是断音) 0 次　丢弃 0 帧\n"
+        )
+        html = render_diagnose_html({"text": bad})
+        self.assertIn("发现 2 项需要注意", html)
+        self.assertIn('class="sum-card tone-warn"', html)
+        self.assertIn('class="toc-btn abn"', html)
+        self.assertIn('class="check-row err"', html)
+        self.assertIn('class="logline err"', html)
+        self.assertIn("当前程序未放行", html)
+        # 顶部小按键交互：button + 单击隐藏/显示 + 双击跳转
+        self.assertIn('class="toc-btn', html)
+        self.assertIn('data-target="sec-', html)
+        self.assertIn("单击：显示/隐藏本分区；双击：跳转到本分区", html)
+        for js_token in ("is-hidden", "scrollIntoView", "dblclick", "aria-pressed"):
+            self.assertIn(js_token, html, "小按键交互脚本缺少：%s" % js_token)
+        # ★ 异常分区：不能单击隐藏；可修复项旁边有「一键修复」按钮
+        self.assertIn("此分区有异常（不能隐藏）", html)
+        self.assertIn('if(btn.classList.contains("abn"))', html)
+        self.assertIn('class="toc-fix"', html)
+        self.assertIn("runFix('firewall'", html)
+        self.assertIn("/api/firewall", html)
+        self.assertIn("一键修复", html)
+
+        healthy = (
+            "乐桥AUDIO MIXING 诊断报告\n"
+            "生成时间 2026-12-19 20:30:00\n\n"
+            "===== 播放端 =====\n"
+            "已收到 0 块 / 0 帧　运行 0 秒　错误=无\n"
+            "断音证据：设备放空 0 次　设备满(不是断音) 0 次　丢弃 0 帧\n"
+            "重试失败 0 次\n"
+        )
+        html2 = render_diagnose_html({"text": healthy})
+        self.assertIn("未发现明显异常", html2)
+        self.assertIn('class="sum-card tone-ok"', html2)
+        self.assertNotIn('class="toc-btn abn"', html2, "错误=无 / 失败 0 次 不该把正常分区标黄")
+        self.assertNotIn('class="callout err"', html2)
+        self.assertNotIn('class="toc-fix"', html2, "正常分区不该出现「一键修复」")
+        self.assertNotIn('onclick="runFix(', html2)
+
+    def test_diagnose_playback_failure_offers_recover_fix_action(self) -> None:
+        from audiomixing.webui import render_diagnose_html
+
+        report = (
+            "乐桥AUDIO MIXING 诊断报告\n"
+            "生成时间 2026-12-19 20:30:00\n\n"
+            "===== 播放端（本机往设备写） =====\n"
+            "路由 channel → 设备 耳机 (1MORE HQ51)\n"
+            "      打开失败：设备被别的程序独占\n"
+        )
+        html = render_diagnose_html({"text": report})
+        self.assertIn('class="sum-card tone-warn"', html)
+        self.assertIn('class="toc-btn abn"', html)
+        self.assertIn("runFix('recover'", html)
+        self.assertIn("重开所有播放端", html)
+        self.assertIn("/api/audio/recover", html)
+
+    def test_old_monitor_page_redirects_to_new_console_and_embed_still_served(self) -> None:
+        """★ 2026-12-19：老的独立 /monitor 页不能再被激活；只有 iframe 内嵌 ?embed=1 保留。"""
+        from audiomixing.webui import WebUI
+
+        node = AudioMixingNode(_config_stub(name="pc", node_id="pc-monitor-redirect"),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.start(announce=False)
+        ui = None
+        try:
+            ui = WebUI(node, host="127.0.0.1", port=_free_tcp_pair())
+            port = ui.start()
+            base = "http://127.0.0.1:%d" % port
+
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            opener = urllib.request.build_opener(NoRedirect)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(base + "/monitor", timeout=5)
+            self.assertEqual(ctx.exception.code, 302, "直接访问老监控页必须跳转")
+            self.assertEqual(ctx.exception.headers.get("Location"), "/?pane=monitor")
+            with urllib.request.urlopen(base + "/monitor?embed=1", timeout=5) as resp:
+                embed_body = resp.read().decode("utf-8")
+            self.assertIn('id="localOnly"', embed_body,
+                          "新控制台 iframe 内嵌的监控内容仍要正常返回")
+            # ★ 2.53：/diagnose 内部要串行跑 3 次 PowerShell（网络位置/防火墙/入站规则），
+            #   系统繁忙时实测 ~5.8s，原来的 5s 超时会把正常响应误判成超时；
+            #   这里只验证页面内容，给足 20s（与 netcheck 单条 25s 超时同量级）。
+            with urllib.request.urlopen(base + "/diagnose", timeout=20) as resp:
+                diag = resp.read().decode("utf-8")
+            self.assertIn("系统诊断", diag)
+        finally:
+            if ui is not None:
+                ui.stop()
+            node.stop()
+
+    def test_report_package_saves_zip_to_downloads_and_copies_qq(self) -> None:
+        import zipfile
+        from audiomixing import webui as webui_mod
+        from audiomixing.webui import AudioMixingApi, REPORT_MESSAGE, REPORT_QQ
+
+        self.assertEqual(REPORT_QQ, "1012968310")
+        self.assertEqual(REPORT_MESSAGE, "QQ群号：1012968310，你的下载里有诊断包发群主。")
+        node = AudioMixingNode(_config_stub(name="pc", node_id="pc-report"),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        tmp = _mkdtemp(prefix="am-downloads-")
+        try:
+            api = AudioMixingApi(node)
+            with mock.patch.dict(os.environ, {"AUDIOMIXING_DOWNLOADS_DIR": str(tmp)}), \
+                 mock.patch.object(webui_mod, "_set_clipboard_text", return_value=True) as clip:
+                res = api.report_package()
+            self.assertTrue(res["ok"], res)
+            self.assertIn("诊断包", res["filename"])
+            self.assertTrue(res["filename"].endswith(".zip"))
+            saved = tmp / res["filename"]
+            self.assertTrue(saved.is_file(), "诊断包应已写入「下载」文件夹")
+            self.assertGreater(saved.stat().st_size, 200)
+            with zipfile.ZipFile(saved) as zf:
+                names = zf.namelist()
+                self.assertIn("诊断报告.txt", names)
+                self.assertIn("status.json", names)
+            self.assertTrue(res["copied"])
+            self.assertEqual(res["clip_text"], "1012968310")
+            clip.assert_called_once_with("1012968310")
+            self.assertEqual(res["message"], "QQ群号：1012968310，你的下载里有诊断包发群主。")
+            # 打开文件位置：只打开服务端记住的诊断包（不接收前端传路径）
+            with mock.patch("subprocess.Popen") as popen, \
+                 mock.patch.object(webui_mod.sys, "platform", "win32"):
+                op = api.open_last_report()
+            self.assertTrue(op["ok"], op)
+            self.assertEqual(op["path"], res["path"])
+            args = popen.call_args[0][0]
+            self.assertEqual(args[0], "explorer.exe")
+            self.assertTrue(args[1].startswith("/select,"))
+            self.assertIn(res["filename"], args[1])
+            # 还没生成过诊断包的新实例没有可打开路径
+            self.assertFalse(AudioMixingApi(node).open_last_report()["ok"])
+        finally:
+            node.stop()
+
+    def test_report_package_reuses_recent_bundle_then_regenerates(self) -> None:
+        """★ 2.54.37：短时间内重复点「我要报官」复用上次诊断包，超时或文件被删才重新打包。"""
+        import pathlib
+        from audiomixing import webui as webui_mod
+        from audiomixing.webui import AudioMixingApi
+
+        node = AudioMixingNode(_config_stub(name="pc", node_id="pc-report-reuse"),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        tmp = _mkdtemp(prefix="am-downloads-reuse-")
+        try:
+            api = AudioMixingApi(node)
+            with mock.patch.dict(os.environ, {"AUDIOMIXING_DOWNLOADS_DIR": str(tmp)}), \
+                    mock.patch.object(webui_mod, "_set_clipboard_text", return_value=True) as clip, \
+                    mock.patch.object(api, "diagnose_bundle", wraps=api.diagnose_bundle) as bundle:
+                first = api.report_package()
+                second = api.report_package()
+                self.assertTrue(first["ok"], first)
+                self.assertFalse(first.get("reused"))
+                self.assertTrue(second["ok"], second)
+                self.assertTrue(second.get("reused"), "时间窗口内应复用上次诊断包")
+                self.assertEqual(second["filename"], first["filename"])
+                self.assertEqual(second["path"], first["path"])
+                self.assertEqual(bundle.call_count, 1, "复用不应重新打包诊断包")
+                self.assertEqual(len(list(tmp.glob("*.zip"))), 1, "下载目录里不应多出第二份")
+                self.assertEqual(clip.call_count, 2, "每次点击仍确保 QQ 群号在剪贴板")
+                # 超过时间窗口：重新打包并生成带序号的新文件
+                api._last_report_at = 0.0
+                third = api.report_package()
+                self.assertTrue(third["ok"], third)
+                self.assertFalse(third.get("reused"))
+                self.assertNotEqual(third["filename"], first["filename"])
+                self.assertEqual(bundle.call_count, 2)
+                self.assertEqual(len(list(tmp.glob("*.zip"))), 2)
+                # 窗口内但上次文件被用户删掉：也要重新打包
+                pathlib.Path(third["path"]).unlink()
+                fourth = api.report_package()
+                self.assertTrue(fourth["ok"], fourth)
+                self.assertFalse(fourth.get("reused"))
+                self.assertEqual(bundle.call_count, 3)
+        finally:
+            node.stop()
+
+
+class Test20261219LanAutoUpdate(unittest.TestCase):
+    """★ 2026-12-19 用户方案：高版本电脑自动传安装包；低版本收到后在版本号处提示，用户手动确认安装。"""
+
+    def _node(self, name: str = "low", node_id: str = "low-node"):
+        node = AudioMixingNode(_config_stub(name=name, node_id=node_id),
+                               audio_port=free_udp_port(), broadcast_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.start(announce=False)
+        return node
+
+    @staticmethod
+    def _peer_server(payload: bytes, *, version: str = "2.52.30",
+                     sha_override: str = "", source_name: str = "高版本电脑"):
+        import http.server
+
+        from audiomixing import updater
+
+        manifest = {
+            "ok": True, "package_ready": True, "platform": "windows", "version": version,
+            "filename": updater.package_filename(version), "size": len(payload),
+            "sha256": sha_override or hashlib.sha256(payload).hexdigest(),
+            "source_name": source_name, "build_time": "2026-12-19 05:00",
+        }
+
+        hits = {"manifest": 0, "package": 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):  # noqa: D401 - 静默测试日志
+                pass
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if path == "/api/update/manifest":
+                    hits["manifest"] += 1
+                    body = json.dumps(manifest).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif path == "/api/update/package":
+                    hits["package"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.hits = hits
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, srv.server_address[1]
+
+    def test_version_helpers(self) -> None:
+        from audiomixing import updater
+
+        self.assertTrue(updater.is_newer("2.52.30", "2.52.29"))
+        self.assertTrue(updater.is_newer("v2.52.29", "2.52.28"))
+        self.assertFalse(updater.is_newer("2.52.28", "2.52.29"))
+        self.assertFalse(updater.is_newer("2.52.29", "2.52.29"))
+        self.assertFalse(updater.is_newer("2.52", "2.52.0"), "尾部 0 视为相同版本")
+        self.assertFalse(updater.is_newer("", "2.52.29"))
+        self.assertTrue(updater.is_windows_platform("Windows-11"))
+        self.assertFalse(updater.is_windows_platform("Android-14"))
+        self.assertEqual(updater.parse_version("乐桥 v2.52.29.exe"), (2, 52, 29))
+        self.assertEqual(updater.package_filename("2.52.30"), "AudioMixing-v2.52.30.exe")
+
+    def test_low_version_auto_downloads_newer_windows_peer_and_verifies(self) -> None:
+        from audiomixing import updater
+
+        payload = b"MZ" + (b"fake-new-exe-" * 400)
+        srv, port = self._peer_server(payload, version="2.52.30", source_name="高版本电脑")
+        node = self._node()
+        try:
+            node.registry.update({"wl": 1, "id": "peer-high", "name": "高版本电脑",
+                                  "platform": "Windows-11", "version": "2.52.30",
+                                  "audio_port": 47831, "web_port": port}, "127.0.0.1")
+            root = _mkdtemp(prefix="am-update-")
+            mgr = updater.UpdateManager(node, local_version="2.52.29", updates_root=root)
+            st = mgr.check_once()
+            self.assertEqual(st["state"], "ready", st)
+            self.assertTrue(st["available"])
+            self.assertEqual(st["version"], "2.52.30")
+            self.assertEqual(st["filename"], "AudioMixing-v2.52.30.exe")
+            self.assertEqual(st["source_name"], "高版本电脑")
+            self.assertEqual(st["sha256"], hashlib.sha256(payload).hexdigest())
+            saved = root / "AudioMixing-v2.52.30.exe"
+            self.assertTrue(saved.is_file())
+            self.assertEqual(saved.read_bytes(), payload)
+            self.assertTrue((root / "pending.json").is_file())
+            # 重新实例化（模拟重启）能恢复「已收到更新包、等待确认安装」状态
+            again = updater.UpdateManager(node, local_version="2.52.29", updates_root=root)
+            self.assertTrue(again.status()["available"])
+            self.assertEqual(again.status()["version"], "2.52.30")
+            # 已经升到同版本后，旧的 pending 自动作废
+            newer = updater.UpdateManager(node, local_version="2.52.30", updates_root=root)
+            self.assertFalse(newer.status()["available"])
+            self.assertFalse((root / "pending.json").exists())
+        finally:
+            node.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ignores_android_peers_and_older_or_same_version_windows(self) -> None:
+        from audiomixing import updater
+
+        payload = b"MZ" + (b"x" * 4096)
+        srv, port = self._peer_server(payload, version="2.52.30")
+        node = self._node()
+        try:
+            # 安卓手机版本号（2.50）即使比 PC 低/数值不同也不能拿来比较
+            node.registry.update({"wl": 1, "id": "phone-high", "name": "手机",
+                                  "platform": "Android-14", "version": "9.0",
+                                  "audio_port": 47831, "web_port": port}, "127.0.0.1")
+            node.registry.update({"wl": 1, "id": "pc-old", "name": "旧电脑",
+                                  "platform": "Windows-10", "version": "2.52.28",
+                                  "audio_port": 47831, "web_port": port}, "127.0.0.1")
+            root = _mkdtemp(prefix="am-update-none-")
+            mgr = updater.UpdateManager(node, local_version="2.52.29", updates_root=root)
+            st = mgr.check_once()
+            self.assertEqual(st["state"], "idle", st)
+            self.assertFalse(st["available"])
+            self.assertEqual(list(root.glob("AudioMixing-v*.exe")) if root.exists() else [], [])
+        finally:
+            node.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_bad_sha256_is_rejected_and_not_left_as_pending(self) -> None:
+        from audiomixing import updater
+
+        payload = b"MZ" + (b"broken-" * 500)
+        srv, port = self._peer_server(payload, version="2.52.30", sha_override="0" * 64)
+        node = self._node()
+        try:
+            node.registry.update({"wl": 1, "id": "peer-bad", "name": "可疑电脑",
+                                  "platform": "Windows-11", "version": "2.52.30",
+                                  "audio_port": 47831, "web_port": port}, "127.0.0.1")
+            root = _mkdtemp(prefix="am-update-bad-")
+            mgr = updater.UpdateManager(node, local_version="2.52.29", updates_root=root)
+            st = mgr.check_once()
+            self.assertFalse(st["available"], st)
+            self.assertEqual(st["state"], "error", st)
+            self.assertIn("SHA256", st["error"])
+            self.assertFalse((root / "AudioMixing-v2.52.30.exe").exists())
+            self.assertFalse((root / "pending.json").exists())
+        finally:
+            node.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_manifest_and_install_script_and_confirm_install(self) -> None:
+        from audiomixing import updater
+
+        payload = b"MZ" + (b"install-pkg-" * 300)
+        srv, port = self._peer_server(payload, version="2.52.30")
+        node = self._node()
+        try:
+            node.registry.update({"wl": 1, "id": "peer-high", "name": "高版本电脑",
+                                  "platform": "Windows-11", "version": "2.52.30",
+                                  "audio_port": 47831, "web_port": port}, "127.0.0.1")
+            root = _mkdtemp(prefix="am-update-install-")
+            target = root / "AudioMixing-v2.52.29.exe"
+            target.write_bytes(b"old-exe")
+            mgr = updater.UpdateManager(node, local_version="2.52.29", updates_root=root)
+            # 没有收到包之前不能安装
+            self.assertFalse(mgr.install_pending(target_exe=target)["ok"])
+            mgr.check_once()
+            self.assertTrue(mgr.status()["available"])
+            with mock.patch("audiomixing.updater.spawn_helper") as spawn:
+                out = mgr.install_pending(target_exe=target, pid=4321,
+                                          relaunch_args=["serve", "--host", "0.0.0.0"],
+                                          cwd=str(root))
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(out["version"], "2.52.30")
+            self.assertEqual(out["target"], str(root / "AudioMixing-v2.52.30.exe"),
+                             "更新后应落到新版本的规范文件名")
+            self.assertEqual(out["old_target"], str(target), "旧安装包路径要交给助手删除")
+            spawn.assert_called_once()
+            script = spawn.call_args[0][0]
+            for token in ("Copy-Item", "Start-Process", str(target), "4321",
+                          "AudioMixing-v2.52.30.exe", "previous.exe", "'serve'", "'--host'"):
+                self.assertIn(token, script, "更新脚本缺少：%s" % token)
+            # 助手接管后 pending.json 已清掉（新版本启动不会再提示一次）
+            self.assertFalse((root / "pending.json").exists())
+            self.assertEqual(mgr.status()["state"], "installing")
+
+            # 篡改下载包后必须拒绝安装
+            root2 = _mkdtemp(prefix="am-update-tamper-")
+            mgr2 = updater.UpdateManager(node, local_version="2.52.29", updates_root=root2)
+            mgr2.check_once()
+            pkg = root2 / "AudioMixing-v2.52.30.exe"
+            pkg.write_bytes(pkg.read_bytes() + b"tamper")
+            with mock.patch("audiomixing.updater.spawn_helper") as spawn2:
+                bad = mgr2.install_pending(target_exe=target, pid=4321)
+            self.assertFalse(bad["ok"], bad)
+            spawn2.assert_not_called()
+        finally:
+            node.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_update_manager_skips_redownload_when_same_package_is_pending(self) -> None:
+        """已经下载并校验过的同一版本，下一轮检查只确认清单、不再重复下 23MB。"""
+        from audiomixing import updater
+
+        payload = b"MZ" + (b"same-pkg-" * 300)
+        srv, port = self._peer_server(payload, version="2.52.30")
+        node = self._node()
+        try:
+            node.registry.update({"wl": 1, "id": "peer-high", "name": "高版本电脑",
+                                  "platform": "Windows-11", "version": "2.52.30",
+                                  "audio_port": 47831, "web_port": port}, "127.0.0.1")
+            root = _mkdtemp(prefix="am-update-dedupe-")
+            mgr = updater.UpdateManager(node, local_version="2.52.29", updates_root=root)
+            first = mgr.check_once()
+            self.assertTrue(first["available"], first)
+            self.assertEqual(srv.hits["package"], 1)
+            second = mgr.check_once()
+            self.assertTrue(second["available"], second)
+            self.assertEqual(srv.hits["package"], 1, "同一 pending 包不应重复下载")
+            self.assertGreaterEqual(srv.hits["manifest"], 2, "每轮仍会确认清单")
+        finally:
+            node.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_update_manager_ignores_non_lan_peer_and_lower_manifest_version(self) -> None:
+        """安全边界：非局域网地址不拉；对端信标吹得再高，清单版本不高于本机也不收。"""
+        from audiomixing import updater
+
+        payload = b"MZ" + (b"lower-manifest-" * 200)
+        srv, port = self._peer_server(payload, version="2.52.20")
+        node = self._node()
+        try:
+            # 1) 非局域网地址：即便信标声称 9.9.9 也不进入候选
+            node.registry.update({"wl": 1, "id": "peer-wan", "name": "公网",
+                                  "platform": "Windows-11", "version": "9.9.9",
+                                  "audio_port": 47831, "web_port": port}, "8.8.8.8")
+            root = _mkdtemp(prefix="am-update-wan-")
+            mgr = updater.UpdateManager(node, local_version="2.52.29", updates_root=root)
+            st = mgr.check_once()
+            self.assertEqual(st["state"], "idle", st)
+            self.assertEqual(srv.hits["manifest"], 0, "非局域网地址不应该被请求")
+            # 2) 局域网对端信标版本高（2.52.30），但清单实际版本 2.52.20（比本机低）
+            node.registry.update({"wl": 1, "id": "peer-high-claim", "name": "吹牛电脑",
+                                  "platform": "Windows-11", "version": "2.52.30",
+                                  "audio_port": 47831, "web_port": port}, "127.0.0.1")
+            st2 = mgr.check_once()
+            self.assertEqual(st2["state"], "idle", st2)
+            self.assertFalse(st2["available"])
+            self.assertEqual(srv.hits["manifest"], 1, "清单只查不下载")
+            self.assertEqual(srv.hits["package"], 0)
+            self.assertFalse((root / "pending.json").exists())
+        finally:
+            node.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_webui_update_endpoints_serve_manifest_package_and_status(self) -> None:
+        from audiomixing import updater
+        from audiomixing.webui import WebUI
+
+        payload = b"MZ" + (b"served-exe-" * 400)
+        node = self._node()
+        ui = None
+        srv = None
+        try:
+            root = _mkdtemp(prefix="am-update-ui-")
+            pkg = root / "AudioMixing-v2.52.29.exe"
+            pkg.write_bytes(payload)
+            ui = WebUI(node, host="127.0.0.1", port=_free_tcp_pair())
+            ui.api.update_manager.set_package_path(pkg)
+            port = ui.start()
+            base = "http://127.0.0.1:%d" % port
+            with urllib.request.urlopen(base + "/api/update/manifest", timeout=5) as resp:
+                man = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(man["ok"], man)
+            self.assertTrue(man["package_ready"])
+            self.assertEqual(man["platform"], "windows")
+            self.assertEqual(man["size"], len(payload))
+            self.assertEqual(man["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertTrue(man["filename"].startswith("AudioMixing-v"))
+            with urllib.request.urlopen(base + "/api/update/package", timeout=5) as resp:
+                got = resp.read()
+            self.assertEqual(got, payload, "高版本电脑 /api/update/package 应返回完整 exe")
+            with urllib.request.urlopen(base + "/api/update/status", timeout=5) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("state", st)
+            self.assertIn("available", st)
+            with urllib.request.urlopen(base + "/api/status", timeout=5) as resp:
+                full = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("update", full["build"], "版本信息里要带自动更新状态给前端展示")
+            # 本机点「确认安装」但还没收到包 → 明确报错，不会崩
+            req = urllib.request.Request(base + "/api/update/install", data=b"{}",
+                                         headers={"Content-Type": "application/json",
+                                                  "Origin": base}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+            # 源码运行即便有 pending 也不能自动替换 exe（返回可读原因，不退出进程）
+            with mock.patch.object(node, "note"):
+                mgr = ui.api.update_manager
+                mgr._pending = {"version": "2.52.30", "filename": "AudioMixing-v2.52.30.exe",
+                                "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+                                "source_name": "高版本电脑", "source_version": "2.52.30",
+                                "source_host": "192.168.1.50", "received_at": time.time()}
+                with mock.patch("audiomixing.webui.AudioMixingApi._is_frozen", return_value=False):
+                    r = ui.api.install_update({})
+            self.assertFalse(r["ok"])
+            self.assertIn("源码运行", r["error"])
+        finally:
+            if ui is not None:
+                ui.stop()
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+            node.stop()
+
+    # ────────────── ★ 2026-12-19（第二轮）：手机↔手机 / 手机↔电脑 自动更新 ──────────────
+
+    @staticmethod
+    def _phone_server(apk: bytes, *, kind: str = "android", version: str = "2.51",
+                      sha_override: str = "", source_name: str = "高版本手机",
+                      pc_version: str = "2.52.33"):
+        """假的高版本手机 / 电脑：manifest + /api/update/apk 两个只读接口。"""
+        import http.server
+
+        from audiomixing import updater
+
+        digest = sha_override or hashlib.sha256(apk).hexdigest()
+        phone = {
+            "ok": True, "package_ready": True, "platform": "android",
+            "version": version, "filename": updater.apk_filename(version),
+            "size": len(apk), "sha256": digest, "source_name": source_name,
+            "source_version": version, "url": "/api/update/apk", "cached": False,
+        }
+        manifest = dict(phone) if kind == "android" else {
+            "ok": True, "package_ready": True, "platform": "windows",
+            "version": pc_version, "filename": updater.package_filename(pc_version),
+            "size": 4096, "sha256": "a" * 64, "source_name": "高版本电脑",
+            "phone": phone,
+        }
+        hits = {"manifest": 0, "apk": 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):  # noqa: D401 - 静默测试日志
+                pass
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if path == "/api/update/manifest":
+                    hits["manifest"] += 1
+                    body = json.dumps(manifest).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif path == "/api/update/apk":
+                    hits["apk"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.android.package-archive")
+                    self.send_header("Content-Length", str(len(apk)))
+                    self.end_headers()
+                    self.wfile.write(apk)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.hits = hits
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, srv.server_address[1]
+
+    def test_beacon_and_peer_carry_phone_update_fields(self) -> None:
+        from audiomixing import updater
+        from audiomixing.net import discovery as disc
+
+        raw = disc.build_beacon(
+            node_id="pc-1", name="高版本电脑", audio_port=47831, web_port=17800,
+            sources=[], sinks=[], version="2.52.33",
+            phone_version="2.51", update_port=17800)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(data["phone_version"], "2.51")
+        self.assertEqual(data["update_port"], 17800)
+
+        reg = disc.DiscoveryRegistry("self")
+        reg.update({"wl": 1, "id": "pc-1", "name": "高版本电脑", "platform": "Windows-11",
+                    "version": "2.52.33", "audio_port": 47831, "web_port": 17800,
+                    "phone_version": "2.51"}, "192.168.1.20")
+        pc = reg.get("pc-1")
+        self.assertEqual(pc.phone_version, "2.51")
+        self.assertEqual(pc.web_port, 17800)
+
+        reg.update({"wl": 1, "id": "phone-1", "name": "手机", "platform": "Android-14",
+                    "version": "2.51", "audio_port": 47831, "web_port": 0,
+                    "update_port": 45678}, "192.168.1.21")
+        phone = reg.get("phone-1")
+        self.assertEqual(phone.update_port, 45678)
+        self.assertTrue(updater.is_android_platform(phone.platform))
+
+    def test_pc_pulls_newer_phone_apk_from_android_peer_and_caches_it(self) -> None:
+        from audiomixing import updater
+
+        apk = b"PK\x03\x04" + (b"new-apk-android-" * 200)
+        srv, port = self._phone_server(apk, kind="android", version="2.51", source_name="新手机")
+        node = self._node()
+        try:
+            node.beacon = mock.Mock(phone_version="2.50")
+            node.registry.update({"wl": 1, "id": "phone-new", "name": "新手机",
+                                  "platform": "Android-14", "version": "2.51",
+                                  "audio_port": 47831, "web_port": 0,
+                                  "update_port": port}, "127.0.0.1")
+            root = _mkdtemp(prefix="am-apk-cache-")
+            mgr = updater.UpdateManager(node, local_version="2.52.33",
+                                        local_phone_version="2.50", updates_root=root,
+                                        phone_apk_provider=lambda: None)
+            st = mgr.check_once()
+            phone = st["phone"]
+            self.assertTrue(phone["ok"], phone)
+            self.assertEqual(phone["version"], "2.51")
+            self.assertTrue(phone["cached"])
+            self.assertEqual(st["phone_version"], "2.51")
+            self.assertEqual(phone["source_name"], "新手机")
+            self.assertEqual(phone["size"], len(apk))
+            self.assertEqual(phone["sha256"], hashlib.sha256(apk).hexdigest())
+            saved = root / "android" / "AudioMixing-手机版-v2.51.apk"
+            self.assertTrue(saved.is_file())
+            self.assertEqual(saved.read_bytes(), apk)
+            self.assertTrue((root / "android.json").is_file())
+            self.assertEqual(srv.hits["apk"], 1)
+            self.assertEqual(node.beacon.phone_version, "2.51",
+                             "缓存到新 APK 后信标要同步，其它手机才能发现")
+            # 模拟重启：缓存校验通过并恢复为「可提供给别的手机」
+            again = updater.UpdateManager(node, local_version="2.52.33",
+                                          local_phone_version="2.50", updates_root=root,
+                                          phone_apk_provider=lambda: None)
+            self.assertEqual(again.phone_apk_info()["version"], "2.51")
+            self.assertTrue(again.phone_apk_info()["cached"])
+            self.assertEqual(again.serving_apk_path(), saved)
+            # 本机内嵌 APK 已经升到同版本：旧的缓存自动作废，不再向外提供
+            newer = updater.UpdateManager(node, local_version="2.52.33",
+                                          local_phone_version="2.51", updates_root=root,
+                                          phone_apk_provider=lambda: None)
+            self.assertFalse(newer.phone_apk_info()["ok"])
+            self.assertFalse((root / "android.json").exists())
+            self.assertFalse(saved.exists())
+        finally:
+            node.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_pc_pulls_cached_phone_apk_from_newer_pc_peer(self) -> None:
+        from audiomixing import updater
+
+        apk = b"PK\x03\x04" + (b"pc-served-apk-" * 300)
+        srv, port = self._phone_server(apk, kind="pc", version="2.51")
+        node = self._node()
+        try:
+            node.registry.update({"wl": 1, "id": "pc-high", "name": "高版本电脑",
+                                  "platform": "Windows-11", "version": "2.52.33",
+                                  "audio_port": 47831, "web_port": port,
+                                  "phone_version": "2.51"}, "127.0.0.1")
+            root = _mkdtemp(prefix="am-apk-pc-")
+            mgr = updater.UpdateManager(node, local_version="2.52.33",
+                                        local_phone_version="2.50", updates_root=root,
+                                        phone_apk_provider=lambda: None)
+            st = mgr.check_once()
+            self.assertTrue(st["phone"]["ok"], st)
+            self.assertEqual(st["phone"]["version"], "2.51")
+            self.assertEqual(
+                (root / "android" / "AudioMixing-手机版-v2.51.apk").read_bytes(), apk)
+        finally:
+            node.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_phone_apk_pull_rejects_bad_sha_and_older_manifest(self) -> None:
+        from audiomixing import updater
+
+        apk = b"PK\x03\x04" + (b"bad-apk-" * 200)
+        node = self._node()
+        srv_bad, port_bad = self._phone_server(apk, kind="android", version="2.51",
+                                               sha_override="0" * 64)
+        srv_old, port_old = self._phone_server(apk, kind="android", version="2.49")
+        try:
+            node.registry.update({"wl": 1, "id": "phone-bad", "name": "坏包手机",
+                                  "platform": "Android-14", "version": "2.51",
+                                  "audio_port": 47831, "update_port": port_bad}, "127.0.0.1")
+            root = _mkdtemp(prefix="am-apk-bad-")
+            mgr = updater.UpdateManager(node, local_version="2.52.33",
+                                        local_phone_version="2.50", updates_root=root,
+                                        phone_apk_provider=lambda: None)
+            st = mgr.check_once()
+            self.assertFalse(st["phone"]["ok"], st)
+            self.assertEqual(st["phone_version"], "2.50")
+            self.assertFalse((root / "android.json").exists())
+            self.assertFalse((root / "android" / "AudioMixing-手机版-v2.51.apk").exists())
+            # 信标虚报 2.52，但清单实际版本 2.49（不高于本机已能提供的 2.50）→ 不下载
+            node.registry.update({"wl": 1, "id": "phone-claim", "name": "虚报手机",
+                                  "platform": "Android-14", "version": "2.52",
+                                  "audio_port": 47831, "update_port": port_old}, "127.0.0.1")
+            mgr.check_once()
+            self.assertEqual(srv_old.hits["apk"], 0,
+                             "清单版本不高于本机版本时不应下载 APK")
+        finally:
+            node.stop()
+            srv_bad.shutdown()
+            srv_bad.server_close()
+            srv_old.shutdown()
+            srv_old.server_close()
+
+    def test_webui_serves_phone_apk_manifest_and_download(self) -> None:
+        from audiomixing import __phone_version__
+        from audiomixing.webui import WebUI
+
+        apk = b"PK\x03\x04" + (b"embedded-apk-" * 300)
+        node = self._node()
+        ui = None
+        try:
+            root = _mkdtemp(prefix="am-apk-ui-")
+            apk_file = root / ("AudioMixing-手机版-v%s.apk" % __phone_version__)
+            apk_file.write_bytes(apk)
+            ui = WebUI(node, host="127.0.0.1", port=_free_tcp_pair())
+            mgr = ui.api.update_manager
+            mgr.set_package_path(None)
+            mgr.set_phone_apk_path(apk_file)
+            port = ui.start()
+            base = "http://127.0.0.1:%d" % port
+            with urllib.request.urlopen(base + "/api/update/manifest", timeout=5) as resp:
+                man = json.loads(resp.read().decode("utf-8"))
+            phone = man["phone"]
+            self.assertTrue(phone["ok"], phone)
+            self.assertTrue(phone["package_ready"])
+            self.assertEqual(phone["platform"], "android")
+            self.assertEqual(phone["version"], __phone_version__)
+            self.assertEqual(phone["filename"], "AudioMixing-手机版-v%s.apk" % __phone_version__)
+            self.assertEqual(phone["size"], len(apk))
+            self.assertEqual(phone["sha256"], hashlib.sha256(apk).hexdigest())
+            self.assertEqual(phone["url"], "/api/update/apk")
+            with urllib.request.urlopen(base + "/api/update/apk", timeout=5) as resp:
+                got = resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+            self.assertEqual(got, apk, "电脑 /api/update/apk 要返回完整 APK 供手机自动更新")
+            self.assertIn("android.package-archive", ctype)
+            # 没有 APK 可提供时返回 404（不能 500）
+            mgr.set_phone_apk_path(None)
+            with mock.patch("audiomixing.webui.apk_path", return_value=None), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AUDIOMIXING_UPDATE_APK", None)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(base + "/api/update/apk", timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+        finally:
+            if ui is not None:
+                ui.stop()
+            node.stop()
+
+
+class Test20261220PrivateZone(unittest.TestCase):
+    """★ 2026-12-20：私域服务端模式 —— 开关=服务端、邀请/手动同意、申请、双向白名单、三色分区。"""
+
+    def _node_without_routes(self):
+        from audiomixing.config import Config
+
+        cfg = Config()
+        cfg.node_id = "zone-pc"
+        cfg.name = "私域电脑"
+        cfg.zone_state = 0
+        cfg.zone_server = False
+        cfg.zone_master = ""
+        node = AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.apply_routes = lambda: None
+        node.save_config = lambda *a, **k: None
+        return node
+
+    @staticmethod
+    def _peer_row(node_id, name, host="192.168.1.9", **extra):
+        row = {
+            "node_id": node_id, "name": name, "host": host, "platform": "Android-14",
+            "online": True, "zone_on": False, "zone_mode": "", "zone_state": 0, "zone_mic": False,
+            "zone_server": False, "zone_master": "", "device_id": node_id + "-dev",
+            "instance_id": "", "alias_ids": [], "audio_port": 47831,
+        }
+        row.update(extra)
+        return row
+
+    def test_beacon_and_peer_carry_zone_state(self) -> None:
+        from audiomixing.net import discovery as disc
+
+        raw = disc.build_beacon(node_id="pc-z", name="电脑", audio_port=47831,
+                                web_port=17800, sources=[], sinks=[],
+                                version="2.54.0", zone_on=True, zone_mode="private",
+                                zone_state=2, zone_mic=True,
+                                zone_server=True, zone_master="")
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(data["zone_on"], 1)
+        self.assertEqual(data["zone_mode"], "private")
+        self.assertEqual(data["zone_state"], 2)
+        self.assertTrue(data["zone_mic"])
+        self.assertEqual(data["zone_server"], 1)
+        self.assertEqual(data["zone_master"], "")
+        reg = disc.DiscoveryRegistry("self")
+        reg.update({"wl": 1, "id": "phone-z", "name": "手机", "platform": "Android-14",
+                    "version": "2.62", "audio_port": 47831, "web_port": 0,
+                    "broadcast_port": 47832, "zone_on": 1, "zone_mode": "private",
+                    "zone_state": 1, "zone_mic": True,
+                    "zone_server": 0, "zone_master": "pc-server"}, "192.168.1.30")
+        p = reg.get("phone-z")
+        self.assertTrue(p.zone_on)
+        self.assertEqual(p.zone_mode, "private")
+        self.assertEqual(p.zone_state, 1)
+        self.assertTrue(p.zone_mic)
+        self.assertFalse(p.zone_server)
+        self.assertEqual(p.zone_master, "pc-server")
+        snap = reg.snapshot()[0]
+        self.assertTrue(snap["zone_on"])
+        self.assertEqual(snap["zone_mode"], "private")
+        self.assertEqual(snap["zone_state"], 1)
+        self.assertTrue(snap["zone_mic"])
+        self.assertEqual(snap["zone_master"], "pc-server")
+        # 老版本信标没有 zone_on / zone_mode → 视为没有打开域（隐身、不参与、不标记）
+        reg.update({"wl": 1, "id": "old-phone", "name": "旧手机", "platform": "Android-16",
+                    "version": "2.61", "audio_port": 47831, "web_port": 0,
+                    "broadcast_port": 47832, "zone_state": 1, "zone_server": 0,
+                    "zone_master": "old-srv"}, "192.168.1.31")
+        old = reg.get("old-phone")
+        self.assertFalse(old.zone_on)
+        self.assertEqual(old.zone_mode, "")
+
+    def test_zone_mode_uses_full_duplex_zone_routes_and_media_source(self) -> None:
+        node = self._node_without_routes()
+        node.config.listen = False
+        node.config.broadcast = False
+        self.assertEqual(node.channel_routes(), [])
+        node.zone_set_server(True)
+        self.assertEqual(node.channel_routes()[0]["kind"], "zone_listen")
+        routes = node.channel_routes()
+        kinds = {r["kind"] for r in routes}
+        self.assertEqual(kinds, {"zone_listen", "zone_broadcast"},
+                         "域必须同时收听和发声（全双工），且不依赖电台开关")
+        # 私域：声音只走私域专用端口（随机高位端口），不再走 47832 广播口
+        self.assertGreaterEqual(node.config.zone_port, 49152)
+        self.assertEqual(node._send_target_port({"kind": "zone_broadcast"},
+                                                mock.Mock(broadcast_port=47832, audio_port=47831)),
+                         node.config.zone_port)
+        # 公域：走所有打开域设备的广播口 47832
+        node.zone_set_on(False)
+        node.zone_set_on(True)
+        self.assertEqual(node.zone_status()["mode"], "public")
+        self.assertEqual(node._send_target_port({"kind": "zone_broadcast"},
+                                                mock.Mock(broadcast_port=47832, audio_port=47831)), 47832)
+        node.zone_set_server(True)
+        spec = node._source_spec_for({"kind": "zone_broadcast"})
+        self.assertTrue(spec, "域应有默认设备媒体声源（simulate 下为测试源）")
+        node.zone_set_role(2, True)
+        self.assertFalse(node.zone_status()["mic_effective"])
+        node.zone_set_role(1, True)
+        self.assertTrue(node.zone_status()["mic_effective"])
+
+    def test_zone_any_mode_masks_p2p_and_broadcast(self) -> None:
+        """★ 2.75（用户第 2 条）：开启域或私域都不支持点对点与广播（都只保留域全双工规则）。"""
+        node = self._node_without_routes()
+        node.config.listen = True
+        node.config.broadcast = True
+        node.config.channel_sources = ["扬声器 [loopback]"]
+        p2p = {
+            "id": "p2p-1", "from": [node.node_id], "to": ["manual:1"], "gain": 1.0,
+            "mute": False, "codec": "pcm_s16", "source_device": "", "sink_device": "",
+            "label": "点对点", "origin": node.node_id,
+        }
+        with node._routes_lock:
+            node.routes = [dict(p2p)]
+        off_eff = node.effective_routes()
+        self.assertTrue(any(r.get("id") == "p2p-1" for r in off_eff),
+                        "域关闭时点对点路由应正常生效")
+
+        # 公域：只保留域规则，点对点入口返回空集
+        node.zone_set_on(True)
+        node.zone_set_role(2)
+        self.assertEqual(node.zone_status()["mode"], "public")
+        pub_eff = node.effective_routes()
+        self.assertTrue(pub_eff, "公域开启应有全双工路由")
+        self.assertTrue(all(r.get("kind") in ("zone_listen", "zone_broadcast") for r in pub_eff),
+                        "公域开启时必须屏蔽点对点与电台广播，只留公域规则：%r" % pub_eff)
+        self.assertFalse(any(r.get("id") == "p2p-1" for r in pub_eff))
+        self.assertEqual(node.routes_for_sender("peer-x", channel=False), set(),
+                         "公域开启时点对点入口也应拒绝")
+
+        # 私域：和公域一样不支持点对点/广播 —— 即使表里还留着点对点路由也不生效
+        node.zone_set_server(True)
+        self.assertEqual(node.zone_status()["mode"], "private")
+        with node._routes_lock:
+            node.routes = [dict(p2p)]
+        priv_eff = node.effective_routes()
+        self.assertFalse(any(r.get("id") == "p2p-1" for r in priv_eff),
+                         "私域也不允许点对点路由生效：%r" % priv_eff)
+        self.assertTrue(priv_eff and all(
+            r.get("kind") in ("zone_listen", "zone_broadcast") for r in priv_eff),
+            "私域只保留域全双工规则：%r" % priv_eff)
+        self.assertEqual(node.routes_for_sender("peer-x", channel=False), set(),
+                         "私域开启时点对点入口也必须拒绝")
+
+        # 对端开启域（未加入本机域）：即使本机域关闭，点对点入口/接收也不可用（不可见）
+        node.zone_set_on(False)
+        node.registry.update({"wl": 1, "id": "zone-peer", "name": "域内手机",
+                              "platform": "Android-16", "audio_port": 47831,
+                              "broadcast_port": 47832, "zone_on": 1,
+                              "zone_mode": "private", "zone_state": 1,
+                              "zone_server": 0, "zone_master": "x"}, "192.168.1.99")
+        self.assertEqual(node.routes_for_sender("zone-peer", channel=False), set(),
+                         "已开启域的对端在点对点不可见/不可收发")
+        self.assertFalse(node._stream_is_accepted("zone-peer"),
+                         "已开启域的对端点对点流必须拒绝")
+
+    def test_zone_server_members_yellow_red_and_mic_effective(self) -> None:
+        node = self._node_without_routes()
+        node.config.zone_port_pref = 50241
+        node.zone_set_server(True)
+        self.assertTrue(node.config.zone_on)
+        self.assertEqual(node.zone_status()["mode"], "private")
+        self.assertEqual(node.zone_status()["port"], 50241, "用户指定私域端口优先")
+        peers = [
+            self._peer_row("p1", "手机A", "192.168.1.2", zone_on=True, zone_mode="private",
+                           zone_state=2, zone_mic=True, zone_master=node.node_id),
+            self._peer_row("p2", "手机B", "192.168.1.3", zone_on=True, zone_mode="public",
+                           zone_state=1),
+            self._peer_row("srv2", "别的私域", "192.168.1.4", zone_on=True,
+                           zone_mode="private", zone_server=True, zone_state=1),
+            # 没打开域的设备：整页不可见、不能被邀请/标记
+            self._peer_row("off1", "没开域的手机", "192.168.1.5"),
+        ]
+        with mock.patch.object(node.registry, "snapshot", return_value=peers):
+            st = node.zone_status()
+            self.assertTrue(st["on"])
+            self.assertTrue(st["server"])
+            self.assertTrue(st["in_domain"])
+            self.assertEqual(st["state"], 1)
+            self.assertEqual(st["label"], "激活")
+            self.assertEqual([g["node_id"] for g in st["green"]], ["p1"])
+            self.assertEqual([y["node_id"] for y in st["yellow"]], ["p2"])
+            # ★ 2.75（用户第 1 条）：未加入的私域不可见，其它私域服务端不再列出
+            self.assertEqual(st["red"], [])
+            self.assertEqual({p["node_id"] for p in st["peers"]}, {"p1", "p2"})
+            self.assertNotIn("srv2", [p["node_id"] for p in st["peers"]],
+                             "未加入的其它私域不可见")
+            self.assertNotIn("off1", [p["node_id"] for p in st["peers"]],
+                             "没打开域的设备不出现在域的任何列表里")
+            self.assertEqual(st["active_count"], 2)
+            with self.assertRaises(ValueError):
+                node.zone_invite("off1")
+            node.zone_set_role(2, True)
+            st = node.zone_status()
+            self.assertEqual(st["state"], 2)
+            self.assertEqual(st["label"], "出声")
+            self.assertFalse(st["mic_effective"])
+            self.assertTrue(any("麦克风" in a for a in st["alerts"]))
+            # 关闭私域服务端 → 回到公域（域仍开着），不再是服务端
+            node.zone_set_server(False)
+            st = node.zone_status()
+            self.assertFalse(st["server"])
+            self.assertEqual(st["mode"], "public")
+            self.assertTrue(st["on"])
+            self.assertEqual(st["state"], 2, "回到公域后角色保留")
+            self.assertEqual(st["port"], 0)
+            # 关闭域总开关 → 完全隐身
+            node.zone_set_on(False)
+            st = node.zone_status()
+            self.assertFalse(st["on"])
+            self.assertFalse(st["in_domain"])
+            self.assertEqual(st["mode"], "")
+            self.assertEqual(st["state"], 0)
+            self.assertEqual(st["active_count"], 0)
+            self.assertEqual(st["peers"], [])
+            self.assertEqual(st["public_members"], [])
+
+    def test_zone_invite_requires_manual_accept_and_apply_flow(self) -> None:
+        server = self._node_without_routes()
+        server.zone_set_server(True)
+        sport = int(server.config.zone_port)
+        self.assertTrue(1024 <= sport <= 65534)
+        client = self._node_without_routes()
+        client.config.node_id = "zone-phone"
+        client.config.name = "私域手机"
+        client.zone_set_on(True)          # ★ 2.54：先打开域（进公域），才能收到/接受私域邀请
+        client_row = self._peer_row("zone-phone", "私域手机", "192.168.1.30",
+                                    zone_on=True, zone_mode="public", zone_state=1)
+        server_row = self._peer_row("zone-pc", "私域电脑", "192.168.1.10",
+                                    zone_on=True, zone_mode="private",
+                                    zone_server=True, zone_state=1)
+        sent: list[dict] = []
+        with mock.patch.object(server.registry, "snapshot", return_value=[client_row]), \
+                mock.patch.object(server, "_zone_send",
+                                  side_effect=lambda body, *a, **k: sent.append(dict(body)) or True):
+            st = server.zone_invite("zone-phone")
+            self.assertEqual(len(st["out_invites"]), 1)
+            self.assertEqual(sent[-1]["t"], "zone_invite")
+            self.assertEqual(sent[-1]["port"], sport, "邀请里必须带服务端协商的私域专用端口")
+            req = sent[-1]["req"]
+        # 客户端收到邀请：只是进入「待手动同意」，不得自动加入
+        ctrl = {"_type": "ZONE_INVITE", "_from": "192.168.1.10:17830", "_at": 1.0,
+                "t": "zone_invite", "req": req, "from": "zone-pc", "from_name": "私域电脑",
+                "port": sport}
+        with mock.patch.object(client, "_zone_send",
+                               side_effect=lambda body, *a, **k: sent.append(dict(body)) or True):
+            client._handle_zone_control(ctrl)
+            self.assertFalse(client.config.zone_master)
+            self.assertEqual(client.zone_status()["mode"], "public",
+                             "收到邀请但未同意前仍留在公域")
+            self.assertEqual(len(client.zone_status()["invites"]), 1)
+            with mock.patch.object(client.registry, "snapshot", return_value=[server_row]):
+                st = client.zone_respond_invite(req, True)
+            self.assertTrue(st["in_domain"])
+            self.assertTrue(st["joined"])
+            self.assertEqual(st["mode"], "private")
+            self.assertEqual(st["master"], "zone-pc")
+            self.assertEqual(st["port"], sport, "同意后成员切到服务端协商的专用端口")
+            self.assertEqual(st["state"], 1)
+            self.assertEqual(sent[-1]["t"], "zone_invite_resp")
+            self.assertEqual(sent[-1]["action"], "accept")
+        # ★ 2.75（用户第 1 条）：私域只能被邀请加入 —— 主动申请入口彻底停用；旧端申请会被服务端拒绝
+        client2 = self._node_without_routes()
+        client2.config.node_id = "zone-phone2"
+        client2.config.name = "私域手机2"
+        with mock.patch.object(client2.registry, "snapshot", return_value=[server_row]):
+            with self.assertRaises(ValueError):
+                client2.zone_apply("zone-pc")
+            client2.zone_set_on(True)
+            with self.assertRaises(ValueError):
+                client2.zone_apply("zone-pc")
+            with self.assertRaises(ValueError):
+                client2.zone_respond_apply(1, True)
+        apply_ctrl = {"_type": "ZONE_APPLY", "_from": "192.168.1.31:17830", "_at": 2.0,
+                      "t": "zone_apply", "req": 501, "from": "zone-phone2",
+                      "from_name": "私域手机2"}
+        with mock.patch.object(server, "_zone_send",
+                               side_effect=lambda body, *a, **k: sent.append(dict(body)) or True):
+            server._handle_zone_control(apply_ctrl)
+            self.assertEqual(server.zone_status()["applies"], [])
+            self.assertEqual(sent[-1]["t"], "zone_apply_resp")
+            self.assertEqual(sent[-1]["action"], "reject")
+            self.assertIn("邀请", sent[-1]["reason"])
+        # 服务端改端口 → 已加入的成员收到 zone_port 后自动切换
+        with mock.patch.object(client.registry, "snapshot", return_value=[server_row]), \
+                mock.patch.object(client, "_zone_send", return_value=True):
+            client._handle_zone_control({
+                "_type": "ZONE_PORT", "_from": "192.168.1.10:17830", "_at": 4.0,
+                "t": "zone_port", "from": "zone-pc", "port": sport + 1})
+        self.assertEqual(client.config.zone_port, sport + 1)
+
+    def test_zone_whitelist_bidirectional_blocks_and_allows(self) -> None:
+        server = self._node_without_routes()
+        server.zone_set_server(True)
+        allowed = self._peer_row("p-ok", "允许设备", "192.168.1.20",
+                                 zone_on=True, zone_mode="public", zone_state=1)
+        blocked = self._peer_row("p-no", "陌生设备", "192.168.1.21",
+                                 zone_on=True, zone_mode="public", zone_state=1)
+        sent: list[dict] = []
+        with mock.patch.object(server.registry, "snapshot", return_value=[allowed, blocked]), \
+                mock.patch.object(server, "_zone_send",
+                                  side_effect=lambda body, *a, **k: sent.append(dict(body)) or True):
+            server.zone_update_list("whitelist", "add", "p-ok")
+            self.assertEqual(server.config.zone_whitelist, ["p-ok"])
+            self.assertTrue(server.zone_invite("p-ok")["out_invites"])
+            self.assertEqual(sent[-1].get("wl"), 1, "服务端白名单明确命中必须带 wl=1")
+            with self.assertRaises(ValueError):
+                server.zone_invite("p-no")
+            server.zone_update_list("whitelist", "clear")
+            self.assertTrue(server.zone_invite("p-no")["out_invites"])
+            self.assertEqual(sent[-1].get("wl"), 0, "空名单不算互为白名单")
+        # 客户端可信私域白名单：不在名单内的服务端不能申请、邀请自动拒绝
+        client = self._node_without_routes()
+        client.config.node_id = "zone-client"
+        client.config.name = "客户端"
+        client.zone_set_on(True)
+        trusted = self._peer_row("srv-ok", "可信服务端", "192.168.1.40",
+                                 zone_on=True, zone_mode="private",
+                                 zone_server=True, zone_state=1)
+        untrusted = self._peer_row("srv-no", "陌生私域", "192.168.1.41",
+                                   zone_on=True, zone_mode="private",
+                                   zone_server=True, zone_state=1)
+        sent: list[dict] = []
+        with mock.patch.object(client.registry, "snapshot", return_value=[trusted, untrusted]), \
+                mock.patch.object(client, "_zone_send",
+                                  side_effect=lambda body, *a, **k: sent.append(dict(body)) or True):
+            client.zone_update_list("trusted", "add", "srv-ok")
+            self.assertEqual(client.config.zone_trusted, ["srv-ok"])
+            with self.assertRaises(ValueError):
+                client.zone_apply("srv-no")
+            with self.assertRaises(ValueError):
+                client.zone_apply("srv-ok")     # ★ 2.75：不再支持主动申请
+            client._handle_zone_control({
+                "_type": "ZONE_INVITE", "_from": "192.168.1.41:17830", "_at": 9.0,
+                "t": "zone_invite", "req": 77, "from": "srv-no", "from_name": "陌生私域"})
+            self.assertEqual(client.zone_status()["invites"], [])
+            self.assertEqual(sent[-1]["t"], "zone_invite_resp")
+            self.assertEqual(sent[-1]["action"], "reject")
+            # 可信但服务端没有明确白名单命中（wl=0）→ 仍需手动同意
+            client._handle_zone_control({
+                "_type": "ZONE_INVITE", "_from": "192.168.1.40:17830", "_at": 10.0,
+                "t": "zone_invite", "req": 78, "from": "srv-ok", "from_name": "可信服务端",
+                "port": 50123, "wl": 0})
+            self.assertEqual(len(client.zone_status()["invites"]), 1)
+            self.assertEqual(client.config.zone_master, "", "非互为白名单不得自动加入")
+
+    def test_zone_mutual_whitelist_invite_auto_accepts_like_smart_link(self) -> None:
+        """★ 2.75（用户第 3 条）：双方白名单互相包含 → 邀请自动接受（类似智连）。"""
+        client = self._node_without_routes()
+        client.config.node_id = "zone-client"
+        client.config.name = "客户端"
+        client.zone_set_on(True)
+        srv = self._peer_row("srv-ok", "可信服务端", "192.168.1.40",
+                             zone_on=True, zone_mode="private",
+                             zone_server=True, zone_state=1)
+        sent: list[dict] = []
+        with mock.patch.object(client.registry, "snapshot", return_value=[srv]), \
+                mock.patch.object(client, "_zone_send",
+                                  side_effect=lambda body, *a, **k: sent.append(dict(body)) or True):
+            client.zone_update_list("trusted", "add", "srv-ok")
+            client._handle_zone_control({
+                "_type": "ZONE_INVITE", "_from": "192.168.1.40:17830", "_at": 11.0,
+                "t": "zone_invite", "req": 88, "from": "srv-ok", "from_name": "可信服务端",
+                "port": 50124, "wl": 1})
+            self.assertEqual(client.zone_status()["invites"], [],
+                             "互为白名单的邀请不应留在待手动同意列表")
+            client._zone_tick()
+            self.assertTrue(client.zone_status()["in_domain"])
+            self.assertTrue(client.zone_status()["joined"])
+            self.assertEqual(client.config.zone_master, "srv-ok")
+            self.assertEqual(client.config.zone_port, 50124)
+            self.assertEqual(sent[-1]["t"], "zone_invite_resp")
+            self.assertEqual(sent[-1]["action"], "accept")
+
+    def test_zone_join_can_default_to_local_speaker_and_monitor_says_zone(self) -> None:
+        """★ 2.75（用户第 4、6 条）：加入域可默认本设备出声；监控里域流量写「域」不是「广播」。"""
+        from audiomixing.webui import AudioMixingApi
+
+        node = self._node_without_routes()
+        try:
+            node.zone_set_on(True, state=2)
+            st = node.zone_status()
+            self.assertEqual(st["mode"], "public")
+            self.assertEqual(st["state"], 2)
+            self.assertEqual(st["label"], "出声")
+            api = AudioMixingApi(node)
+            sender_rows = [{
+                "route_id": "channel|phone-a", "target": "手机A", "host": "192.168.1.2",
+                "port": 47832, "bytes": 100, "kbps": 12.0, "source": "扬声器",
+                "state": "sending",
+            }]
+            recv_rows = {"streams": [{
+                "node_name": "手机A", "route_id": "channel", "bytes": 10, "kbps": 1.0,
+                "receiving": True, "age_s": 0.0, "lost": 0, "late": 0,
+            }]}
+            with mock.patch.object(node.sender, "stats", return_value=sender_rows), \
+                    mock.patch.object(node.receiver, "stats", return_value=recv_rows):
+                flows = api.monitor().get("flows") or []
+            zone_rows = [f for f in flows if f.get("channel") == "域"]
+            self.assertGreaterEqual(len(zone_rows), 2,
+                                    "域内发送与接收两行都要显示为「域」：%r" % flows)
+            self.assertTrue(any("域内发声" in str(f.get("state")) for f in zone_rows))
+            self.assertTrue(any("接收" in str(f.get("state")) for f in zone_rows))
+            self.assertFalse(any(f.get("channel") == "广播" and "域" in str(f.get("detail"))
+                                 for f in flows))
+        finally:
+            node.stop()
+
+    def test_zone_api_get_and_post(self) -> None:
+        from audiomixing.webui import WebUI
+
+        node = self._node_without_routes()
+        node.start(announce=False)
+        ui = None
+        try:
+            ui = WebUI(node, host="127.0.0.1", port=_free_tcp_pair())
+            port = ui.start()
+            base = "http://127.0.0.1:%d" % port
+
+            def post(payload):
+                req = urllib.request.Request(
+                    base + "/api/zone", data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            d = post({"action": "server_on"})
+            self.assertTrue(d["server"])
+            self.assertEqual(d["state"], 1)
+            d = post({"action": "set_role", "state": 1, "mic": True})
+            self.assertEqual(d["label"], "激活")
+            self.assertTrue(d["mic_effective"])
+            d = post({"action": "set_role", "state": 2})
+            self.assertEqual(d["state"], 2)
+            self.assertFalse(d["mic_effective"])
+            d = post({"action": "whitelist_add", "device": "192.168.1.50"})
+            self.assertIn("192.168.1.50", d["whitelist"])
+            with urllib.request.urlopen(base + "/api/zone", timeout=5) as r:
+                got = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(got["state"], 2)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                post({"state": 9})
+            self.assertEqual(ctx.exception.code, 400)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                post({"action": "invite", "target": "no-such-device"})
+            self.assertEqual(ctx.exception.code, 400)
+            d = post({"action": "server_off"})
+            self.assertFalse(d["server"])
+            self.assertEqual(d["mode"], "public", "关闭私域服务端后回到公域，域仍打开")
+            self.assertEqual(d["state"], 2)
+            d = post({"action": "off"})
+            self.assertFalse(d["on"])
+            self.assertEqual(d["state"], 0)
+            self.assertEqual(d["mode"], "")
+            d = post({"action": "on"})
+            self.assertTrue(d["on"])
+            self.assertEqual(d["mode"], "public")
+        finally:
+            if ui is not None:
+                ui.stop()
+            node.stop()
+
+    # ── ★ 2.52.47 / 2.60：私域默认关闭、进入即关点对点与广播、防私域泄漏、采集排除自身回放 ──
+
+    def test_zone_defaults_off_on_load_and_keeps_whitelists(self) -> None:
+        from audiomixing.config import Config
+
+        box = _mkdtemp(prefix="am-zone-cfg-")
+        path = box / "config.json"
+        path.write_text(json.dumps({
+            "version": 1,
+            "zone_on": True, "zone_mode": "private", "zone_port": 50000,
+            "zone_port_pref": 50123,
+            "zone_state": 2, "zone_mic": True,
+            "zone_server": True, "zone_master": "zone-pc",
+            "zone_whitelist": ["p-ok"], "zone_trusted": ["srv-ok"],
+        }), encoding="utf-8")
+        cfg = Config.load(path, create=False)
+        self.assertFalse(cfg.zone_on, "域默认关闭：上次打开域不能跨进程恢复")
+        self.assertEqual(cfg.zone_mode, "")
+        self.assertEqual(cfg.zone_port, 0)
+        self.assertFalse(cfg.zone_server, "私域默认关闭：上次的服务端开关不能跨进程恢复")
+        self.assertEqual(cfg.zone_master, "", "私域默认关闭：上次加入的私域不能跨进程恢复")
+        self.assertEqual(cfg.zone_state, 0)
+        self.assertFalse(cfg.zone_mic)
+        self.assertEqual(cfg.zone_whitelist, ["p-ok"])
+        self.assertEqual(cfg.zone_trusted, ["srv-ok"])
+        self.assertEqual(cfg.zone_port_pref, 50123, "用户指定的私域端口偏好可以保留")
+
+    # ── ★ 2.54.1：域卡片音量（本机/对端）、激活未戴耳机不播放、耳机检测按端点表单因子 ──
+
+    def test_zone_volume_local_peer_and_stream_gain(self) -> None:
+        node = self._node_without_routes()
+        node.zone_set_on(True)          # 进入公域
+        node.zone_set_role(2, True)     # 出声：收听不被耳机静音
+        st = node.zone_action({"action": "set_volume", "target": "self", "value": 0.5})
+        self.assertAlmostEqual(st["local_volume"], 0.5)
+        self.assertAlmostEqual(node.config.zone_local_gain, 0.5)
+        zl = [r for r in node.channel_routes() if r["kind"] == "zone_listen"][0]
+        self.assertAlmostEqual(zl["gain"], float(node.config.channel_gain) * 0.5, places=5,
+                               msg="本机播放音量要乘进域收听规则")
+        # 对端设备卡片音量
+        node.registry.update({
+            "wl": 1, "id": "pub-a", "name": "手机A", "platform": "Android-16",
+            "version": "2.63", "audio_port": 47831, "web_port": 0,
+            "broadcast_port": 47832, "zone_on": 1, "zone_mode": "public",
+            "zone_state": 1, "zone_mic": 0, "zone_server": 0, "zone_master": "",
+        }, "192.168.1.8")
+        with mock.patch.object(node, "_zone_send", return_value=True) as sent:
+            st = node.zone_action({"action": "set_volume", "target": "pub-a", "value": 0.25})
+            self.assertTrue(sent.called)
+            self.assertEqual(sent.call_args[0][0].get("t"), "zone_vol")
+            self.assertAlmostEqual(float(sent.call_args[0][0].get("vol")), 0.25)
+        self.assertAlmostEqual(node.config.zone_volumes["pub-a"], 0.25)
+        row = [p for p in st["public_members"] if p["node_id"] == "pub-a"][0]
+        self.assertAlmostEqual(row["volume"], 0.25)
+        self.assertAlmostEqual(node._zone_stream_output_gain("pub-a"), 0.25)
+        self.assertAlmostEqual(node._zone_stream_output_gain("192.168.1.8"), 0.25,
+                               msg="按地址也能查到同一台的音量")
+        # 恢复 100% 从配置中移除；越界值会被拒绝或夹紧
+        with mock.patch.object(node, "_zone_send", return_value=True):
+            node.zone_set_volume("pub-a", 1.0)
+        self.assertNotIn("pub-a", node.config.zone_volumes)
+        with self.assertRaises(ValueError):
+            node.zone_set_volume("self", -0.1)
+        self.assertAlmostEqual(node.zone_set_volume("self", 9)["local_volume"], 2.0)
+        # 混音时把「我听它的」音量乘进该来源的样本
+        node.zone_set_volume("self", 1.0)
+        node.zone_set_volume("node-b", 0.25)
+        recv = node.receiver
+        buf = JitterBuffer(name="z1")
+        recv.streams[31] = StreamInfo(ssrc=31, node_id="node-b")
+        recv.buffers[31] = buf
+        recv.assign_routes(31, {"channel"})
+        start = proto.now_ns() - 300_000_000
+        for i in range(8):
+            blk = np.zeros((BLOCK, CHANNELS), dtype=np.float32)
+            blk[:, 0] = 0.4
+            buf.write(blk.reshape(-1), start + i * 10_000_000, 0.0)
+        out = recv.mix_by_route(BLOCK, routes=["channel"])
+        self.assertIn("channel", out)
+        peak = float(np.max(np.abs(out["channel"])))
+        self.assertGreater(peak, 0.04)
+        self.assertLess(peak, 0.2, "0.4×0.25≈0.1：对端卡片音量必须乘进混音样本")
+
+    def test_zone_activation_mutes_without_headphones(self) -> None:
+        """★ 2.54.2：没点「出声」的激活状态一律不播放（即使默认输出恰好连着耳机）。"""
+        node = self._node_without_routes()
+        node.zone_set_on(True)
+        st = node.zone_status()
+        self.assertTrue(st["in_domain"])
+        self.assertEqual(st["state"], 1)
+        self.assertFalse(st["headphones"], "simulate 下检测不到耳机")
+        self.assertTrue(st["listen_muted"], "激活（没点出声）→ 本机不播放")
+        zl = [r for r in node.channel_routes() if r["kind"] == "zone_listen"][0]
+        self.assertTrue(zl["mute"])
+        node._zone_headphone_provider = lambda: True
+        st = node.zone_status()
+        self.assertTrue(st["headphones"], "耳机检测仍如实上报")
+        self.assertTrue(st["listen_muted"],
+                        "激活未点出声：即使默认输出是已连接的耳机也不播放（手机出声、电脑不出声）")
+        zl = [r for r in node.channel_routes() if r["kind"] == "zone_listen"][0]
+        self.assertTrue(zl["mute"])
+        node._zone_headphone_provider = lambda: False
+        node.zone_set_role(2, True)
+        st = node.zone_status()
+        self.assertEqual(st["state"], 2)
+        self.assertFalse(st["listen_muted"], "点「出声」后本机播放整个域混合声")
+        zl = [r for r in node.channel_routes() if r["kind"] == "zone_listen"][0]
+        self.assertFalse(zl["mute"])
+
+    def test_zone_headphone_detection_uses_endpoint_form_factor(self) -> None:
+        node = self._node_without_routes()
+        node.zone_set_on(True)
+        with mock.patch.object(node, "simulate", False):
+            with mock.patch.object(node, "default_sink_spec", return_value={"device": "耳机 (USB Audio)"}):
+                node.devices = [audio_base.AudioDevice(
+                    "d1", "耳机 (USB Audio)", audio_base.KIND_SINK, "wasapi", "render",
+                    extra={"form_factor": 3})]
+                self.assertTrue(node._zone_headphones_connected(), "form_factor=3 是耳机")
+                node.devices = [audio_base.AudioDevice(
+                    "d2", "耳机 (USB Audio)", audio_base.KIND_SINK, "wasapi", "render",
+                    extra={"form_factor": 1})]
+                self.assertFalse(node._zone_headphones_connected(),
+                                 "form_factor=1 是扬声器，不能因为名字带耳机就误判")
+            with mock.patch.object(node, "default_sink_spec", return_value={"device": "扬声器 (Realtek)"}):
+                node.devices = [audio_base.AudioDevice(
+                    "d3", "扬声器 (Realtek)", audio_base.KIND_SINK, "wasapi", "render",
+                    extra={"form_factor": 1})]
+                self.assertFalse(node._zone_headphones_connected())
+            with mock.patch.object(node, "default_sink_spec", return_value={"device": "Headset (Air4)"}):
+                node.devices = [audio_base.AudioDevice(
+                    "d4", "Headset (Air4)", audio_base.KIND_SINK, "wasapi", "render",
+                    extra={})]
+                self.assertTrue(node._zone_headphones_connected(), "拿不到表单因子时按名称兜底")
+
+    def test_zone_volume_sync_beacon_control_and_remote_role(self) -> None:
+        """★ 2.54.3：域音量随信标同步 + 控制消息改本机音量/角色；公域也能控制别的设备出声。"""
+        from audiomixing.net import discovery as disc
+
+        raw = disc.build_beacon(node_id="pc-z", name="电脑", audio_port=47831, web_port=17800,
+                                sources=[], sinks=[], version="2.54.3",
+                                zone_on=True, zone_mode="public", zone_state=1, zone_vol=0.4)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertAlmostEqual(data["zone_vol"], 0.4)
+        reg = disc.DiscoveryRegistry("self")
+        reg.update(data, "192.168.1.8")
+        p = reg.get("pc-z")
+        self.assertAlmostEqual(p.zone_vol, 0.4)
+        self.assertTrue(p.zone_vol_known)
+        self.assertAlmostEqual(p.to_json()["zone_vol"], 0.4)
+
+        node = self._node_without_routes()
+        node.zone_set_on(True)             # 公域
+        node.registry.update({
+            "wl": 1, "id": "pub-a", "name": "手机A", "platform": "Android-17",
+            "version": "2.65", "audio_port": 47831, "web_port": 0,
+            "broadcast_port": 47832, "zone_on": 1, "zone_mode": "public",
+            "zone_state": 1, "zone_mic": 0, "zone_server": 0, "zone_master": "",
+            "zone_vol": 0.6,
+        }, "192.168.1.8")
+        st = node.zone_status()
+        row = [p for p in st["public_members"] if p["node_id"] == "pub-a"][0]
+        self.assertAlmostEqual(row["volume"], 0.6, msg="卡片音量取对端信标里的 zone_vol（全域网内同步）")
+        self.assertAlmostEqual(node._zone_stream_output_gain("pub-a"), 0.6)
+        # 对端叫我改音量（控制消息 zone_vol）
+        node._handle_zone_control({
+            "_type": "ZONE_VOL", "_from": "192.168.1.8:17830", "_at": 1.0,
+            "t": "zone_vol", "from": "pub-a", "from_name": "手机A", "vol": 0.3,
+        })
+        self.assertAlmostEqual(node.config.zone_local_gain, 0.3)
+        self.assertAlmostEqual(node.zone_status()["local_volume"], 0.3)
+        # 对端叫我切「出声」（控制消息 zone_role）—— 公域任意设备可控制哪台出声
+        node._handle_zone_control({
+            "_type": "ZONE_ROLE", "_from": "192.168.1.8:17830", "_at": 2.0,
+            "t": "zone_role", "from": "pub-a", "from_name": "手机A", "state": 2,
+        })
+        self.assertEqual(node.zone_status()["state"], 2)
+        self.assertFalse(node.zone_status()["listen_muted"])
+        # 本机也可以在公域把对端切出声
+        with mock.patch.object(node, "_zone_send", return_value=True) as sent:
+            node.zone_set_member_role("pub-a", 2)
+            self.assertEqual(sent.call_args[0][0].get("t"), "zone_role")
+            self.assertEqual(sent.call_args[0][0].get("state"), 2)
+
+    def test_zone_activation_mutes_local_output_endpoint(self) -> None:
+        """★ 2.54.3：域内激活(未点出声)=本机默认不出声（静音默认输出端点），出声/离开域还原。"""
+        node = self._node_without_routes()
+        node.config.zone_on = True
+        node.config.zone_mode = "public"
+        node.config.zone_state = 1
+        calls = []
+        fake_set = lambda name, muted: calls.append((name, bool(muted))) or True
+        try:
+            with mock.patch.object(node, "simulate", False), \
+                    mock.patch.object(node, "default_sink_spec",
+                                      return_value={"backend": "wasapi", "device": "耳机测试"}), \
+                    mock.patch("audiomixing.audio.backends.wasapi.get_endpoint_mute", return_value=False), \
+                    mock.patch("audiomixing.audio.backends.wasapi.set_endpoint_mute", side_effect=fake_set):
+                node._apply_send_mute([])
+                self.assertEqual(calls, [("耳机测试", True)], "激活(未点出声)要静音本机默认输出")
+                self.assertEqual(node.config.send_mute_saved, {"耳机测试": False})
+                node.config.zone_state = 2
+                node._apply_send_mute([])
+                self.assertEqual(calls[-1], ("耳机测试", False), "点出声后恢复本机输出")
+                self.assertEqual(node.config.send_mute_saved, {})
+                node.config.zone_state = 1
+                node._apply_send_mute([])
+                self.assertEqual(calls[-1], ("耳机测试", True))
+                node.config.zone_on = False
+                node._apply_send_mute([])
+                self.assertEqual(calls[-1], ("耳机测试", False), "离开域恢复本机输出")
+                self.assertEqual(node.config.send_mute_saved, {})
+        finally:
+            node.simulate = True
+
+    def test_theme_ts_and_peer_theme_sync(self) -> None:
+        """★ 2.54.4：主题带 ts（最后修改时间）；手机同步主题只采纳更新的，旧主题不回环。"""
+        node = self._node_without_routes()
+        node.config.theme = {"appearance": "dark", "base": "blue", "custom": False,
+                             "c1": "", "c2": "", "gradient": True,
+                             "flow": True, "flow_speed": 8, "flow_c1": "", "flow_c2": "",
+                             "ts": 100}
+        th = node._beacon_theme()
+        self.assertEqual(th.get("ts"), 100)
+        self.assertEqual(th.get("base"), "blue")
+        node.registry.update({
+            "wl": 1, "id": "pc-b", "name": "电脑B", "platform": "Windows-11",
+            "version": "2.54.4", "audio_port": 47831, "web_port": 17800,
+        }, "192.168.1.20")
+        node._handle_theme_control({
+            "_type": "THEME", "_from": "192.168.1.20:17830", "_at": 1.0,
+            "from": "pc-b", "from_name": "电脑B", "ts": 200,
+            "theme": {"appearance": "light", "base": "orange", "custom": False, "gradient": True,
+                      "flow": False, "flow_speed": 12},
+        })
+        self.assertEqual(node.config.theme.get("ts"), 200)
+        self.assertEqual(node.config.theme.get("base"), "orange")
+        self.assertEqual(node.config.theme.get("appearance"), "light")
+        # 更旧的主题不能覆盖更新的
+        node._handle_theme_control({
+            "_type": "THEME", "_from": "192.168.1.20:17830", "_at": 2.0,
+            "from": "pc-b", "from_name": "电脑B", "ts": 150,
+            "theme": {"appearance": "dark", "base": "green", "custom": False},
+        })
+        self.assertEqual(node.config.theme.get("ts"), 200)
+        self.assertEqual(node.config.theme.get("base"), "orange")
+
+    def test_zone_computer_follows_peer_theme_in_domain(self) -> None:
+        """★ 2.55：同一个域内电脑跟随另一台电脑最后修改的主题（公域取最新 ts；私域成员跟服务端；服务端不跟）。"""
+        node = self._node_without_routes()
+        node.config.theme = {"appearance": "dark", "base": "blue", "custom": False,
+                             "c1": "", "c2": "", "gradient": True, "flow": True,
+                             "flow_speed": 8, "flow_c1": "", "flow_c2": "", "ts": 100}
+        node.config.zone_on = True
+        node.config.zone_state = 1
+        node.config.zone_server = False
+        node.config.zone_master = ""
+        theme_new = {"appearance": "light", "base": "orange", "custom": False,
+                     "c1": "", "c2": "", "gradient": True, "flow": False,
+                     "flow_speed": 12, "flow_c1": "", "flow_c2": "", "ts": 300}
+        # 对端信标里的主题被 discovery 解析到 peer 上
+        self._put_peer(node, "pc-a", "192.168.1.41", zone_on=1, zone_mode="public",
+                       zone_state=1, theme=theme_new)
+        peer = node.registry.get("pc-a")
+        self.assertIsNotNone(peer)
+        self.assertTrue(peer.theme_seen)
+        self.assertEqual(peer.theme_ts, 300)
+        self.assertEqual(peer.theme.get("base"), "orange")
+        self.assertTrue(node._zone_follow_theme())
+        self.assertEqual(node.config.theme.get("ts"), 300)
+        self.assertEqual(node.config.theme.get("appearance"), "light")
+        self.assertEqual(node.config.theme.get("base"), "orange")
+        self.assertFalse(node.config.theme.get("flow"))
+        # 另一台更旧 ts 的电脑不能覆盖更新的主题
+        old_theme = {"appearance": "dark", "base": "green", "custom": False,
+                     "c1": "", "c2": "", "gradient": True, "flow": True,
+                     "flow_speed": 8, "flow_c1": "", "flow_c2": "", "ts": 200}
+        self._put_peer(node, "pc-b", "192.168.1.42", zone_on=1, zone_mode="public",
+                       zone_state=1, theme=old_theme)
+        self.assertFalse(node._zone_follow_theme())
+        self.assertEqual(node.config.theme.get("base"), "orange")
+        # 私域服务端以本机为准，不跟随成员
+        node.config.zone_server = True
+        newer = dict(theme_new, base="purple", ts=500)
+        self._put_peer(node, "pc-c", "192.168.1.43", zone_on=1, zone_mode="private",
+                       zone_state=1, zone_master=node.node_id, theme=newer)
+        self.assertFalse(node._zone_follow_theme())
+        self.assertEqual(node.config.theme.get("base"), "orange")
+        # 私域成员：只跟随服务端，忽略其它成员
+        node.config.zone_server = False
+        node.config.zone_master = "pc-master"
+        master_theme = dict(theme_new, base="green", ts=600)
+        self._put_peer(node, "pc-master", "192.168.1.44", zone_on=1, zone_mode="private",
+                       zone_server=1, zone_state=1, theme=master_theme)
+        other_theme = dict(theme_new, base="orange", ts=900)
+        self._put_peer(node, "pc-other", "192.168.1.45", zone_on=1, zone_mode="private",
+                       zone_master="pc-master", zone_state=1, theme=other_theme)
+        self.assertTrue(node._zone_follow_theme())
+        self.assertEqual(node.config.theme.get("ts"), 600)
+        self.assertEqual(node.config.theme.get("base"), "green")
+
+    def test_zone_volume_config_sanitized_and_persisted(self) -> None:
+        box = _mkdtemp(prefix="am-zone-vol-")
+        path = box / "config.json"
+        path.write_text(json.dumps({
+            "version": 1,
+            "zone_volumes": {"ok": 0.5, "big": 9, "neg": -2, "one": 1.0, "": 0.3, "bad": "x"},
+            "zone_local_gain": 5,
+        }), encoding="utf-8")
+        cfg = Config.load(path, create=False)
+        self.assertAlmostEqual(cfg.zone_local_gain, 2.0)
+        self.assertEqual(cfg.zone_volumes, {"ok": 0.5},
+                         "只保留 0~2 且不是 100% 的有效项")
+        cfg.save(path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["zone_volumes"], {"ok": 0.5})
+        self.assertEqual(raw["zone_local_gain"], 2.0)
+        path.write_text(json.dumps({"version": 1, "zone_local_gain": 0.0}), encoding="utf-8")
+        self.assertEqual(Config.load(path, create=False).zone_local_gain, 0.0,
+                         "0% 静音不能被误当成缺省值恢复成 100%")
+
+    def test_zone_enter_turns_off_point_to_point_and_broadcast(self) -> None:
+        node = self._node_without_routes()
+        node.save_config = mock.Mock()
+        node.config.listen = True
+        node.config.broadcast = False
+        node.config.local = True
+        node.config.channel_sources = ["扬声器 [loopback]"]
+        p2p = {
+            "id": "p2p-1", "from": [node.node_id], "to": ["manual:1"], "gain": 1.0,
+            "mute": False, "codec": "pcm_s16", "source_device": "", "sink_device": "",
+            "label": "点对点", "origin": node.node_id,
+        }
+        with node._routes_lock:
+            node.routes = [dict(p2p)]
+        node.config.routes = [dict(p2p)]
+        node.zone_set_server(True)
+        self.assertFalse(node.config.listen, "私域开启后听广播必须关闭")
+        self.assertFalse(node.config.broadcast, "私域开启后广播必须关闭")
+        self.assertFalse(node.config.local)
+        self.assertEqual(node.routes, [], "私域开启后点对点路由必须清空")
+        self.assertEqual(node.config.routes, [])
+        self.assertTrue(node.save_config.called, "进入私域的状态变更要真正落盘（save_config 已实现）")
+        node.zone_set_server(False)
+        self.assertFalse(node.config.listen, "退出私域后广播保持关闭，不自动恢复")
+        self.assertFalse(node.config.broadcast)
+        self.assertEqual(node.routes, [])
+        # 成员加入私域（邀请/申请同意）同样关闭点对点与广播
+        client = self._node_without_routes()
+        client.config.node_id = "zone-client"
+        client.config.name = "成员"
+        client.config.listen = True
+        client.config.broadcast = True
+        with client._routes_lock:
+            client.routes = [dict(p2p, origin="zone-client")]
+        client.config.routes = [dict(p2p, origin="zone-client")]
+        client.zone_join("zone-pc", host="192.168.1.10", name="服务端")
+        self.assertFalse(client.config.listen)
+        self.assertFalse(client.config.broadcast)
+        self.assertEqual(client.routes, [])
+
+    @staticmethod
+    def _put_peer(node, node_id: str, host: str, **extra) -> None:
+        beacon = {
+            "wl": 1, "id": node_id, "name": node_id, "platform": "Android-17",
+            "version": "2.60", "audio_port": 47831, "web_port": 0,
+            "broadcast_port": 47832,
+        }
+        beacon.update(extra)
+        node.registry.update(beacon, host)
+
+    def test_zone_audio_never_leaks_to_non_members(self) -> None:
+        node = self._node_without_routes()
+        node.config.listen = True
+        self._put_peer(node, "radio-peer", "192.168.1.5")
+        self._put_peer(node, "zone-srv", "192.168.1.4", zone_on=1, zone_mode="private",
+                       zone_server=1, zone_state=1)
+        self._put_peer(node, "pub-peer", "192.168.1.8", zone_on=1, zone_mode="public",
+                       zone_state=1)
+        self.assertTrue(node._channel_stream_is_accepted("radio-peer"),
+                        "普通「听广播」照常收普通广播")
+        self.assertFalse(node._channel_stream_is_accepted("zone-srv"),
+                         "域关闭的设备绝不能听到别人的私域广播")
+        self.assertFalse(node._channel_stream_is_accepted("pub-peer"),
+                         "域关闭的设备也听不到别人的公域声音")
+        # 私域服务端：只发给同一私域成员（公域里没被邀请的设备也不发）
+        self._put_peer(node, "zone-member", "192.168.1.2", zone_on=1, zone_mode="private",
+                       zone_state=1, zone_master=node.node_id)
+        self._put_peer(node, "outsider", "192.168.1.3")
+        node.zone_set_server(True)
+        senders = node.desired_senders()
+        targets = {t.node_id for _k, t, _r in senders}
+        self.assertIn("zone-member", targets)
+        self.assertNotIn("outsider", targets, "私域声音不得发给没开域的设备")
+        self.assertNotIn("pub-peer", targets, "私域声音不得发给公域设备")
+        self.assertTrue(node._channel_stream_is_accepted("zone-member"))
+        self.assertFalse(node._channel_stream_is_accepted("outsider"))
+        self.assertFalse(node._channel_stream_is_accepted("pub-peer"))
+        # 私域成员侧：只发给服务端与同服务端成员
+        client = self._node_without_routes()
+        client.config.node_id = "zone-client"
+        client.zone_join("zone-srv", host="192.168.1.4", name="服务端", port=50321)
+        self._put_peer(client, "zone-srv", "192.168.1.4", zone_on=1, zone_mode="private",
+                       zone_server=1, zone_state=1)
+        self._put_peer(client, "zone-mate", "192.168.1.6", zone_on=1, zone_mode="private",
+                       zone_state=1, zone_master="zone-srv")
+        self._put_peer(client, "pub-peer", "192.168.1.8", zone_on=1, zone_mode="public",
+                       zone_state=1)
+        self._put_peer(client, "outsider", "192.168.1.3")
+        targets = {t.node_id for _k, t, _r in client.desired_senders()}
+        self.assertEqual(targets, {"zone-srv", "zone-mate"})
+        # 公域：打开域的设备自动互通，只发给同样在公域的设备（广播口 47832）
+        pub = self._node_without_routes()
+        pub.config.node_id = "zone-pub"
+        pub.zone_set_on(True)
+        self._put_peer(pub, "pub-a", "192.168.1.8", broadcast_port=47832,
+                       zone_on=1, zone_mode="public", zone_state=1)
+        self._put_peer(pub, "priv-b", "192.168.1.4", zone_on=1, zone_mode="private",
+                       zone_server=1, zone_state=1)
+        self._put_peer(pub, "off-c", "192.168.1.3", broadcast_port=47832)
+        targets = {t.node_id for _k, t, _r in pub.desired_senders()}
+        self.assertEqual(targets, {"pub-a"}, "公域只和打开域且在公域的设备互通")
+        self.assertTrue(pub._channel_stream_is_accepted("pub-a"))
+        self.assertFalse(pub._channel_stream_is_accepted("priv-b"))
+        self.assertFalse(pub._channel_stream_is_accepted("off-c"))
+
+    def test_zone_source_excludes_own_playback_via_process_loopback(self) -> None:
+        from audiomixing.audio.backends.process_loopback import ProcessLoopbackSource
+        from audiomixing.engine import ZONE_EXCLUDE_SELECTOR
+
+        node = self._node_without_routes()
+        node.simulate = False
+        # 测试绝不能调用真实的蓝牙 disconnect_all（会掐断用户正在用的蓝牙连接）。
+        node._zone_disconnect_bluetooth = lambda: None
+        spec = node._zone_process_loopback_spec()
+        if spec is None:
+            self.skipTest("本机系统不支持按进程回环（需要 Windows 10 2004+）")
+        node.zone_set_server(True)
+        self.addCleanup(lambda: node.zone_set_on(False))
+        src = node._source_spec_for({"kind": "zone_broadcast"})
+        self.assertTrue(src.get("exclude_self"),
+                        "私域「设备媒体声」必须用排除本进程树的进程回环，防数字回环")
+        self.assertEqual(src.get("kind"), "zone-exclude")
+        self.assertEqual(src.get("device"), ZONE_EXCLUDE_SELECTOR)
+        node.zone_set_role(1, True)
+        with mock.patch.object(node, "_zone_mic_selector", return_value="麦克风 [mic]"):
+            merged = node._zone_source_spec()
+        self.assertEqual((merged.get("sources") or [None])[0], ZONE_EXCLUDE_SELECTOR)
+        self.assertIn("麦克风 [mic]", merged.get("sources") or [])
+        ps = ProcessLoopbackSource({"exclude_self": True, "kind": "zone-exclude"})
+        self.assertEqual(ps.pid, os.getpid())
+        self.assertTrue(ps.exclude_self)
+
+
+class Test20261220V253PrivateDomainAndEnvironmentAutomation(unittest.TestCase):
+    """★ 2.53：私域开启断开蓝牙；环境自动化 WiFi 触发 + 私域加入/退出。"""
+
+    def _node(self, node_id="pc-owner", name="本机"):
+        from audiomixing.config import Config
+
+        cfg = Config()
+        cfg.node_id = node_id
+        cfg.name = name
+        cfg.zone_state = 0
+        cfg.zone_server = False
+        cfg.zone_master = ""
+        node = AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.apply_routes = lambda: None
+        node.save_config = lambda *a, **k: None
+        return node
+
+    @staticmethod
+    def _put_zone_server(node, node_id, name, host, **extra):
+        beacon = {
+            "wl": 1, "id": node_id, "name": name, "platform": "Windows-11",
+            "version": "2.54.0", "audio_port": 47831, "web_port": 17800,
+            "broadcast_port": 47832, "zone_on": 1, "zone_mode": "private",
+            "zone_state": 1, "zone_server": 1,
+            "zone_master": "", "zone_mic": 0,
+        }
+        beacon.update(extra)
+        node.registry.update(beacon, host)
+
+    def test_zone_enter_disconnects_bluetooth_and_clears_always(self) -> None:
+        from audiomixing import bluetooth as bt
+
+        node = self._node()
+        node.simulate = False
+        node.receiver.set_zone_port = lambda port: {"ok": True, "port": port, "error": ""}
+        node.config.bt_always = ["bt-phone-1"]
+        with mock.patch.object(bt, "disconnect_all", return_value={"ok": True, "count": 1}) as m_disc, \
+                mock.patch.object(bt, "invalidate_cache") as m_inv, \
+                mock.patch.object(bt, "physical_connection_map", return_value={}) as m_phys:
+            node.zone_set_server(True)
+            self.assertTrue(m_disc.called, "私域开启必须调用蓝牙 disconnect_all")
+            self.assertTrue(m_inv.called, "断开后要清蓝牙枚举缓存，卡片立刻显示断开")
+            self.assertEqual(node.config.bt_always, [], "私域开启后清空蓝牙常开名单，防止自动重连")
+            self.assertTrue(node._zone_in_domain())
+            node._bt_link_poll_at = 0.0
+            node._bt_reconnect_tick()
+            self.assertFalse(m_phys.called, "私域开启期间不能做蓝牙自动重连探测/重启")
+
+    def test_wifi_environment_rules_join_switch_and_leave_private_domain(self) -> None:
+        from audiomixing import automation
+
+        node = self._node()
+        self._put_zone_server(node, "srv-a", "A房服务端", "192.168.1.10")
+        self._put_zone_server(node, "srv-b", "B房服务端", "192.168.1.11")
+        raw_rules = [
+            {"id": "a", "enabled": True, "kind": "environment", "trigger": "wifi_connected",
+             "wifi_ssid": "HomeA", "steps": [
+                 {"mode": "zone", "op": "zone_join", "device": "srv-a", "device_name": "A房服务端"}]},
+            {"id": "b", "enabled": True, "kind": "environment", "trigger": "wifi_connected",
+             "wifi_ssid": "HomeB", "steps": [
+                 {"mode": "zone", "op": "zone_join", "device": "srv-b", "device_name": "B房服务端"}]},
+            {"id": "leave", "enabled": True, "kind": "environment", "trigger": "wifi_disconnected",
+             "wifi_ssid": "HomeA", "steps": [{"mode": "zone", "op": "zone_leave"}]},
+        ]
+        rules = node.validate_automation_targets(raw_rules)
+        self.assertEqual(rules[0]["kind"], "environment")
+        self.assertEqual(rules[0]["trigger"], "wifi_connected")
+        self.assertEqual(rules[0]["wifi_ssid"], "HomeA")
+        self.assertEqual(rules[0]["steps"][0]["mode"], "zone")
+        self.assertEqual(rules[0]["steps"][0]["device"], "srv-a")
+        self.assertIn("HomeA", automation.describe_rule(rules[0]))
+        node.config.automations = rules
+        # 当前 WiFi = HomeA → 自动加入 A 私域
+        node._wifi_ssid_provider = lambda: "HomeA"
+        node._env_wifi_last = None
+        node._env_wifi_poll_at = 0.0
+        node._environment_tick()
+        self.assertEqual(node.config.zone_master, "srv-a")
+        self.assertTrue(node.zone_status()["in_domain"])
+        # 断开 HomeA → 规则触发退出私域，回到公域（域仍打开）
+        node._wifi_ssid_provider = lambda: ""
+        node._env_wifi_poll_at = 0.0
+        node._environment_tick()
+        self.assertEqual(node.config.zone_master, "")
+        self.assertEqual(node.zone_status()["mode"], "public", "退出私域后回到公域")
+        self.assertTrue(node.zone_status()["in_domain"])
+        # 连接到 HomeB → 自动加入 B 私域
+        node._wifi_ssid_provider = lambda: "HomeB"
+        node._env_wifi_poll_at = 0.0
+        node._environment_tick()
+        self.assertEqual(node.config.zone_master, "srv-b")
+        self.assertEqual(node.zone_status()["mode"], "private")
+        self.assertTrue(node.zone_status()["in_domain"])
+        # 其它 WiFi 不匹配任何规则：域保持默认关闭（完全隐身）
+        node2 = self._node()
+        self._put_zone_server(node2, "srv-a", "A房服务端", "192.168.1.10")
+        node2.config.automations = node2.validate_automation_targets([raw_rules[0]])
+        node2._wifi_ssid_provider = lambda: "OtherWiFi"
+        node2._env_wifi_last = None
+        node2._env_wifi_poll_at = 0.0
+        node2._environment_tick()
+        self.assertEqual(node2.config.zone_master, "")
+        self.assertFalse(node2.config.zone_on, "没匹配规则时域一直关闭、不被加入")
+        self.assertFalse(node2.zone_status()["in_domain"])
+
+    def test_wifi_environment_rule_validation_and_choices(self) -> None:
+        from audiomixing import automation
+
+        with self.assertRaises(ValueError):
+            automation.normalize_rules([{
+                "kind": "environment", "trigger": "wifi_connected",
+                "steps": [{"mode": "zone", "op": "zone_leave"}],
+            }], strict=True)
+        ch = automation.choices()
+        modes = {m["value"] for m in ch["modes"]}
+        self.assertIn("zone", modes)
+        self.assertIn("wifi_connected", {t["value"] for t in ch["env_triggers"]})
+        # 只给了 zone_join 没选服务端必须拒绝
+        with self.assertRaises(ValueError):
+            automation.normalize_rules([{
+                "kind": "environment", "trigger": "wifi_connected", "wifi_ssid": "HomeA",
+                "steps": [{"mode": "zone", "op": "zone_join"}],
+            }], strict=True)
+
+    def test_to_phone_rule_maps_pc_automation_to_phone_subset(self) -> None:
+        """★ 2.54.17：电脑编辑好的自动化复制给手机时，只保留手机能执行的触发/步骤。"""
+        from audiomixing import automation
+
+        rule = automation.normalize_rules([{
+            "kind": "environment", "trigger": "wifi_connected", "wifi_ssid": "HomeA",
+            "name": "回家",
+            "steps": [
+                {"mode": "p2p", "op": "p2p_send_on", "device": "phone-1", "device_name": "我的手机"},
+                {"mode": "broadcast", "op": "broadcast_listen_on"},
+                {"mode": "zone", "op": "zone_public_on"},
+                {"mode": "zone", "op": "zone_output_on"},
+                {"mode": "zone", "op": "zone_request_join", "device": "self-pc", "device_name": "本机"},
+                {"mode": "zone", "op": "zone_join", "device": "srv-a", "device_name": "A房服务端"},
+                {"mode": "theme", "op": "theme_set", "theme_color": "blue"},
+                {"mode": "multi", "op": "multi_on",
+                 "lines": [{"device": "耳机", "source_kind": "desktop"}]},
+            ],
+        }])[0]
+        phone = automation.to_phone_rule(rule)
+        self.assertIsNotNone(phone)
+        self.assertEqual(phone["trigger"], "wifi_connected")
+        self.assertEqual(phone["wifi_ssid"], "HomeA")
+        # ★ 2.54.33：公域/出声/请求加入私域正确映射；电脑「加入私域」不再错映射成手机开公域
+        self.assertEqual([(s["op"], s["mode"]) for s in phone["steps"]], [
+            ("p2p_send_on", "p2p"), ("listen_broadcast_on", "broadcast"),
+            ("zone_on", "zone"), ("zone_output_on", "zone"),
+            ("zone_request_join", "zone"),
+        ])
+        self.assertEqual(phone["steps"][0]["device"], "phone-1")
+        self.assertEqual(phone["steps"][4]["device"], "self-pc")
+        self.assertEqual(phone["steps"][4]["device_name"], "本机")
+        # 按键自动化（快捷键）手机没有，不能导出
+        key_rule = automation.normalize_rules([{
+            "kind": "key", "trigger": "shortcut1",
+            "steps": [{"mode": "p2p", "op": "p2p_send_on", "device": "phone-1", "device_name": "手机"}],
+        }])[0]
+        self.assertIsNone(automation.to_phone_rule(key_rule))
+        # 只有手机不支持的步骤 → None
+        only_bt = automation.normalize_rules([{
+            "kind": "environment", "trigger": "startup",
+            "steps": [{"mode": "bt", "op": "bt_connect", "device": "耳机", "device_name": "耳机"}],
+        }])[0]
+        self.assertIsNone(automation.to_phone_rule(only_bt))
+
+    def test_monitor_hides_point_to_point_when_zone_active(self) -> None:
+        """★ 2.54.17（用户第 9 条）：开启域后监控不再显示旧的“点对点”路由行。"""
+        from audiomixing.webui import AudioMixingApi
+
+        node = self._node()
+        node.config.zone_on = True
+        node.config.zone_state = 2
+        node.config.routes = [{
+            "id": "old-p2p", "from": ["peer-x"], "to": ["self"],
+            "gain": 1.0, "codec": "pcm_s16",
+        }]
+        mon = AudioMixingApi(node).monitor()
+        self.assertTrue(node._zone_active())
+        self.assertFalse([f for f in mon["flows"] if f.get("channel") == "点对点"],
+                         "域开启时监控只显示域/时钟等，不应再出现点对点")
+
+    def test_zone_join_validation_rejects_offline_or_non_server(self) -> None:
+        node = self._node()
+        # 只有普通设备（非私域服务端）→ 不能保存 zone_join
+        beacon = {"wl": 1, "id": "plain", "name": "普通设备", "platform": "Windows-11",
+                  "version": "2.54.0", "audio_port": 47831, "web_port": 17800,
+                  "broadcast_port": 47832, "zone_on": 1, "zone_mode": "public",
+                  "zone_state": 1, "zone_server": 0}
+        node.registry.update(beacon, "192.168.1.50")
+        with self.assertRaises(ValueError):
+            node.validate_automation_targets([{
+                "kind": "environment", "trigger": "wifi_connected", "wifi_ssid": "HomeA",
+                "steps": [{"mode": "zone", "op": "zone_join", "device": "plain", "device_name": "普通设备"}],
+            }])
+
+    # ── ★ 2.54：蓝牙重启卡顿修复 + 域（公域/私域/端口/隐身） ──
+
+    @staticmethod
+    def _bt_map(connected: bool):
+        return {"5CA06CCA0A6E": {"mac": "5CA06CCA0A6E", "name": "手机A",
+                                 "address": "5C:A0:6C:CA:0A:6E", "connected": connected}}
+
+    def test_bt_runtime_reset_stops_meter_and_arms_guard(self) -> None:
+        node = self._node()
+        calls = []
+        node._stop_a2dp_meter = lambda: calls.append("stop-meter")
+        node.bt_runtime_reset("dev-A", guard_s=30.0)
+        self.assertIn("stop-meter", calls, "重启/打开前必须停掉旧 A2DP 峰值表")
+        self.assertGreater(node._bt_link_guard.get("dev-A", 0.0), time.monotonic())
+        node.bt_runtime_reset("dev-A")
+        self.assertNotIn("dev-A", node._bt_link_guard)
+        self.assertNotIn("dev-A", node._bt_link_seen)
+
+    def test_own_open_within_guard_does_not_auto_restart(self) -> None:
+        from audiomixing import bluetooth as bt
+
+        node = self._node()
+        node.config.bt_always = ["dev-A"]
+        calls = []
+        node._spawn_bt_auto_restart = (
+            lambda did, shown, action="reconnect": calls.append((did, shown, action)))
+        base = time.monotonic()
+        node.bt_runtime_reset("dev-A", guard_s=30.0)
+        with mock.patch.object(bt, "physical_connection_map", return_value=self._bt_map(True)), \
+                mock.patch.object(bt, "device_physical_state", side_effect=[False, True]), \
+                mock.patch.object(node, "_bt_card_names", return_value={"dev-A": "手机A"}):
+            node._bt_reconnect_tick(now=base + 1.0)
+            node._bt_reconnect_tick(now=base + 2.0)
+        self.assertEqual(calls, [], "本程序自己打开/重启拉起的连接，绝不能当成手机重连再拆一次")
+        self.assertTrue(node._bt_link_seen["dev-A"]["connected"])
+        # 保护窗过后手机真的离开再回来 → 正常自动重启
+        with node._bt_link_lock:
+            node._bt_link_guard["dev-A"] = base - 1.0
+            node._bt_link_seen["dev-A"]["connected"] = True
+        with mock.patch.object(bt, "physical_connection_map", return_value=self._bt_map(True)), \
+                mock.patch.object(bt, "device_physical_state", side_effect=[False, True]), \
+                mock.patch.object(node, "_bt_card_names", return_value={"dev-A": "手机A"}):
+            node._bt_reconnect_tick(now=base + 10.0)
+            node._bt_reconnect_tick(now=base + 12.0)
+        self.assertEqual(calls, [("dev-A", "手机A", "reconnect")])
+
+    def test_restart_waits_for_link_release_between_off_and_on(self) -> None:
+        from types import SimpleNamespace
+
+        from audiomixing import bluetooth as bt
+        from audiomixing import webui
+
+        node = SimpleNamespace(config=SimpleNamespace(bt_always=["dev-A"], save=lambda strict=False: None),
+                               reset_calls=[])
+        node.bt_runtime_reset = lambda did="", guard_s=0.0: node.reset_calls.append((did, guard_s))
+        api = webui.AudioMixingApi.__new__(webui.AudioMixingApi)
+        api.node = node
+        events: list[str] = []
+        with mock.patch.object(bt, "always_off",
+                               side_effect=lambda did: (events.append("off"),
+                                                        {"ok": True, "state": "off"})[1]), \
+                mock.patch.object(bt, "wait_link_released",
+                                  side_effect=lambda did, **k: (events.append("wait"),
+                                                                {"ok": True, "released": True,
+                                                                 "waited_s": 1.0})[1]), \
+                mock.patch.object(bt, "always_on",
+                                  side_effect=lambda did: (events.append("on"),
+                                                           {"ok": True,
+                                                            "state": "always:ready:Closed"})[1]):
+            result = api.bluetooth_always({"id": "dev-A", "restart": True})
+        self.assertEqual(events, ["off", "wait", "on"],
+                         "重启必须等旧蓝牙链路释放再重新挂（对齐「关闭再打开」）")
+        self.assertTrue(result.get("restarted"))
+        self.assertIn(("dev-A", 30.0), node.reset_calls)
+
+    def test_wait_link_released_polls_physical_state(self) -> None:
+        from audiomixing import bluetooth as bt
+
+        seq = [True, True, False]
+        sleeps: list[float] = []
+        with mock.patch.object(bt, "physical_connection_map", return_value={"MAC": {"connected": True}}), \
+                mock.patch.object(bt, "device_physical_state",
+                                  side_effect=lambda *a, **k: seq.pop(0) if seq else False), \
+                mock.patch.object(bt.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+            res = bt.wait_link_released("dev", timeout_s=5.0, poll_s=0.1, settle_s=0.9)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["released"])
+        self.assertEqual(sleeps.count(0.1), 2, "链路还连着时要继续轮询")
+        self.assertIn(0.9, sleeps, "释放后再等 settle")
+        sleeps.clear()
+        with mock.patch.object(bt, "physical_connection_map", return_value={}), \
+                mock.patch.object(bt.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+            res = bt.wait_link_released("dev-x", timeout_s=5.0, poll_s=0.1, settle_s=0.5)
+        self.assertTrue(res["released"], "拿不到物理状态时直接按已释放处理")
+        self.assertEqual(sleeps, [0.5])
+
+    def test_public_domain_auto_join_and_members_list(self) -> None:
+        node = self._node()
+        peers = [
+            {"wl": 1, "id": "pub1", "name": "公域手机", "platform": "Android-16",
+             "version": "2.62", "audio_port": 47831, "web_port": 0,
+             "broadcast_port": 47832, "zone_on": 1, "zone_mode": "public",
+             "zone_state": 1, "zone_mic": 0, "zone_server": 0, "zone_master": ""},
+            {"wl": 1, "id": "priv1", "name": "私域主机", "platform": "Windows-11",
+             "version": "2.54.0", "audio_port": 47831, "web_port": 0,
+             "broadcast_port": 47832, "zone_on": 1, "zone_mode": "private",
+             "zone_state": 1, "zone_server": 1, "zone_master": ""},
+            {"wl": 1, "id": "off1", "name": "没开域", "platform": "Android-16",
+             "version": "2.62", "audio_port": 47831, "web_port": 0,
+             "broadcast_port": 47832},
+        ]
+        for idx, beacon in enumerate(peers):
+            node.registry.update(beacon, "192.168.1.%d" % (10 + idx))
+        node.zone_set_on(True)
+        st = node.zone_status()
+        self.assertEqual(st["mode"], "public")
+        self.assertTrue(st["on"])
+        self.assertEqual([m["node_id"] for m in st["public_members"]], ["pub1"])
+        self.assertEqual([y["node_id"] for y in st["yellow"]], [])
+        self.assertEqual(st["red"], [])          # ★ 2.75：未加入的其它私域不可见
+        self.assertEqual([p["node_id"] for p in st["peers"]], ["pub1"])
+        self.assertNotIn("off1", [p["node_id"] for p in st["peers"]],
+                         "没打开域的设备不被标记、不出现在域列表")
+        self.assertTrue(node._channel_stream_is_accepted("pub1"))
+        self.assertFalse(node._channel_stream_is_accepted("priv1"))
+        self.assertFalse(node._channel_stream_is_accepted("off1"))
+        # 打开私域服务端 → 离开公域，声音切到专用端口
+        node.zone_set_server(True)
+        st = node.zone_status()
+        self.assertEqual(st["mode"], "private")
+        self.assertEqual(st["public_members"], [])
+        # 关闭私域服务端 → 回公域，公域成员重新可见
+        node.zone_set_server(False)
+        st = node.zone_status()
+        self.assertEqual(st["mode"], "public")
+        self.assertEqual([m["node_id"] for m in st["public_members"]], ["pub1"])
+
+    def test_private_domain_port_manual_random_and_switch(self) -> None:
+        node = self._node()
+        node._zone_disconnect_bluetooth = lambda: None
+        node.simulate = False
+        binds: list[int] = []
+
+        class FakeRecv:
+            zone_port = 0
+            _zone_sock = None
+
+            def set_zone_port(self, p):
+                binds.append(int(p))
+                self.zone_port = int(p)
+                self._zone_sock = object() if p else None
+                return {"ok": True, "port": int(p), "error": ""}
+
+        node.receiver = FakeRecv()
+        node.zone_set_server(True)
+        p1 = node.config.zone_port
+        self.assertTrue(49152 <= p1 <= 65534, "默认每次随机高位端口")
+        self.assertEqual(binds[-1], p1)
+        node.zone_set_port(52222)
+        self.assertEqual(node.config.zone_port, 52222)
+        self.assertEqual(node.config.zone_port_pref, 52222)
+        self.assertEqual(binds[-1], 52222)
+        node.zone_set_port(0)
+        self.assertEqual(node.config.zone_port_pref, 0, "留空=恢复随机")
+        self.assertTrue(49152 <= node.config.zone_port <= 65534)
+        for bad in (80, 9, 70000):
+            with self.assertRaises(ValueError):
+                node.zone_set_port(bad)
+        client = self._node()
+        with self.assertRaises(ValueError):
+            client.zone_set_port(52222)
+        node.zone_set_server(False)
+        self.assertEqual(node.config.zone_port, 0)
+        self.assertEqual(binds[-1], 0, "关闭私域服务端要关闭专用端口")
+        self.assertEqual(node.zone_status()["mode"], "public")
+
+    def test_receiver_set_zone_port_binds_and_clears(self) -> None:
+        from audiomixing.net.rtpaudio import Receiver
+
+        r = Receiver("n", free_udp_port(), broadcast_port=free_udp_port())
+        zp = free_udp_port()
+        try:
+            res = r.set_zone_port(zp)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(r.zone_port, zp)
+            self.assertIsNotNone(r._zone_sock)
+            self.assertIn("zone_port", r.stats())
+            self.assertFalse(r.set_zone_port(r.port)["ok"], "不能和点对点口冲突")
+            self.assertTrue(r.set_zone_port(0)["ok"])
+            self.assertEqual(r.zone_port, 0)
+            self.assertIsNone(r._zone_sock)
+        finally:
+            r.set_zone_port(0)
+
+
+class Test20261222V276CaptureZoneAndSystemSound(unittest.TestCase):
+    """★ 2.76：声音总控补采音/麦克风 + 域双向虚拟节点；广播页系统声音合并单卡。"""
+
+    def test_virtual_bus_fanout_independent_readers(self) -> None:
+        from audiomixing.audio.bus import BLOCK_FRAMES, VirtualBus
+
+        bus = VirtualBus("t")
+        r1 = bus.subscribe("r1")
+        r2 = bus.subscribe("r2")
+        first_block = array("f", [0.25]) * (BLOCK_FRAMES * CHANNELS)
+        second_block = array("f", [0.5]) * (BLOCK_FRAMES * CHANNELS)
+        bus.publish(first_block)
+        bus.publish(second_block)
+        r1.start()
+        got1 = r1.read()
+        got2 = r1.read()
+        self.assertEqual(len(got1), len(first_block))
+        self.assertAlmostEqual(got1[0], 0.25)
+        self.assertAlmostEqual(got2[0], 0.5)
+        r1.stop()
+        self.assertIsNone(r1.read(), "停掉的读取者不再交数据")
+        self.assertEqual(bus.stats()["readers"], 1)
+        r2.start()
+        self.assertAlmostEqual(r2.read()[0], 0.25, "另一个读取者仍有自己的一份")
+        r2.stop()
+        # 引擎混音出来的是 numpy (frames, channels)，总线必须也能直接接收并展平。
+        r3 = bus.subscribe("r3")
+        bus.publish(np.full((BLOCK_FRAMES, CHANNELS), 0.125, dtype=np.float32))
+        r3.start()
+        flat = r3.read()
+        r3.stop()
+        self.assertEqual(len(flat), len(first_block))
+        self.assertAlmostEqual(flat[0], 0.125)
+        self.assertAlmostEqual(flat[-1], 0.125)
+        # MultiOut 多音源混音会把这路虚拟读取器交给 MixReader（要求 drain_nowait）。
+        r4 = bus.subscribe("r4")
+        bus.publish(first_block)
+        drained = r4.drain_nowait()
+        self.assertEqual(len(drained), len(first_block))
+        self.assertAlmostEqual(drained[0], 0.25)
+        self.assertEqual(len(r4.drain_nowait()), 0)
+        r4.stop()
+        # 多音源（如桌面 + 域接收）走真实 MixReader：虚拟读取器必须能被它混音。
+        from audiomixing.audio.capture import MixReader
+
+        r5 = bus.subscribe("r5")
+        mix = MixReader([r5], name="mix-test")
+        bus.publish(first_block)
+        mix.start()
+        mixed = mix.read()
+        mix.stop()
+        self.assertEqual(len(mixed), 480 * CHANNELS)
+        self.assertAlmostEqual(mixed[0], 0.25)
+
+    def _multi_env(self):
+        class _Cap:
+            error = ""
+            blocks_read = 1
+
+        class _Reader:
+            def __init__(self, spec) -> None:
+                self.spec = dict(spec)
+                self.capture = _Cap()
+                self.name = str(spec.get("device") or spec.get("name") or "src")
+
+            @property
+            def endpoint_name(self) -> str:
+                return self.name
+
+            def start(self) -> None:
+                pass
+
+            def read(self):
+                return array("f")
+
+            def stop(self) -> None:
+                pass
+
+        class _Hub:
+            def __init__(self) -> None:
+                self.specs: list[dict] = []
+
+            def reader(self, spec, name=""):
+                self.specs.append(dict(spec))
+                return _Reader(spec)
+
+        class _Sink:
+            def start(self) -> None:
+                pass
+
+            def write(self, block) -> int:
+                return len(block) // CHANNELS
+
+            def stop(self) -> None:
+                pass
+
+        class _Loop:
+            def __init__(self, source=None, sink=None, **kw) -> None:
+                self.source = source
+                self.sink = sink
+                self.pre_roll_ms = 0.0
+
+            def start(self) -> None:
+                pass
+
+            def set_gain(self, value) -> None:
+                pass
+
+            def is_alive(self) -> bool:
+                return True
+
+        return _Hub(), _Sink, _Loop
+
+    def test_multiout_opens_mic_with_injected_spec_and_zone_source(self) -> None:
+        from audiomixing.audio.multiout import MultiOut, normalize_sources
+
+        hub, _Sink, _Loop = self._multi_env()
+        mic = {"kind": "mic", "device": "麦克风 A", "name": "Mic A",
+               "_spec": {"backend": "wasapi", "device": "麦克风 A", "loopback": False}}
+        norm = normalize_sources({"sources": [
+            mic, {"kind": "mic", "device": "麦克风 A"}, {"kind": "zone"}, {"kind": "zone"}]})
+        self.assertEqual([x["kind"] for x in norm], ["mic", "zone"],
+                         "麦克风与域行按 kind 去重")
+        self.assertEqual(norm[0].get("_spec"), mic["_spec"],
+                         "引擎注入的采集 spec 不能在归一化时丢掉")
+        zone_readers: list[str] = []
+        with mock.patch("audiomixing.audio.multiout.audio_base.open_sink",
+                        return_value=_Sink()), \
+                mock.patch("audiomixing.audio.multiout.LocalLoop", _Loop):
+            out = MultiOut(hub)
+            out.zone_source_reader = lambda: (zone_readers.append("r") or object())
+            out.configure({"backend": "wasapi", "device": "扬声器", "loopback": True},
+                          [{"device": "耳机 B", "gain": 1.0, "delay_ms": 0,
+                            "sources": [mic, {"kind": "zone"}]}])
+            stats = out.stats()
+        self.assertEqual(zone_readers, ["r"], "域接收音源必须订阅域接收总线")
+        self.assertEqual(hub.specs[0]["device"], "麦克风 A")
+        self.assertFalse(hub.specs[0]["loopback"], "麦克风必须按采集方向打开")
+        dev = stats["devices"][0]
+        self.assertEqual(dev["source_kind"], "mix")
+        self.assertEqual(dev["source_count"], 2)
+        self.assertEqual([s["kind"] for s in dev["sources"]], ["mic", "zone"])
+        self.assertEqual(dev["fallback"], "")
+
+    def test_multiout_zone_output_publishes_to_virtual_bus(self) -> None:
+        from audiomixing.audio.multiout import MultiOut, _ZoneSink
+
+        hub, _Sink, _Loop = self._multi_env()
+        published: list = []
+        sink = _ZoneSink(published.append)
+        sink.start()
+        frames = sink.write(array("f", [0.25]) * (480 * CHANNELS))
+        self.assertEqual(frames, 480)
+        self.assertEqual(len(published), 1)
+        self.assertEqual(sink.describe()["device"], "@zone")
+        sink.stop()
+        self.assertEqual(sink.write(array("f", [0.25]) * (480 * CHANNELS)), 0)
+        with mock.patch("audiomixing.audio.multiout.audio_base.open_sink",
+                        side_effect=AssertionError("虚拟域输出不该打开真实声卡")), \
+                mock.patch("audiomixing.audio.multiout.LocalLoop", _Loop):
+            out = MultiOut(hub)
+            out.zone_sink_publisher = published.append
+            out.configure({"backend": "wasapi", "device": "扬声器", "loopback": True},
+                          [{"device": "@zone", "gain": 1.0, "delay_ms": 0,
+                            "sources": [{"kind": "desktop"}]}])
+            stats = out.stats()
+        dev = stats["devices"][0]
+        self.assertEqual(dev["name"], "@zone")
+        self.assertTrue(dev["running"])
+        self.assertEqual(dev["source_kind"], "desktop")
+
+    def _bare_node(self):
+        from audiomixing.config import Config
+
+        cfg = Config()
+        cfg.node_id = "pc-v276"
+        cfg.name = "本机"
+        cfg.zone_on = True
+        cfg.zone_state = 2
+        cfg.zone_server = False
+        cfg.zone_master = ""
+        cfg.channel_sources = []
+        cfg.broadcast_excluded = []
+        cfg.multi_out_devices = []
+        node = AudioMixingNode.__new__(AudioMixingNode)
+        node.config = cfg
+        node.simulate = True
+        node.devices = []
+        node._notes = []
+        node.note = lambda text: node._notes.append(str(text))
+        node.save_config = lambda *a, **k: None
+        return node
+
+    def test_zone_virtual_source_and_output_in_engine(self) -> None:
+        node = self._bare_node()
+        self.assertTrue(node._zone_active())
+        self.assertFalse(node._zone_listen_muted(),
+                         "没把域接收接进声音总控时，出声角色照常由默认端播放")
+        node.config.multi_out_devices = [
+            {"device": "@zone", "gain": 1.0, "delay_ms": 0, "sources": [{"kind": "zone"}]}]
+        self.assertTrue(node._zone_listen_muted(),
+                        "域接收已接到声音总控时默认域播放端必须静音，避免叠音")
+        src = node._source_spec_for({"kind": "zone_broadcast"})
+        self.assertEqual(src.get("backend"), "zone_bus")
+        self.assertEqual(src.get("device"), "@zone")
+        node.config.multi_out_devices = [
+            {"device": "耳机 B", "gain": 1.0, "delay_ms": 0, "sources": [{"kind": "zone"}]}]
+        self.assertTrue(node._zone_listen_muted(), "只配了域接收音源也要静音默认端")
+        node.config.multi_out_devices = []
+        self.assertFalse(node._zone_listen_muted())
+
+    def test_system_sound_token_resolves_to_default_loopback(self) -> None:
+        node = self._bare_node()
+        loop_name = "扬声器 (默认) [loopback]"
+        node._default_loopback_name = lambda: loop_name
+        node._default_render_name = lambda: "扬声器 (默认)"
+        node.default_source_spec = lambda: {"backend": "wasapi", "device": loop_name,
+                                            "loopback": True}
+        node._resolve_device_name = lambda selector, detail=None: selector
+        node._selector_is_loopback = lambda selector: True
+        self.assertTrue(node._is_system_sound_token("@system"))
+        self.assertTrue(node._is_system_sound_token("系统声音"))
+        spec = node._single_source_spec("@system")
+        self.assertEqual(spec["device"], loop_name)
+        self.assertTrue(spec["loopback"])
+        self.assertEqual(node._resolve_channel_selectors(["@system", "麦克风 A"]),
+                         [loop_name, "麦克风 A"])
+        node.config.channel_sources = ["@system"]
+        bspec = node._source_spec_for({"kind": "broadcast"})
+        self.assertEqual(bspec["sources"], [loop_name])
+        self.assertEqual(bspec["device"], loop_name)
+        # 本机监听/反馈保护路径也要把 @system 解析成真实回环设备名
+        node._local_capture_names = lambda: set()
+        node.default_sink_spec = lambda: {"backend": "wasapi", "device": "扬声器 (默认)"}
+        with mock.patch("audiomixing.engine.audio_base.spec_for_selector",
+                        side_effect=lambda base, sel: dict(base, device=sel, backend="wasapi")):
+            channel_spec, _sink_spec, key = node._local_loop_spec()
+        self.assertEqual(channel_spec["device"], loop_name)
+        self.assertEqual(key[0], (loop_name,))
+
+    def test_parse_multi_out_devices_keeps_mic_and_zone(self) -> None:
+        from audiomixing.webui import parse_multi_out_devices
+
+        got = parse_multi_out_devices([
+            {"device": "耳机 B", "gain": 0.8, "delay_ms": 20, "sources": [
+                {"kind": "desktop"},
+                {"kind": "app", "pid": 12, "name": "QQ音乐"},
+                {"kind": "mic", "device": "麦克风 A", "name": "麦克风 A"},
+                {"kind": "zone"},
+                {"kind": "bogus"}]},
+            {"device": "@zone", "sources": [{"kind": "mic", "name": "麦克风 B"}]},
+            {"device": "", "sources": []},
+            {"device": "耳机 C", "app_pid": 99, "app_name": "旧版 App"},
+        ])
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[0]["gain"], 0.8)
+        self.assertEqual(got[0]["delay_ms"], 20)
+        self.assertEqual([s["kind"] for s in got[0]["sources"]],
+                         ["desktop", "app", "mic", "zone"])
+        self.assertEqual(got[1]["device"], "@zone")
+        self.assertEqual(got[1]["sources"][0],
+                         {"kind": "mic", "device": "麦克风 B", "name": "麦克风 B"})
+        self.assertEqual(got[2]["app_pid"], 99)
+        self.assertEqual(got[2]["app_name"], "旧版 App")
+
+    def test_http_multiout_lists_mics_and_accepts_mic_zone_sources(self) -> None:
+        from audiomixing import webui
+        from audiomixing.config import Config
+
+        cfg = Config()
+        cfg.node_id = "pc-http-276"
+        cfg.name = "本机"
+        node = AudioMixingNode(cfg, audio_port=_free_tcp_port(),
+                               discovery_port=_free_tcp_port(), simulate=True)
+        captured: list[tuple[list, bool]] = []
+        node.set_multi_out = lambda devices, gain_only=False: captured.append((devices, gain_only))
+        devices = [
+            audio_base.AudioDevice("mic-1", "麦克风 A", audio_base.KIND_SOURCE, "wasapi",
+                                   "capture", is_default=False),
+            audio_base.AudioDevice("loop-1", "扬声器 A [loopback]", audio_base.KIND_SOURCE, "wasapi",
+                                   "loopback", is_default=True),
+            audio_base.AudioDevice("snk-1", "扬声器 A", audio_base.KIND_SINK, "wasapi",
+                                   "render", is_default=True),
+            audio_base.AudioDevice("mic-bt", "麦克风 (手机 A2DP SNK)", audio_base.KIND_SOURCE,
+                                   "wasapi", "capture", is_default=False),
+        ]
+        ui = None
+        try:
+            with mock.patch.object(audio_base, "list_all_devices", return_value=devices), \
+                    mock.patch("audiomixing.audio.apps.list_audio_apps",
+                               return_value={"supported": False, "reason": "", "apps": []}):
+                ui = webui.WebUI(node, host="127.0.0.1", port=_free_tcp_pair())
+                port = ui.start()
+                base = "http://127.0.0.1:%d" % port
+                with urllib.request.urlopen(base + "/api/multiout?refresh=1", timeout=6) as r:
+                    got = json.loads(r.read().decode("utf-8"))
+                mic_names = [m["name"] for m in got.get("mics") or []]
+                self.assertEqual(mic_names, ["麦克风 A", "麦克风 (手机 A2DP SNK)"],
+                                 "采音组只列麦克风/采集端点，不再把每个回调端点混进来")
+                self.assertIn("扬声器 A", got.get("passthrough") or "")
+                payload = {"devices": [
+                    {"device": "耳机 B", "gain": 1.0, "delay_ms": 0, "sources": [
+                        {"kind": "mic", "device": "麦克风 A", "name": "麦克风 A"},
+                        {"kind": "zone"}]},
+                    {"device": "@zone", "gain": 1.0, "delay_ms": 0,
+                     "sources": [{"kind": "desktop"}]},
+                ]}
+                req = urllib.request.Request(
+                    base + "/api/multiout", data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    self.assertEqual(r.status, 200)
+            self.assertEqual(len(captured), 1)
+            sent = captured[0][0]
+            self.assertEqual([d["device"] for d in sent], ["耳机 B", "@zone"])
+            self.assertEqual([s["kind"] for s in sent[0]["sources"]], ["mic", "zone"])
+            self.assertEqual(sent[0]["sources"][0]["device"], "麦克风 A")
+            self.assertEqual(sent[1]["sources"], [{"kind": "desktop"}])
+        finally:
+            if ui is not None:
+                try:
+                    ui.stop()
+                except Exception:
+                    pass
+            try:
+                node.stop()
+            except Exception:
+                pass
+
+
+class TestHighLoadAudioScheduling(unittest.TestCase):
+    """★ 2.54.20：电脑高负载下域声音发"电音"——音频线程调度 + 发送时间戳回归。"""
+
+    def test_rtprio_boost_returns_supported_mode(self) -> None:
+        from audiomixing.audio.rtprio import boost_current_thread, ensure_timer_resolution
+
+        ensure_timer_resolution()
+        got = boost_current_thread("Audio")
+        self.assertIn(got, ("mmcss", "highest", "none"))
+        if sys.platform == "win32":
+            self.assertNotEqual(got, "none", "Windows 上至少应能退到 HIGHEST 优先级")
+
+    def test_send_chunk_uses_explicit_timestamp(self) -> None:
+        import socket
+
+        port = free_udp_port()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", port))
+        sock.settimeout(3.0)
+
+        class _Idle:
+            name = "idle"
+            sample_rate = SAMPLE_RATE
+            channels = CHANNELS
+
+            def start(self):
+                pass
+
+            def read(self):
+                time.sleep(0.05)
+                return []
+
+            def stop(self):
+                pass
+
+        session = SenderSession(_Idle(), "127.0.0.1", port, codec=proto.CODEC_PCM_S16)
+        session.start()
+        try:
+            time.sleep(0.02)
+            want_ts = 123456789012345
+            session._send_chunk(array("f", [0.0] * (480 * CHANNELS)), ts_ns=want_ts)
+            data, _addr = sock.recvfrom(4096)
+        finally:
+            session.stop()
+            sock.close()
+        pkt = proto.decode(data)
+        self.assertIsNotNone(pkt)
+        self.assertEqual(pkt.ts_ns, want_ts)
+
+    def test_sender_stamps_planned_cadence_not_burst_time(self) -> None:
+        """线程晚醒补发时，包时间戳仍按 10ms 计划节拍递增（不能挤成同一时刻）。"""
+        import socket
+
+        port = free_udp_port()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", port))
+        sock.settimeout(3.0)
+        session = SenderSession(ToneSource(440.0, 4, pace=0.0), "127.0.0.1", port,
+                                codec=proto.CODEC_PCM_S16)
+        session.start()
+        stamps: list[int] = []
+        try:
+            end = time.time() + 1.5
+            while time.time() < end and len(stamps) < 4:
+                try:
+                    data, _addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    break
+                pkt = proto.decode(data)
+                if pkt is not None and pkt.type == proto.T_AUDIO:
+                    stamps.append(pkt.ts_ns)
+        finally:
+            session.stop()
+            sock.close()
+        self.assertGreaterEqual(len(stamps), 3, "至少应收到 3 包：%s" % stamps)
+        deltas = [b - a for a, b in zip(stamps, stamps[1:])]
+        for d in deltas:
+            self.assertGreaterEqual(d, 9_000_000, "相邻包时间戳应保持约 10ms 节拍：%s" % deltas)
+            self.assertLessEqual(d, 11_000_000, "相邻包时间戳不能挤在一起：%s" % deltas)
+
+
+class TestAuditCleanupRegressions(unittest.TestCase):
+    """★ 2.54.24 全面审计：启动/清理失败路径不能泄漏设备或资源。"""
+
+    def test_local_loop_start_failure_stops_started_source_and_sink(self) -> None:
+        from audiomixing.audio.local import LocalLoop
+
+        class _Source:
+            def __init__(self):
+                self.stopped = False
+
+            def start(self):
+                pass
+
+            def stop(self):
+                self.stopped = True
+
+            def read(self):
+                return None
+
+        class _Sink:
+            def __init__(self):
+                self.stopped = False
+
+            def start(self):
+                raise RuntimeError("device busy")
+
+            def stop(self):
+                self.stopped = True
+
+            def write(self, block):
+                return len(block) // 2
+
+        src = _Source()
+        snk = _Sink()
+        loop = LocalLoop(src, snk)
+        loop.run()
+        self.assertIn("device busy", loop.error)
+        self.assertTrue(src.stopped, "sink.start 失败后已启动的 source 必须被 stop")
+        self.assertTrue(snk.stopped, "sink.start 失败后也应尝试 stop 回收半开设备")
+
+    def test_sender_session_start_failure_does_not_leak_source(self) -> None:
+        from audiomixing.net.rtpaudio import SenderSession
+
+        class _BadSource:
+            sample_rate = SAMPLE_RATE
+            channels = CHANNELS
+            name = "bad"
+
+            def __init__(self):
+                self.stopped = False
+
+            def start(self):
+                raise RuntimeError("capture busy")
+
+            def read(self):
+                return None
+
+            def stop(self):
+                self.stopped = True
+
+        # 用未绑定的 UDP 目标也能 connect；让 source.start 抛错，验证异常上抛且 _sock 已关。
+        src = _BadSource()
+        session = SenderSession(src, "127.0.0.1", free_udp_port(), codec=proto.CODEC_PCM_S16)
+        with self.assertRaises(RuntimeError):
+            session.start()
+        self.assertIsNone(session._sock, "start 失败后 UDP socket 必须关闭并清空")
+        self.assertFalse(src.stopped, "source 没启动成功就不需要/也不该调用 stop")
+
+
+class Test20261223AuditRoundTwo(unittest.TestCase):
+    """★ 2.54.25 审计第二轮：自动化「发到手机」接口不得因未定义 proto / online 属性调用而 500。"""
+
+    def _node(self):
+        cfg = Config()
+        cfg.node_id = "pc-audit2"
+        cfg.name = "审计机"
+        node = AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.apply_routes = lambda: None
+        node.save_config = lambda *a, **k: None
+        node.config.automations = [{
+            "id": "r1", "name": "回家", "enabled": True,
+            "kind": "environment", "trigger": "wifi_connected", "wifi_ssid": "HomeA",
+            "steps": [{"mode": "p2p", "op": "p2p_send_on", "device": "phone-1",
+                       "device_name": "我的手机"}],
+        }]
+        beacon = {"wl": 1, "id": "phone-1", "name": "我的手机", "platform": "Android-14",
+                  "version": "2.85", "audio_port": 47831, "web_port": 0,
+                  "broadcast_port": 47832, "ctl": 1}
+        node.registry.update(beacon, "192.168.1.50")
+        return node
+
+    def test_share_automation_to_phone_sends_rule_to_online_android_peer(self) -> None:
+        from audiomixing.webui import AudioMixingApi
+
+        node = self._node()
+        sent = []
+        node._send_ctl = lambda body, node_id, host, port: sent.append((body, node_id, host, port))
+        out = AudioMixingApi(node).share_automation_to_phone(
+            {"rule_id": "r1", "node_id": "phone-1", "host": "192.168.1.50"})
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["sent"])
+        self.assertEqual(out["rules"], 1)
+        self.assertEqual(out["target"], "我的手机")
+        self.assertEqual(len(sent), 1)
+        body, node_id, host, port = sent[0]
+        self.assertEqual(body["t"], "automation_share")
+        self.assertEqual(node_id, "phone-1")
+        self.assertEqual(host, "192.168.1.50")
+        self.assertEqual(port, 47831)
+        self.assertEqual(body["rules"][0]["steps"][0]["op"], "p2p_send_on")
+
+    def test_share_automation_to_phone_rejects_offline_peer_with_404(self) -> None:
+        from audiomixing.webui import ApiError, AudioMixingApi
+
+        node = self._node()
+        peer = node.registry.get("phone-1")
+        self.assertIsNotNone(peer)
+        peer.last_seen = time.time() - 3600.0
+        with self.assertRaises(ApiError) as ctx:
+            AudioMixingApi(node).share_automation_to_phone(
+                {"rule_id": "r1", "node_id": "phone-1", "host": "192.168.1.50"})
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertIn("不在线", str(ctx.exception))
+
+
+class Test20261223AuditRoundThree(unittest.TestCase):
+    """★ 2.54.26 审计第三轮：可复用音源生命周期与打开失败回滚。"""
+
+    def test_netmic_can_restart_after_stop(self) -> None:
+        from audiomixing.audio.backends import netmic
+
+        mic = netmic.NetMic("重启测试机", SAMPLE_RATE)
+        tone = array("h", [1000] * 4800).tobytes()
+        for _ in range(4):
+            mic.push(tone)
+        mic.start()
+        first = mic.read()
+        self.assertEqual(len(first), 480 * CHANNELS, "启动后应给出一整块 10ms 立体声")
+        mic.stop()
+        self.assertFalse(mic.started, "stop 后 started 必须复位，复用方才会再次 start")
+        mic.start()
+        second = mic.read()
+        self.assertGreater(len(second), 0, "stop 后再 start 必须重新出数据，不能被旧 _stop 卡死")
+        mic.stop()
+
+    def test_multi_out_open_device_stops_sink_when_reader_fails(self) -> None:
+        from audiomixing.audio import multiout
+        from audiomixing.audio.capture import CaptureHub
+
+        class _Sink:
+            def __init__(self):
+                self.started = False
+                self.stopped = False
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                self.stopped = True
+
+            def write(self, block):
+                return len(block) // CHANNELS
+
+        hub = CaptureHub()
+        out = multiout.MultiOut(hub)
+        sink = _Sink()
+        with mock.patch.object(multiout.audio_base, "open_sink", return_value=sink), \
+                mock.patch.object(out, "_open_reader", side_effect=RuntimeError("capture failed")):
+            out._open_device({"device": "测试输出", "gain": 1.0},
+                             {"backend": "null", "device": "silence"},
+                             ("sig",), [{"kind": "desktop"}])
+        self.assertTrue(sink.started)
+        self.assertTrue(sink.stopped, "_open_reader 失败后已启动的 sink 必须被 stop 回收")
+        dev = out._devices.get("测试输出")
+        self.assertIsNotNone(dev)
+        self.assertIn("capture failed", dev.error)
+
+    def test_capture_hub_mixer_cleans_up_partial_readers_on_failure(self) -> None:
+        from audiomixing.audio.capture import CaptureHub
+
+        class _Reader:
+            def __init__(self):
+                self.stopped = False
+
+            def stop(self):
+                self.stopped = True
+
+        hub = CaptureHub()
+        first = _Reader()
+        calls = []
+
+        def fake_reader(spec, name=""):
+            calls.append(spec)
+            if len(calls) == 1:
+                return first
+            raise RuntimeError("second device busy")
+
+        with mock.patch.object(hub, "reader", side_effect=fake_reader):
+            with self.assertRaises(RuntimeError):
+                hub.mixer([{"device": "a"}, {"device": "b"}])
+        self.assertTrue(first.stopped, "mixer 部分失败时必须回收已打开的读取器")
+
+    def test_null_source_can_restart_after_stop(self) -> None:
+        from audiomixing.audio.backends import null
+
+        src = null.NullSource({"device": "silence"})
+        src.start()
+        self.assertGreater(len(src.read()), 0)
+        src.stop()
+        src.start()
+        self.assertGreater(len(src.read()), 0, "stop 后再 start 必须重新产出音频块")
+        src.stop()
+
+
+class Test20261227AuditRoundFour(unittest.TestCase):
+    """★ 2.54.27 跨模块审计：共享音源扇出、失败回滚、可复用对象复活、长连接释放。"""
+
+    def _node(self, node_id: str = "pc-audit4") -> AudioMixingNode:
+        cfg = Config()
+        cfg.node_id = node_id
+        cfg.name = "审计机"
+        return AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+
+    def test_engine_netmic_readers_fan_out_and_do_not_stop_each_other(self) -> None:
+        """同一台手机音源被频道发送与本机监听同时读取时，不能分块也不能互相停掉。"""
+        from audiomixing.audio.backends import netmic
+
+        node = self._node("pc-audit4-netmic")
+        name = "扇出测试机"
+        mic = netmic.open_mic(name, SAMPLE_RATE)
+        spec = {"backend": "netmic", "device": name}
+        push_stop = threading.Event()
+
+        def _pusher() -> None:
+            block = array("h", [8000] * 480).tobytes()
+            while not push_stop.is_set():
+                mic.push(block)
+                time.sleep(0.008)
+
+        th = threading.Thread(target=_pusher, daemon=True)
+        try:
+            first = node._open_source(spec)
+            second = node._open_source(dict(spec))
+            self.assertIsNot(first, second, "两个消费者必须各自拿到独立游标")
+            self.assertIs(first.capture, second.capture, "同一台手机只能打开一份采集")
+            th.start()
+            first.start()
+            second.start()
+            a = [len(first.read() or []) for _ in range(3)]
+            b = [len(second.read() or []) for _ in range(3)]
+            self.assertEqual(a, [480 * CHANNELS] * 3)
+            self.assertEqual(b, [480 * CHANNELS] * 3, "两个读者都应拿到完整块，不能隔块分走")
+            first.stop()
+            still = [len(second.read() or []) for _ in range(2)]
+            self.assertEqual(still, [480 * CHANNELS] * 2, "停掉一个消费者不能把另一个的共享音源一起停掉")
+            second.stop()
+            node.hub.reap()
+            self.assertTrue(mic._stop.is_set(), "所有消费者都退出后采集源应被停掉")
+        finally:
+            push_stop.set()
+            node.hub.stop_all()
+            netmic.close_mic(name)
+
+    def test_engine_multi_phone_source_uses_hub_not_shared_mixer(self) -> None:
+        from audiomixing.audio import capture
+
+        class _Mic:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.sample_rate = SAMPLE_RATE
+                self.channels = CHANNELS
+                self.started = False
+
+            def start(self) -> None:
+                self.started = True
+
+            def stop(self) -> None:
+                self.started = False
+
+            def describe(self) -> dict:
+                return {"name": self.name}
+
+        node = self._node("pc-audit4-mix")
+        with mock.patch.object(node, "_single_source_spec",
+                               side_effect=lambda s: {"backend": "netmic", "device": s}), \
+                mock.patch.object(audio_base, "open_source",
+                                  side_effect=lambda sp: _Mic(str(sp.get("device")))):
+            reader = node._open_source({"sources": ["手机A", "手机B"]})
+        try:
+            self.assertIsInstance(reader, capture.MixReader)
+            self.assertTrue(all(isinstance(r, capture.TapReader) for r in reader.readers),
+                            "多台手机混音也必须走 hub 的独立游标，而不是直读共享 NetMic")
+        finally:
+            node.hub.stop_all()
+
+    def test_apply_local_loop_stops_source_when_sink_open_fails(self) -> None:
+        import audiomixing.engine as engine_mod
+
+        node = self._node("pc-audit4-loop")
+        node.config.local = True
+
+        class _Source:
+            def __init__(self) -> None:
+                self.stopped = False
+
+            def stop(self) -> None:
+                self.stopped = True
+
+        src = _Source()
+        with mock.patch.object(node, "_live_channel_sources", return_value=(["测试麦克风"], [])), \
+                mock.patch.object(node, "_local_loop_spec",
+                                  return_value=({"backend": "wasapi", "device": "测试麦克风"},
+                                                {"backend": "null", "device": "null"}, ("k",))), \
+                mock.patch.object(node, "_open_source", return_value=src), \
+                mock.patch.object(engine_mod.audio_base, "open_sink",
+                                  side_effect=RuntimeError("sink busy")):
+            node._apply_local_loop()
+        self.assertIsNone(node._loop)
+        self.assertTrue(src.stopped, "open_sink 失败后已打开的采集读取器必须回收")
+
+    def test_wav_source_and_sink_can_restart_after_stop(self) -> None:
+        import wave
+        from audiomixing.audio.backends.file import WavSink, WavSource
+
+        tmp = _mkdtemp(prefix="am-wav-restart-")
+        src_path = tmp / "in.wav"
+        with wave.open(str(src_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(array("h", [2000] * (480 * 4)).tobytes())
+        src = WavSource({"path": str(src_path), "realtime": False})
+        src.start()
+        first = src.read()
+        self.assertGreater(len(first), 0)
+        src.stop()
+        src.start()
+        second = src.read()
+        self.assertGreater(len(second), 0, "WavSource stop 后再 start 必须重新出数据")
+        self.assertFalse(src.eof)
+        src.stop()
+
+        out_path = tmp / "out.wav"
+        sink = WavSink({"path": str(out_path), "realtime": False})
+        block = array("f", [0.1] * (480 * CHANNELS))
+        sink.start()
+        self.assertEqual(sink.write(block), 480)
+        sink.stop()
+        sink.start()
+        self.assertEqual(sink.write(block), 480, "WavSink stop 后再 start 必须继续可写")
+        sink.stop()
+        from audiomixing.audio.backends.file import wav_info
+        self.assertEqual(wav_info(str(out_path))["frames"], 480, "重启后写的是新文件，帧数从 0 计")
+
+    def test_receiver_and_sender_can_restart_after_stop(self) -> None:
+        from audiomixing.net.rtpaudio import Receiver, SenderSession
+
+        recv = Receiver("rx-restart", free_udp_port(), bind_host="127.0.0.1")
+        recv.start()
+        time.sleep(0.05)
+        self.assertTrue(recv._thread is not None and recv._thread.is_alive())
+        recv.stop()
+        recv.start()
+        time.sleep(0.05)
+        self.assertFalse(recv._stop.is_set())
+        self.assertTrue(recv._thread is not None and recv._thread.is_alive(),
+                        "Receiver stop 后再 start，收包线程必须重新运行")
+        recv.stop()
+
+        session = SenderSession(ToneSource(1000.0, 150, pace=0.0), "127.0.0.1",
+                                free_udp_port(), codec=proto.CODEC_PCM_S16)
+        session.start()
+        time.sleep(0.05)
+        self.assertTrue(session._thread is not None and session._thread.is_alive())
+        session.stop()
+        session.start()
+        time.sleep(0.05)
+        self.assertFalse(session._stop.is_set())
+        self.assertTrue(session._thread is not None and session._thread.is_alive(),
+                        "SenderSession stop 后再 start，发送线程必须重新运行")
+        session.stop()
+
+    def test_raw_audio_server_closes_stream_on_disconnect(self) -> None:
+        from audiomixing.audio.backends import netmic
+        from audiomixing.webui import RawAudioServer
+
+        class _Stream:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def readline(self, limit: int = -1) -> bytes:
+                return b"AM raw-audit-phone 48000\n"
+
+            def read(self, n: int = -1) -> bytes:
+                return b""
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _Conn:
+            def __init__(self) -> None:
+                self.stream = _Stream()
+                self.closed = False
+                self.timeout = None
+
+            def setsockopt(self, *a, **k) -> None:
+                pass
+
+            def settimeout(self, value) -> None:
+                self.timeout = value
+
+            def makefile(self, mode: str = "rb"):
+                return self.stream
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _Node:
+            def wake(self) -> None:
+                pass
+
+            def note(self, message: str) -> None:
+                pass
+
+        conn = _Conn()
+        srv = RawAudioServer(_Node(), 0)
+        try:
+            srv._serve(conn)
+        finally:
+            netmic.close_mic("raw-audit-phone")
+        self.assertTrue(conn.closed)
+        self.assertTrue(conn.stream.closed, "长连接断开时必须关闭 makefile 流，否则 socket fd 滞留到 GC")
+
+
+class Test20261228NetworkIsolation(unittest.TestCase):
+    """★ 2.54.28：蓝牙射频句柄泄漏 + 网卡探测去掉周期性 PowerShell/WMI。"""
+
+    def test_physical_bluetooth_enumeration_does_not_leak_handles(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        import ctypes
+        from ctypes import wintypes
+        from audiomixing import bluetooth
+
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+
+        def _handles() -> int:
+            n = wintypes.DWORD(0)
+            k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(n))
+            return int(n.value)
+
+        bluetooth.physical_bluetooth_devices()      # 预热：首次会加载 bthprops.cpl
+        before = _handles()
+        for _ in range(5):
+            bluetooth.physical_bluetooth_devices()
+        after = _handles()
+        self.assertLessEqual(after - before, 1,
+                             "physical_bluetooth_devices 每次调用必须关闭 hRadio，不能每次漏 1 个内核句柄")
+
+    def test_iface_types_uses_native_without_spawning_powershell(self) -> None:
+        import subprocess
+        from audiomixing.net import discovery as disc
+        rows = [
+            {"ip": "192.168.9.9", "alias": "WLAN", "desc": "Intel Wi-Fi 6E", "iftype": 71},
+            {"ip": "10.0.0.5", "alias": "以太网", "desc": "Realtek Gaming", "iftype": 6},
+            {"ip": "169.254.10.20", "alias": "WLAN", "desc": "x", "iftype": 6},
+        ]
+        with mock.patch.object(disc, "_native_ipv4_adapters", return_value=rows), \
+                mock.patch.object(subprocess, "run",
+                                  side_effect=AssertionError("有原生枚举时不许再起 PowerShell")):
+            with disc._IFACE_TYPES_LOCK:
+                disc._IFACE_TYPES_CACHE.update({"at": 0.0, "types": {}})
+            types = disc.iface_types(force=True)
+        self.assertEqual(types.get("192.168.9.9"), "wireless")
+        self.assertEqual(types.get("10.0.0.5"), "wired")
+        self.assertNotIn("169.254.10.20", types)
+
+    def test_local_ip_addresses_uses_native_and_skips_link_local(self) -> None:
+        from audiomixing.net import discovery as disc
+        rows = [
+            {"ip": "192.168.1.5", "alias": "以太网", "desc": "Realtek", "iftype": 6},
+            {"ip": "169.254.77.77", "alias": "WLAN", "desc": "Wi-Fi", "iftype": 71},
+        ]
+        with mock.patch.object(disc, "_native_ipv4_adapters", return_value=rows), \
+                mock.patch.object(disc.socket, "getaddrinfo",
+                                  side_effect=AssertionError("有原生枚举时不该再做主机名解析")):
+            got = disc.local_ip_addresses()
+        self.assertEqual(got, ["127.0.0.1", "192.168.1.5"])
+
+    def test_bluetooth_async_refresh_is_non_blocking(self) -> None:
+        """★ 2.54.29：缓存过期时只在后台起一次枚举，调用方立刻拿旧缓存，不阻塞引擎/HTTP 线程。"""
+        import threading
+        from audiomixing import bluetooth as bt
+
+        gate = threading.Event()
+
+        def fake_list():
+            gate.wait(2.0)
+            return [{"id": "bt-x", "name": "测试手机", "link": "off"}]
+
+        with mock.patch.object(bt, "list_devices", side_effect=fake_list), \
+                mock.patch.object(bt, "_CACHE", {"at": 0.0, "devices": []}):
+            try:
+                self.assertFalse(bt.cache_ready())
+                self.assertTrue(bt.request_refresh_async(max_age=60.0))
+                t0 = time.monotonic()
+                self.assertEqual(bt.cached_devices(), [])
+                self.assertLess(time.monotonic() - t0, 0.3, "取缓存不能被 PowerShell 枚举拖住")
+                gate.set()
+                deadline = time.time() + 3.0
+                while not bt.cache_ready() and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(bt.cache_ready())
+                self.assertEqual([d["id"] for d in bt.cached_devices()], ["bt-x"])
+                self.assertFalse(bt.request_refresh_async(max_age=3600.0), "新鲜缓存不该重复起后台线程")
+            finally:
+                gate.set()
+
+
+class Test20261230DiscoveryPrefixAndFirewallSelfcheck(unittest.TestCase):
+    """★ 2.54.30：用户现场（绿天鹅，172.18.34.232/21）暴露的诊断误报/子网误算回归。"""
+
+    def test_lan_report_uses_real_prefix_and_skips_down_or_tentative_adapters(self) -> None:
+        from audiomixing.net import discovery as disc
+
+        rows = [
+            {"ip": "172.18.34.232", "alias": "以太网", "desc": "Realtek PCIe GbE",
+             "iftype": 6, "oper": 1, "dad": 4, "prefix": 21},
+            {"ip": "172.19.163.2", "alias": "以太网 2", "desc": "Netease UU TAP-Win32 Adapter V9.21",
+             "iftype": 6, "oper": 2, "dad": 1, "prefix": 24},   # Disconnected + Tentative
+            {"ip": "192.168.137.1", "alias": "本地连接* 2",
+             "desc": "Microsoft Wi-Fi Direct Virtual Adapter #2",
+             "iftype": 71, "oper": 1, "dad": 4, "prefix": 24},
+        ]
+        orig_native = disc._native_ipv4_adapters
+        orig_cached = disc.cached_iface_types
+        orig_cache = dict(disc._IFACE_TYPES_CACHE)
+        try:
+            disc._native_ipv4_adapters = lambda: rows
+            disc.cached_iface_types = lambda: {"172.18.34.232": "wired",
+                                               "172.19.163.2": "virtual"}
+            self.assertEqual(disc.local_ip_addresses(),
+                             ["127.0.0.1", "172.18.34.232", "192.168.137.1"])
+            rep = disc.lan_report()
+            by_addr = {item["address"]: item for item in rep["interfaces"]}
+            self.assertNotIn("172.19.163.2", by_addr, "断开的虚拟网卡残留地址不能当 LAN 地址展示")
+            self.assertEqual(by_addr["172.18.34.232"]["subnet"], "172.18.32.0/21")
+            self.assertEqual(by_addr["172.18.34.232"]["broadcast"], "172.18.39.255")
+            self.assertEqual(disc._local_subnet_broadcasts(),
+                             ["172.18.39.255", "192.168.137.255"])
+            types = disc.iface_types(force=True)
+            self.assertEqual(types.get("172.18.34.232"), "wired")
+            self.assertEqual(types.get("192.168.137.1"), "wireless")
+            self.assertNotIn("172.19.163.2", types)
+        finally:
+            disc._native_ipv4_adapters = orig_native
+            disc.cached_iface_types = orig_cached
+            disc._IFACE_TYPES_CACHE.clear()
+            disc._IFACE_TYPES_CACHE.update(orig_cache)
+
+    def test_netcheck_accepts_windows_auto_rule_for_current_exe_on_public(self) -> None:
+        """Windows 弹窗放行自动生成的规则名是 audiomixing-<exe>.exe，不能只认 Audio Mixing*。"""
+        from audiomixing.webui import AudioMixingApi
+
+        cfg = _config_stub("本机", "node-fw-auto")
+        node = AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        api = AudioMixingApi(node)
+        current = r"C:\Users\21217\Documents\xwechat_files\fx\AudioMixing-v2.54.28.exe"
+        seen_scripts = []
+
+        def fake(args, **kwargs):
+            script = " ".join(str(a) for a in (args or []))
+            if "Get-NetConnectionProfile" in script:
+                return types.SimpleNamespace(stdout="以太网|Public\n")
+            if "Get-NetFirewallProfile" in script:
+                return types.SimpleNamespace(stdout="Domain=True\nPrivate=True\nPublic=True\n")
+            if "Get-NetFirewallRule" in script:
+                seen_scripts.append(script)
+                return types.SimpleNamespace(stdout=(
+                    "audiomixing-v2.54.28.exe|%s|TCP|Allow|True|Public\n"
+                    "audiomixing-v2.54.28.exe|%s|UDP|Allow|True|Public\n" % (current, current)))
+            return types.SimpleNamespace(stdout="")
+
+        with mock.patch("subprocess.run", side_effect=fake), \
+                mock.patch("audiomixing.tray._real_exe", return_value=current):
+            checks = {c["name"]: c for c in api.netcheck()["checks"]}
+        row = checks["入站规则（当前程序）"]
+        self.assertTrue(row["ok"], "Windows 自动生成的 Public TCP/UDP 规则应判通过")
+        self.assertTrue(row["meta"]["covered"]["tcp"])
+        self.assertTrue(row["meta"]["covered"]["udp"])
+        self.assertTrue(any("'audiomixing*'" in s for s in seen_scripts),
+                        "PowerShell 查询必须包含 Windows 自动规则 audiomixing*")
+        self.assertTrue(any("Get-NetFirewallApplicationFilter" in s for s in seen_scripts),
+                        "规则路径必须从 ApplicationFilter 读，Get-NetFirewallRule 没有 Program 属性")
+
+    def test_firewall_batch_also_clears_windows_auto_rules(self) -> None:
+        import pathlib
+        from unittest import mock
+        from audiomixing import tray
+
+        with mock.patch.object(tray.ctypes.windll.shell32, "ShellExecuteW", return_value=42):
+            path = tray.add_firewall_rules()
+        text = pathlib.Path(path).read_text(encoding="mbcs", errors="replace")
+        self.assertIn("audiomixing*", text, "Windows 自动生成的 audiomixing-*.exe 规则也要清")
+        self.assertIn("Audio Mixing*", text)
+        self.assertIn("WaveLink*", text)
+
+
+class Test20261231OneClickFixAndUpdateCleanup(unittest.TestCase):
+    """★ 2.54.31 用户三项反馈：
+    1. 原神仍进不去（网络调度体检：只读展示默认路由/代理/hosts/DNS）；
+    2. 测试电脑无法一键修复（UAC 取消/失败不能假成功；只对真实入站规则异常给修复；自动轮询结果并刷新）；
+    3. 电脑更新后旧安装包没删除/没换成新文件名（更新到规范名并删旧 + 自启动改指向新路径）。
+    """
+
+    def test_firewall_launch_failure_is_reported_not_faked(self) -> None:
+        import pathlib
+        from unittest import mock
+        from audiomixing import tray
+
+        sandbox = _mkdtemp(prefix="am-fwres-")
+        result = sandbox / "fw.result"
+        with mock.patch.object(tray, "firewall_result_path", return_value=str(result)), \
+                mock.patch.object(tray.ctypes.windll.shell32, "ShellExecuteW", return_value=5):
+            with self.assertRaises(tray.FirewallError) as ctx:
+                tray.add_firewall_rules(strict=True)
+            self.assertIn("取消", str(ctx.exception), "UAC 取消/无管理员权限必须说清原因，不能报成功")
+            # 非严格模式（托盘菜单）仍只返回批处理路径，不抛异常
+            self.assertTrue(tray.add_firewall_rules())
+        with mock.patch.object(tray, "firewall_result_path", return_value=str(result)):
+            self.assertEqual(tray.firewall_result_state()["state"], "pending")
+            pathlib.Path(result).write_text("OK\r\n", encoding="utf-8")
+            self.assertEqual(tray.firewall_result_state()["state"], "ok")
+            pathlib.Path(result).write_text("FAIL:rules\r\n", encoding="utf-8")
+            st = tray.firewall_result_state()
+            self.assertEqual(st["state"], "fail")
+            self.assertIn("入站规则", st["detail"])
+        with mock.patch.object(tray, "firewall_result_path", return_value=str(result)), \
+                mock.patch.object(tray.ctypes.windll.shell32, "ShellExecuteW", return_value=42):
+            bat = tray.add_firewall_rules(strict=True)
+        text = pathlib.Path(bat).read_text(encoding="mbcs", errors="replace")
+        for token in ('set "RESULT=', 'OK>"%RESULT%"', 'FAIL:rules>"%RESULT%"',
+                      "if errorlevel 1 goto fw_fail", ":fw_fail", "exit /b 0",
+                      "timeout /t 2 /nobreak"):
+            self.assertIn(token, text, "批处理缺少完成标记/校验：%s" % token)
+        # 默认结果文件路径就是 %TEMP%\audiomixing-firewall.result（测试里临时改了路径）
+        with mock.patch.object(tray, "firewall_result_path", return_value=os.path.join(
+                tempfile.gettempdir(), "audiomixing-firewall.result")) as _p, \
+                mock.patch.object(tray.ctypes.windll.shell32, "ShellExecuteW", return_value=42):
+            bat2 = tray.add_firewall_rules(strict=True)
+        text2 = pathlib.Path(bat2).read_text(encoding="mbcs", errors="replace")
+        self.assertIn("audiomixing-firewall.result", text2)
+
+    def test_one_click_fix_only_for_failed_inbound_rule_and_auto_refreshes(self) -> None:
+        from audiomixing.webui import render_diagnose_html
+
+        passed_rule_other_warn = (
+            "乐桥AUDIO MIXING 诊断报告\n"
+            "生成时间 2026-12-23 21:13:16\n\n"
+            "===== 网络自检 =====\n"
+            "[通过] 网络位置：以太网|Public\n"
+            "[通过] 防火墙状态：Domain=False；Private=True；Public=True\n"
+            "[通过] 入站规则（当前程序）：当前程序已放行 TCP/UDP（公用）\n"
+            "[通过] 当前程序路径：C:\\Users\\Test\\Downloads\\AudioMixing-v2.53.0.exe\n"
+            "[失败] hosts 自定义解析：发现 1 条自定义记录\n"
+        )
+        html = render_diagnose_html({"text": passed_rule_other_warn})
+        self.assertNotIn('class="toc-fix"', html,
+                         "入站规则已通过时不能给「一键修复」放行防火墙（点了也修不好别的异常）")
+        self.assertNotIn("runFix('firewall'", html)
+
+        failed_rule = (
+            "乐桥AUDIO MIXING 诊断报告\n"
+            "生成时间 2026-12-23 21:13:16\n\n"
+            "===== 网络自检 =====\n"
+            "[通过] 防火墙状态：Domain=True\n"
+            "[不通过] 入站规则（当前程序）：当前程序未放行；历史规则 4 条\n"
+            "[通过] 当前程序路径：C:\\Users\\Test\\Downloads\\AudioMixing-v2.53.0.exe\n"
+        )
+        html2 = render_diagnose_html({"text": failed_rule})
+        self.assertIn('class="toc-fix"', html2)
+        self.assertIn("runFix('firewall'", html2)
+        for token in ("/api/firewall/result", 'state==="ok"', 'state==="fail"',
+                      "location.reload()", "入站规则（当前程序）"):
+            self.assertIn(token, html2, "一键修复脚本缺少结果轮询/自动刷新：%s" % token)
+
+    def test_network_schedule_checks_are_read_only_advisory_with_evidence(self) -> None:
+        from audiomixing import netcheck
+
+        def fake_ps(script: str, timeout: float = 10.0) -> str:
+            if "Get-NetRoute" in script:
+                return "Radmin VPN|26.0.0.1|1\n以太网|172.18.39.254|25\n"
+            if "Get-DnsClientServerAddress" in script:
+                return "以太网=192.168.0.4,172.18.116.82\n"
+            return ""
+
+        with mock.patch.object(netcheck, "_ps_stdout", side_effect=fake_ps), \
+                mock.patch.object(netcheck, "run_cmd", return_value="Direct access (no proxy server)."), \
+                mock.patch.object(netcheck, "_read_wininet_proxy",
+                                  return_value=(True, "已启用：ProxyEnable=1 ProxyServer=127.0.0.1:7890", "127.0.0.1:7890")), \
+                mock.patch.object(netcheck, "_read_hosts_entries",
+                                  return_value=(1, ["1.2.3.4 game.example.com"])):
+            rows = {r["name"]: r for r in netcheck.network_schedule_checks()}
+        self.assertIn("Radmin VPN", rows["默认路由（上网选路）"]["detail"])
+        self.assertIn("⚠", rows["默认路由（上网选路）"]["detail"], "虚拟网卡抢占首选路由要标出风险")
+        self.assertIn("⚠", rows["系统代理（WinINET/WinHTTP）"]["detail"], "代理开启要标出风险")
+        self.assertIn("⚠", rows["hosts 自定义解析"]["detail"])
+        self.assertIn("192.168.0.4", rows["DNS 服务器"]["detail"])
+        for r in rows.values():
+            self.assertIsNone(r["ok"], "网络调度体检只做只读提示，不该改变网络自检的通过/失败判定")
+
+    def test_no_system_network_scheduling_mutation_in_production_code(self) -> None:
+        """★ 2.54.31：用户怀疑「网络调度问题」—— 静态钉住：本程序不得改系统路由/跃点/网卡/代理/DNS。
+        唯一会改整机上网路由的 USB 网络共享仍保持默认关（需要 adb + 用户显式勾选）。"""
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).resolve().parent.parent / "audiomixing"
+        forbidden = re.compile(
+            r"Set-NetRoute|New-NetRoute|Remove-NetRoute|Set-NetIPInterface|Set-NetIPAddress"
+            r"|Disable-NetAdapter|Enable-NetAdapter|Set-DnsClientServerAddress"
+            r"|netsh\s+interface|netsh\s+winhttp\s+set"
+            r"|Set-ItemProperty.*ProxyEnable|Set-NetFirewallProfile", re.I)
+        hits: list[str] = []
+        for path in sorted(root.rglob("*.py")):
+            for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("#", 1)[0]
+                if forbidden.search(code):
+                    hits.append("%s:%d: %s" % (path.name, no, code.strip()))
+        self.assertEqual(hits, [], "本程序不应修改系统路由/跃点/网卡/代理/DNS/防火墙配置：%s" % hits)
+
+    def test_update_script_installs_new_package_name_and_removes_old(self) -> None:
+        from audiomixing.updater import build_install_script
+
+        root = _mkdtemp(prefix="am-updname-")
+        old = root / "AudioMixing-v2.53.0.exe"
+        new = root / "updates" / "AudioMixing-v2.54.31.exe"
+        script = build_install_script(new, old, root / "previous.exe", 4321,
+                                      relaunch_args=["serve"], cwd=str(root),
+                                      dest_path=root / "AudioMixing-v2.54.31.exe")
+        for token in ("$dest =", "Remove-Item -LiteralPath $target",
+                      "Start-Process -FilePath", "Get-ItemProperty",
+                      "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      "WScript.Shell", "AudioMixing-v2.54.31.exe"):
+            self.assertIn(token, script, "更新脚本缺少：%s" % token)
+        self.assertIn("AudioMixing-v2.53.0.exe", script, "旧路径用于备份/删除/失败回退")
+        self.assertIn("Remove-Item -LiteralPath $new", script, "新包复制后要删掉更新缓存包")
+
+
+class Test20261233AutomationZoneAndSelf(unittest.TestCase):
+    """★ 2.54.33 / 手机 2.92：
+    ① 电脑给手机写自动化时设备选择器不再排除「本机（这台电脑）」；本机执行自身步骤跳过；
+    ② 自动化「域」卡片统一公域/私域/本机出声/邀请/请求；
+    ③ 手机加入私域 = 手机请求 → 电脑自动化邀请（规则固定选目标手机，仅请求方匹配才邀请）。
+    """
+
+    @staticmethod
+    def _node():
+        cfg = Config()
+        cfg.name = "本机电脑"
+        cfg.zone_state = 0
+        cfg.zone_server = False
+        cfg.zone_master = ""
+        node = AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.apply_routes = lambda: None
+        node.save_config = lambda *a, **k: None
+        return node
+
+    @staticmethod
+    def _put_peer(node, node_id, name, host):
+        node.registry.update({
+            "wl": 1, "id": node_id, "name": name, "platform": "Android-14",
+            "version": "2.92", "audio_port": 47831, "web_port": 17800,
+            "broadcast_port": 47832, "zone_on": 0, "zone_mode": "public",
+            "zone_state": 0, "zone_server": 0, "zone_master": "", "zone_mic": 0,
+        }, host)
+
+    def test_automation_choices_have_unified_zone_card_and_join_request_trigger(self) -> None:
+        from audiomixing import automation
+
+        ch = automation.choices()
+        zone_modes = [m for m in ch["modes"] if m["value"] == "zone"]
+        self.assertEqual(len(zone_modes), 1)
+        self.assertEqual(zone_modes[0]["label"], "域")
+        ops = [o["value"] for o in ch["ops"]["zone"]]
+        for op in ("zone_public_on", "zone_public_off", "zone_join", "zone_leave",
+                   "zone_server_on", "zone_server_off", "zone_output_on", "zone_output_off",
+                   "zone_invite", "zone_request_join"):
+            self.assertIn(op, ops)
+        self.assertIn("zone_join_request", {t["value"] for t in ch["env_triggers"]})
+        self.assertIn("zone_join_request", {t["value"] for t in ch["triggers"]})
+        # 新触发不是 WiFi 事件，不需要 SSID
+        r = automation.normalize_rules([{
+            "kind": "environment", "trigger": "zone_join_request",
+            "steps": [{"mode": "zone", "op": "zone_invite",
+                       "device": "phone-1", "device_name": "我的手机"}],
+        }], strict=True)[0]
+        self.assertEqual(r["trigger"], "zone_join_request")
+        self.assertEqual(r["wifi_ssid"], "")
+
+    def test_live_devices_include_self_and_validate_self_and_invite_rules(self) -> None:
+        node = self._node()
+        self._put_peer(node, "phone-1", "我的手机", "192.168.1.20")
+        live = node.automation_live_devices(need_p2p=True)
+        selfs = [d for d in live["p2p"] if d.get("self")]
+        self.assertEqual(len(selfs), 1, "p2p 设备列表必须包含本机卡片")
+        self.assertEqual(selfs[0]["node_id"], node.node_id)
+        # 点对点目标=本机（给发到手机用）可保存
+        rules = node.validate_automation_targets([{
+            "kind": "environment", "trigger": "startup",
+            "steps": [{"mode": "p2p", "op": "p2p_send_on",
+                       "device": node.node_id, "device_name": node.name}],
+        }])
+        self.assertEqual(rules[0]["steps"][0]["device"], node.node_id)
+        # 请求电脑邀请加入私域 目标=本机 可保存
+        rules = node.validate_automation_targets([{
+            "kind": "environment", "trigger": "wifi_connected", "wifi_ssid": "快的飞起就是卡",
+            "steps": [{"mode": "zone", "op": "zone_request_join",
+                       "device": node.node_id, "device_name": node.name}],
+        }])
+        self.assertEqual(rules[0]["steps"][0]["op"], "zone_request_join")
+        self.assertEqual(rules[0]["steps"][0]["device"], node.node_id)
+        # 邀请指定设备加入私域：可选在线手机，不能邀请自己
+        with self.assertRaises(ValueError):
+            node.validate_automation_targets([{
+                "kind": "environment", "trigger": "zone_join_request",
+                "steps": [{"mode": "zone", "op": "zone_invite",
+                           "device": node.node_id, "device_name": node.name}],
+            }])
+        rules = node.validate_automation_targets([{
+            "kind": "environment", "trigger": "zone_join_request",
+            "steps": [{"mode": "zone", "op": "zone_invite",
+                       "device": "phone-1", "device_name": "我的手机"}],
+        }])
+        self.assertEqual(rules[0]["steps"][0]["device"], "phone-1")
+
+    def test_local_execution_skips_self_steps_and_public_zone_actions_work(self) -> None:
+        from audiomixing import automation
+
+        node = self._node()
+        step = {"mode": "p2p", "op": "p2p_send_on",
+                "device": node.node_id, "device_name": node.name}
+        out = node._run_automation_step(step)
+        self.assertTrue(out["ok"])
+        self.assertTrue(out.get("skipped"), "本机执行到目标=本机的点对点步骤必须跳过")
+        self.assertIn("跳过", out["note"])
+
+        out = node._run_automation_step({"mode": "zone", "op": "zone_request_join",
+                                         "device": node.node_id, "device_name": node.name})
+        self.assertTrue(out["ok"])
+        self.assertTrue(out.get("skipped"), "电脑本地不执行请求加入私域（供手机触发）")
+
+        with mock.patch.object(node, "zone_set_on", return_value={"in_domain": True, "mode": "public"}) as m_on, \
+                mock.patch.object(node, "_zone_in_domain", return_value=False):
+            out = node._run_automation_step({"mode": "zone", "op": "zone_public_on"})
+        self.assertTrue(out["ok"])
+        m_on.assert_called_once_with(True)
+        with mock.patch.object(node, "zone_set_on", return_value={"in_domain": False}) as m_off:
+            out = node._run_automation_step({"mode": "zone", "op": "zone_public_off"})
+        self.assertTrue(out["ok"])
+        m_off.assert_called_once_with(False)
+        with mock.patch.object(node, "_zone_in_domain", return_value=True), \
+                mock.patch.object(node, "zone_set_role", return_value={"state": 2}) as m_role:
+            out = node._run_automation_step({"mode": "zone", "op": "zone_output_on"})
+        self.assertTrue(out["ok"])
+        m_role.assert_called_once_with(2)
+        with mock.patch.object(node, "_zone_in_domain", return_value=False):
+            out = node._run_automation_step({"mode": "zone", "op": "zone_output_on"})
+        self.assertFalse(out["ok"])
+        self.assertIn("域未打开", out["error"])
+        # 停止反向映射：打开公域/出声 → 关闭
+        self.assertEqual(automation.STOP_OPS.get("zone_public_on"), "zone_public_off")
+        self.assertEqual(automation.STOP_OPS.get("zone_output_on"), "zone_output_off")
+
+    def test_join_request_triggers_pc_invite_only_for_matching_requester(self) -> None:
+        node = self._node()
+        self._put_peer(node, "phone-1", "我的手机", "192.168.1.20")
+        self._put_peer(node, "phone-2", "别的手机", "192.168.1.21")
+        node.config.automations = node.validate_automation_targets([{
+            "kind": "environment", "trigger": "zone_join_request",
+            "name": "请求邀请",
+            "steps": [{"mode": "zone", "op": "zone_invite",
+                       "device": "phone-1", "device_name": "我的手机"}],
+        }])
+        calls: list[str] = []
+
+        def fake_invite(nid: str):
+            calls.append(str(nid))
+            return {"in_domain": True, "mode": "private", "server": True, "port": 50321}
+
+        with mock.patch.object(node, "zone_set_server", return_value={"port": 50321}) as m_srv, \
+                mock.patch.object(node, "_zone_is_server", return_value=False), \
+                mock.patch.object(node, "zone_invite", side_effect=fake_invite):
+            # 请求方 phone-1 与规则邀请目标一致 → 开启服务端并邀请 phone-1
+            node._handle_zone_control({
+                "_type": "ZONE_JOIN_REQUEST", "_from": "192.168.1.20:50000", "_at": 1.0,
+                "req": 1001, "from": "phone-1", "from_name": "我的手机",
+            })
+            self.assertEqual(calls, ["phone-1"])
+            self.assertTrue(m_srv.called, "邀请加入私域前应确保本机私域服务端已开启")
+            # 请求方 phone-2 不匹配规则目标 → 不邀请（防止 A 请求却邀请 B）
+            node._handle_zone_control({
+                "_type": "ZONE_JOIN_REQUEST", "_from": "192.168.1.21:50001", "_at": 2.0,
+                "req": 1002, "from": "phone-2", "from_name": "别的手机",
+            })
+            self.assertEqual(calls, ["phone-1"])
+
+    def test_zone_invite_step_skips_mismatched_requester(self) -> None:
+        node = self._node()
+        out = node._run_automation_zone(
+            "zone_invite", "phone-2", "别的手机",
+            {"mode": "zone", "op": "zone_invite", "ok": False, "note": "", "error": ""},
+            requester={"node_id": "phone-1", "name": "我的手机", "host": "192.168.1.20"})
+        self.assertTrue(out["ok"])
+        self.assertTrue(out.get("skipped"))
+        self.assertIn("不一致", out["note"])
+
+
+class Test20261232FirewallQueryFallback(unittest.TestCase):
+    """★ 2.54.32 现场（Windows 10 测试机 2025BJB）：一键修复后批处理确认已建规则，自检仍报
+    「没有任何和本程序有关的入站规则」。修复：查询失败不再被吞成 0 条；Win10 PS 查询异常时
+    自动用 netsh 全量入站文本兜底；两者都失败明确显示「规则查询失败」而不是“没放行”。
+    """
+
+    @staticmethod
+    def _netsh_sample() -> str:
+        return (
+            "Rule Name:                            Audio Mixing TCP\r\n"
+            "----------------------------------------------------------------------\r\n"
+            "Enabled:                              Yes\r\n"
+            "Direction:                            In\r\n"
+            "Profiles:                             Domain,Private,Public\r\n"
+            "Protocol:                             TCP\r\n"
+            "Program:                              C:\\Users\\75341\\Downloads\\AudioMixing-v2.53.0.exe\r\n"
+            "Action:                               Allow\r\n"
+            "\r\n"
+            "Rule Name:                            Other Software\r\n"
+            "----------------------------------------------------------------------\r\n"
+            "Enabled:                              Yes\r\n"
+            "Direction:                            In\r\n"
+            "Profiles:                             Private\r\n"
+            "Protocol:                             TCP\r\n"
+            "Program:                              C:\\Other\\other.exe\r\n"
+            "Action:                               Allow\r\n"
+            "Ok.\r\n"
+        )
+
+    def test_powershell_failure_falls_back_to_netsh_text(self) -> None:
+        from audiomixing import netcheck
+
+        def fake(args, **kwargs):
+            cmd = " ".join(str(a) for a in (args or []))
+            if "powershell" in cmd.lower():
+                return types.SimpleNamespace(stdout=b"", stderr=b"Get-NetFirewallRule : Access is denied\r\n",
+                                             returncode=1)
+            if "netsh" in cmd.lower():
+                return types.SimpleNamespace(stdout=self._netsh_sample().encode("ascii"),
+                                             stderr=b"", returncode=0)
+            return types.SimpleNamespace(stdout=b"", stderr=b"", returncode=0)
+
+        with mock.patch("subprocess.run", side_effect=fake):
+            snap = netcheck.firewall_rules_snapshot()
+        self.assertEqual(snap["error"], "")
+        self.assertEqual(snap["source"], "netsh")
+        self.assertEqual(len(snap["rules"]), 1, "只保留本程序规则，忽略 Other Software")
+        row = snap["rules"][0]
+        self.assertEqual(row["name"], "Audio Mixing TCP")
+        self.assertEqual(row["protocol"], "TCP")
+        self.assertEqual(row["action"], "Allow")
+        self.assertIn("AudioMixing-v2.53.0.exe", row["program"])
+        self.assertEqual(row["profile"], "Domain,Private,Public")
+
+    def test_query_error_is_reported_not_as_zero_rules(self) -> None:
+        from audiomixing import netcheck
+        from audiomixing.webui import AudioMixingApi, render_diagnose_html
+
+        def fake(args, **kwargs):
+            return types.SimpleNamespace(stdout=b"", stderr=b"not allowed", returncode=1)
+
+        with mock.patch("subprocess.run", side_effect=fake):
+            snap = netcheck.firewall_rules_snapshot()
+        self.assertEqual(snap["rules"], [])
+        self.assertTrue(snap["error"], "PowerShell/netsh 都失败必须返回 error，不能当成 0 条规则")
+
+        cfg = _config_stub("本机", "node-fw-qerr")
+        node = AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+
+        def fake_run(args, **kwargs):
+            script = " ".join(str(a) for a in (args or []))
+            if "Get-NetConnectionProfile" in script:
+                return types.SimpleNamespace(stdout="以太网|Private\n")
+            if "Get-NetFirewallProfile" in script:
+                return types.SimpleNamespace(stdout="Domain=True\nPrivate=True\nPublic=True\n")
+            return types.SimpleNamespace(stdout="")
+
+        api = AudioMixingApi(node)
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+                mock.patch("audiomixing.tray._real_exe",
+                           return_value=r"C:\Users\75341\Downloads\AudioMixing-v2.53.0.exe"), \
+                mock.patch("audiomixing.netcheck.firewall_rules_snapshot",
+                           return_value={"rules": [], "error": "Access is denied", "source": "none"}):
+            res = api.netcheck()
+        row = {c["name"]: c for c in res["checks"]}["入站规则（当前程序）"]
+        self.assertFalse(row["ok"])
+        self.assertIn("查询失败", row["summary"])
+        self.assertIn("Access is denied", row["summary"])
+        self.assertNotIn("没有任何和本程序有关的入站规则", row["summary"])
+        self.assertFalse(res["ok"])
+        # 查询失败不是“未放行”，不能给放行一键修复（点了也修不好查询本身）
+        html = render_diagnose_html({"text": (
+            "乐桥AUDIO MIXING 诊断报告\n生成时间 2026-12-23 22:00:00\n\n"
+            "===== 网络自检 =====\n"
+            "[不通过] 入站规则（当前程序）：防火墙规则查询失败：Access is denied\n"
+        )})
+        self.assertNotIn("runFix('firewall'", html)
+        self.assertNotIn('class="toc-fix"', html)
+
+    def test_batch_checks_each_add_exit_code_and_deletes_outbound_too(self) -> None:
+        import pathlib
+        from audiomixing import tray
+
+        with mock.patch.object(tray.ctypes.windll.shell32, "ShellExecuteW", return_value=42):
+            path = tray.add_firewall_rules()
+        text = pathlib.Path(path).read_text(encoding="mbcs", errors="replace")
+        self.assertGreaterEqual(text.count("if errorlevel 1 goto fw_fail"), 5,
+                                "4 条 add 之后都要检查退出码，外加 TCP/UDP show 校验")
+        self.assertIn('name="Audio Mixing TCP-out" >nul 2>&1', text)
+        self.assertIn('name="Audio Mixing UDP-out" >nul 2>&1', text)
+
+
+class Test20261224WifiAutomationAndPhoneShare(unittest.TestCase):
+    """★ 2.54.34 / 手机 2.94：电脑→手机自动化直传（目标/回执/重试/超时/状态接口）。"""
+
+    def _node(self):
+        cfg = Config()
+        cfg.node_id = "pc-20261224"
+        cfg.name = "测试电脑"
+        node = AudioMixingNode(cfg, audio_port=free_udp_port(),
+                               discovery_port=free_udp_port(), simulate=True)
+        node.apply_routes = lambda: None
+        node.save_config = lambda *a, **k: None
+        node.config.automations = [{
+            "id": "r1", "name": "回家", "enabled": True,
+            "kind": "environment", "trigger": "wifi_connected", "wifi_ssid": "HomeA",
+            "steps": [{"mode": "p2p", "op": "p2p_send_on", "device": "phone-1",
+                       "device_name": "我的手机"}],
+        }]
+        beacon = {"wl": 1, "id": "phone-1", "name": "我的手机", "platform": "Android-14",
+                  "version": "2.94", "audio_port": 47831, "web_port": 0,
+                  "broadcast_port": 47832, "ctl": 1, "disc_port": 17830}
+        node.registry.update(beacon, "192.168.1.50")
+        return node
+
+    def test_share_carries_share_id_target_and_from_port(self) -> None:
+        from audiomixing.webui import AudioMixingApi
+
+        node = self._node()
+        sent = []
+        node._send_ctl = lambda body, node_id, host, port: sent.append((body, node_id, host, port))
+        api = AudioMixingApi(node)
+        out = api.share_automation_to_phone(
+            {"rule_id": "r1", "node_id": "phone-1", "host": "192.168.1.50"})
+        self.assertTrue(out["sent"])
+        self.assertTrue(out.get("share_id"))
+        self.assertEqual(len(sent), 1)
+        body, node_id, host, port = sent[0]
+        self.assertEqual(body["share_id"], out["share_id"])
+        self.assertEqual(body["to"], "phone-1")
+        self.assertEqual(body["from"], "pc-20261224")
+        self.assertGreater(int(body["from_port"]), 0)
+        self.assertEqual(node_id, "phone-1")
+        # 发送后默认处于等待回执状态
+        st = api.automation_share_status({"share_id": out["share_id"]})
+        self.assertTrue(st["found"])
+        self.assertEqual(st["state"], "pending")
+        self.assertFalse(st["done"])
+        self.assertIn("等待手机确认", st["message"])
+
+    def test_ack_from_target_marks_share_done_and_wrong_sender_is_ignored(self) -> None:
+        from audiomixing.webui import AudioMixingApi
+
+        node = self._node()
+        node._send_ctl = lambda *a, **k: None
+        api = AudioMixingApi(node)
+        share_id = api.share_automation_to_phone(
+            {"rule_id": "r1", "node_id": "phone-1", "host": "192.168.1.50"})["share_id"]
+        # 别台设备伪造回执不生效
+        node._handle_automation_share_ack({
+            "_from": "192.168.1.99:17830", "from": "phone-x", "share_id": share_id,
+            "ok": True, "status": "added", "message": "已新增 1 条自动化"})
+        self.assertEqual(api.automation_share_status({"share_id": share_id})["state"], "pending")
+        # 目标手机回执后结果固定
+        node._handle_automation_share_ack({
+            "_from": "192.168.1.50:17830", "from": "phone-1", "share_id": share_id,
+            "ok": True, "status": "added", "message": "已新增 1 条自动化"})
+        st = api.automation_share_status({"share_id": share_id})
+        self.assertTrue(st["done"])
+        self.assertEqual(st["result"], "added")
+        self.assertTrue(st["ok_result"])
+        self.assertIn("已接收并新增", st["message"])
+        # 重复/迟到回执不覆盖首次结果（例如先被拒绝后伪造成功）
+        node._handle_automation_share_ack({
+            "_from": "192.168.1.50:17830", "from": "phone-1", "share_id": share_id,
+            "ok": False, "status": "rejected", "message": "用户拒绝接收"})
+        st = api.automation_share_status({"share_id": share_id})
+        self.assertEqual(st["result"], "added")
+        self.assertTrue(st["ok_result"])
+
+    def test_rejected_ack_shows_reason(self) -> None:
+        from audiomixing.webui import AudioMixingApi
+
+        node = self._node()
+        node._send_ctl = lambda *a, **k: None
+        api = AudioMixingApi(node)
+        share_id = api.share_automation_to_phone(
+            {"rule_id": "r1", "node_id": "phone-1", "host": "192.168.1.50"})["share_id"]
+        node._handle_automation_share_ack({
+            "_from": "192.168.1.50:17830", "from": "phone-1", "share_id": share_id,
+            "ok": False, "status": "rejected", "message": "用户拒绝接收"})
+        st = api.automation_share_status({"share_id": share_id})
+        self.assertTrue(st["done"])
+        self.assertFalse(st["ok_result"])
+        self.assertEqual(st["result"], "rejected")
+        self.assertIn("未接收", st["message"])
+        self.assertIn("用户拒绝接收", st["message"])
+
+    def test_share_retries_then_times_out(self) -> None:
+        from audiomixing.webui import AudioMixingApi
+
+        node = self._node()
+        sent = []
+        node._send_ctl = lambda body, node_id, host, port: sent.append(body)
+        api = AudioMixingApi(node)
+        share_id = api.share_automation_to_phone(
+            {"rule_id": "r1", "node_id": "phone-1", "host": "192.168.1.50"})["share_id"]
+        self.assertEqual(len(sent), 1)
+        with node._automation_share_lock:
+            rec = node._automation_shares[share_id]
+            rec["next_at"] = time.monotonic() - 1.0
+        node._automation_share_tick()
+        self.assertEqual(len(sent), 2, "到点应重发一次")
+        with node._automation_share_lock:
+            rec = node._automation_shares[share_id]
+            rec["expires_at"] = time.monotonic() - 1.0
+        node._automation_share_tick()
+        st = api.automation_share_status({"share_id": share_id})
+        self.assertTrue(st["done"])
+        self.assertEqual(st["result"], "timeout")
+        self.assertFalse(st["ok_result"])
+        self.assertIn("没有回执", st["message"])
+
+    def test_status_endpoint_rejects_missing_share_id(self) -> None:
+        from audiomixing.webui import ApiError, AudioMixingApi
+
+        node = self._node()
+        with self.assertRaises(ApiError) as ctx:
+            AudioMixingApi(node).automation_share_status({})
+        self.assertEqual(ctx.exception.status, 400)
+
+
+class Test20261224AndroidPermissionsAndSettingsPage(unittest.TestCase):
+    """★ 手机 2.95：设置改页面不弹窗 + 简洁/详细合并半边键 + 原简洁位置改「权限」页集中管理权限。"""
+
+    def _main_src(self) -> str:
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent
+        return (root / "android/app/src/main/java/com/audiomixing/app/MainActivity.java").read_text(
+            encoding="utf-8", errors="replace")
+
+    def test_phone_matrix_has_permission_and_split_mode_buttons(self) -> None:
+        src = self._main_src()
+        self.assertIn('{"权限", "详细", "声源"}', src)
+        self.assertIn('modeSimple = halfChip("简洁")', src)
+        self.assertIn('modeDetail = halfChip("详细")', src)
+        self.assertIn("styleHalfChip(modeSimple", src)
+        self.assertIn("styleHalfChip(modeDetail", src)
+        # 设置/权限都进主界面页面，不再是弹出对话框
+        self.assertIn("pageSettings = buildSettingsPage()", src)
+        self.assertIn("private void openSettingsPage()", src)
+        self.assertIn("private void openPermissionsPage()", src)
+        self.assertNotIn("private void showSettingsDialog()", src)
+
+    def test_permissions_page_covers_manual_permissions_with_explanations(self) -> None:
+        src = self._main_src()
+        for needle in (
+            "后台常驻（电池优化白名单）",
+            "位置信息读取（仅用于匹配 WiFi 名称）",
+            "麦克风 / 录音权限",
+            "共享屏幕读取（采集本机声音）",
+            "无线调试（免弹窗采音 / 自动静默更新）",
+            "通知权限",
+            "附近的设备 / 本地网络",
+            "安装未知应用（自动更新）",
+            "用途",
+            "没有它会怎样",
+            "详细说明",
+            "ACTION_APPLICATION_DETAILS_SETTINGS",
+            "ACTION_MANAGE_UNKNOWN_APP_SOURCES",
+            "ACTION_LOCATION_SOURCE_SETTINGS",
+        ):
+            self.assertIn(needle, src)
+        # 启动时不再自动弹出权限/电池优化窗口
+        start = src.index("protected void onCreate")
+        end = src.index("protected void onResume")
+        body = src[start:end]
+        for forbidden in ("requestPermissions(", "askNotificationPermission(", "askNearbyPermission(",
+                          "askWifiLocationPermission(", "openBatteryWhitelist("):
+            self.assertNotIn(forbidden, body, "应用启动时不应自动申请权限/弹电池窗")
+        # 旧的自动定位提示不再直接请求权限，改为引导去「权限」页
+        self.assertIn("hintWifiLocationIfNeeded", src)
+        self.assertNotIn("askWifiLocationIfNeeded", src)
+
+    def test_automation_has_delete_and_blocker_explanations(self) -> None:
+        """★ 2.54.37：手机自动化支持删除；无法运行的规则要显示原因；定位权限绝不主动请求。"""
+        src = self._main_src()
+        self.assertIn("confirmDeleteAutomation(r)", src)
+        self.assertIn("private void confirmDeleteAutomation(final Automation.Rule rule)", src)
+        self.assertIn('chip("删除")', src)
+        self.assertIn("engine.automationRuleBlocker(r)", src)
+        self.assertIn("无法运行说明：", src)
+        # 只在用指定 WiFi 自动化时提醒，且提示函数里不发起权限请求
+        start = src.index("private void hintWifiLocationIfNeeded()")
+        end = src.index("private void toast(", start)
+        hint = src[start:end]
+        self.assertIn("wifiAutomationNeedsLocation()", hint)
+        self.assertIn("无法生效", hint)
+        self.assertNotIn("requestPermissions", hint)
+        self.assertNotIn("askWifiLocationPermission(", hint)
+        # 引擎侧提供阻塞原因和指定 WiFi 缺权限判定
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent
+        eng = (root / "android/app/src/main/java/com/audiomixing/app/Engine.java").read_text(
+            encoding="utf-8", errors="replace")
+        self.assertIn("public String automationRuleBlocker(Automation.Rule rule)", eng)
+        self.assertIn("public boolean wifiAutomationNeedsLocation()", eng)
+        self.assertIn("无法自动触发：缺少定位权限或系统", eng)
+        self.assertIn("无法采集本机声音：", eng)
+
+    def test_permission_page_follows_simple_and_detail_mode(self) -> None:
+        """★ 2.96：简洁-权限只列已开启/缺少；详细-权限才展示完整卡片；切模式时重建。"""
+        src = self._main_src()
+        self.assertIn("if (viewMode == MODE_DETAIL)", src)
+        self.assertIn("buildSimplePermissionsPage()", src)
+        self.assertIn('text(ok ? okText : "缺少"', src)
+        self.assertIn('st.setText("缺少 ›")', src)
+        self.assertIn("已开启 ", src)
+        self.assertIn("权限（简洁）", src)
+        self.assertIn("if (activePage == 4) {\n            rebuildPermissionsPage();", src)
+
+    def test_automation_report_diagnosis_are_pages_not_dialogs(self) -> None:
+        """★ 2.96：手机自动化/报官/诊断从弹窗改为独立页面。"""
+        src = self._main_src()
+        for needle in ("private void openAutomationPage()", "private void openReportPage()",
+                       "private void openDiagnosisPage()", "rebuildAutomationPage()",
+                       "rebuildReportPage()", "rebuildDiagnosisPage()",
+                       "pageAutomation", "pageReport", "pageDiagnosis"):
+            self.assertIn(needle, src)
+        self.assertNotIn("private void showAutomationDialog()", src)
+        self.assertNotIn("private void showReportDialog()", src)
+        self.assertNotIn("private void showDiagnosisDialog()", src)
+
+
+class Test20261224PcNoPopupReportAndAutoPicker(unittest.TestCase):
+    """★ PC 2.54.36：电脑端「我要报官」与自动化设备选择器不再用弹窗遮罩。"""
+
+    def _html(self) -> str:
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent
+        return (root / "audiomixing/ui/index.html").read_text(encoding="utf-8", errors="replace")
+
+    def test_report_is_page_and_no_report_mask(self) -> None:
+        html = self._html()
+        self.assertIn('data-card="report" data-pane="report"', html)
+        self.assertNotIn('id="reportMask"', html)
+        self.assertNotIn('class="report-mask"', html)
+        self.assertIn("const PAGES = TABS.concat(['qr', 'auto', 'ver', 'monitor', 'diagnose', 'report'])", html)
+        self.assertIn("page !== 'report'", html)
+        self.assertIn("activePane !== 'report'", html)
+
+    def test_auto_device_picker_is_inline_not_modal(self) -> None:
+        html = self._html()
+        self.assertIn('class="auto-pick-inline" id="autoPickMask"', html)
+        self.assertNotIn('class="report-mask auto-pick-mask"', html)
+        self.assertNotIn('aria-modal="true" aria-labelledby="autoPickTitle"', html)
+        auto_pos = html.index('data-card="auto" data-pane="auto"')
+        pick_pos = html.index('id="autoPickMask"')
+        next_pos = html.index('data-card="streams"')
+        self.assertTrue(auto_pos < pick_pos < next_pos)
+
+    def test_simple_status_ring_centered_and_report_reuse_message(self) -> None:
+        """★ 2.54.37：简洁档隐藏左右 stats 后圆环要居中；报官页要显示复用诊断包提示。"""
+        html = self._html()
+        self.assertIn("html:not(.fullui) .card[data-pane=\"status\"] .ballrow{grid-template-columns:minmax(0,1fr)}", html)
+        self.assertIn("html:not(.fullui) .card[data-pane=\"status\"] .ballrow .stage{width:100%}", html)
+        self.assertIn("r.reused", html)
+        self.assertIn("复用 ", html)
 

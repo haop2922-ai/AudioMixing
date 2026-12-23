@@ -37,17 +37,20 @@ import uuid
 from dataclasses import dataclass, field
 from typing import (Any, Callable, Iterable)
 from . import proto
-from . import __version__
+from . import __version__, __phone_version__
 from . import quality
 from . import usb_auto
+from . import automation
 from .audio import base as audio_base
 from .audio.format import (CHANNELS, SAMPLE_RATE, apply_gain, as_float_array, peak as sample_peak)
 from .audio import format as audio_format
 from .config import Config
-from .net.discovery import (BeaconService, DiscoveryRegistry, PeerEndpoints, short_id)
+from .net.discovery import (BeaconService, DiscoveryRegistry, PeerEndpoints, normalize_peer_theme, sanitize_flow_colors, short_id)
 from .net.rtpaudio import (JitterBuffer, Receiver, Sender, SenderSession)
 from .audio.capture import CaptureHub, SILENT_AFTER_S
+from .audio.rtprio import boost_current_thread as _rt_boost_current_thread
 from .audio.multiout import MultiOut, normalize_sources
+from .audio.bus import VirtualBus
 from .audio.local import LocalLoop
 from .audio.tap import AudioTap
 PRUNE_AFTER_S = 60.0
@@ -60,10 +63,25 @@ STATS_STOP_GRACE_S = 30.0
 GAIN_ECHO_WINDOW_S = 10.0
 AUTO_LISTEN_LABEL = '对方请求收听（自动）'
 PEER_PRUNE_TTL_S = 90.0
-# ★ 2.46.13：自动音质 —— 每 5 秒看一次，升/降档都要连续命中，且两次切换至少隔 30 秒。
-#   切档会重建发送会话（约一次几十毫秒的断点），所以宁可慢一点，不能来回跳。
-AUTO_QUALITY_EVAL_S = 5.0
-AUTO_QUALITY_SWITCH_COOLDOWN_S = 30.0
+# ★ 2026-12-19：已「打开」的蓝牙卡片在手机蓝牙重新连回电脑时自动重启接收端（解决旧连接对象假死）。
+BT_RECONNECT_POLL_INTERVAL_S = 1.0      # 维护循环里每 1 秒查一次物理连接状态（毫秒级 API）
+BT_RECONNECT_MIN_AWAY_S = 1.5           # 至少断开这么久才算一次真重连（避免射频抖动误触发）
+BT_RECONNECT_COOLDOWN_S = 10.0          # 两次自动重启的最小间隔
+BT_RECONNECT_RETRY_DELAY_S = 15.0       # 自动重启失败后的重试间隔
+BT_RECONNECT_MAX_ATTEMPTS = 3           # 同一次重连最多尝试次数（不无限刷）
+# ★ 2.54：本程序自己「打开 / 重启 / 启动自动挂常开」拉起的蓝牙连接，
+#   在保护窗口内绝不能被误判为「手机重新连回电脑」再自动重启一次
+#   （2.53 现场日志：启动挂上常开后 2 秒就被自动重启，立刻断开重连 → 声音一顿一顿）。
+BT_RESTART_GUARD_S = 30.0
+ENV_WIFI_POLL_INTERVAL_S = 3.0          # ★ 2.53：环境自动化 WiFi 状态轮询间隔（秒）
+# ★ 2.46.13：自动音质 —— 升/降档都要连续命中，避免来回抖。
+# ★ 2.52.18 用户：「音质这方面好像切换没有那么及时」——
+#   原来每 5 秒看一次、升档要 3 次（15 秒）、每次切完还要冷却 30 秒，
+#   一次波动最坏要等 10~45 秒才真正换档。现在每 2 秒看一次、升/降都连续 2 次
+#   命中（约 4 秒）就切，冷却缩到 10 秒 —— 判定阈值本身有很宽的回差
+#   （CPU 85%↔55%、丢包 2%↔0.2%），缩短时间不会造成频繁跳档。
+AUTO_QUALITY_EVAL_S = 2.0
+AUTO_QUALITY_SWITCH_COOLDOWN_S = 10.0
 
 
 class _CpuLoadSampler:
@@ -125,11 +143,19 @@ def codec_for_target(codec: int, platform: str, opus_capable: bool) -> int:
     Android 只有 PCM16 解码器；2.31.1 起信标带 ``opus:1``，才允许发 Opus。
     老手机/没声明 opus 的一律强制 PCM16，避免"端口通、包在发、手机全丢"。
     PC↔PC 不受影响，仍按配置的 codec。
+
+    ★ 2.72（用户第 4 条）：域内多设备出声时音质下降加剧 —— 根因之一是电脑默认把
+    ``pcm_s16``（1.5 Mbps/路）发给手机，域里 3~4 台设备就是十几 Mbps UDP，Wi-Fi
+    直接拥塞、丢包顿挫。只要手机声明能解 Opus（信标 ``opus:1``），默认 PCM16 也自动
+    升成 Opus（192 kbps 档按协商档位走，仍比 PCM 小约 8 倍）。
     """
-    if str(platform or '').strip().lower().startswith('android') \
-            and codec != proto.CODEC_PCM_S16:
-        if codec != proto.CODEC_OPUS or not opus_capable:
+    if str(platform or '').strip().lower().startswith('android'):
+        if opus_capable:
+            # 能解 Opus 的安卓端：PCM16/Opus 都发 Opus（其余不认识的编码仍退回 PCM16）。
+            if codec in (proto.CODEC_PCM_S16, proto.CODEC_OPUS):
+                return proto.CODEC_OPUS
             return proto.CODEC_PCM_S16
+        return proto.CODEC_PCM_S16
     return codec
 
 
@@ -191,6 +217,10 @@ PEER_VOLUME_AUDIBLE_MIN = 0.02
 PEER_TARGETED_TTL_S = 10.0
 SELF_KEYWORDS = ('self', '*self*', '@self', 'me', '本机', '自己')
 CHANNEL_ROUTE_ID = 'channel'
+# ★ 2.52.47：私域「设备媒体声」采集哨兵 —— Windows 10 2004+ 用按进程回环的
+#   「排除本进程树」模式，采到其它 App 的系统媒体声，但绝不把本机私域回放再采回去
+#   （否则电脑会把手机的声音原样回灌给手机，形成数字回环/金属机器人音）。
+ZONE_EXCLUDE_SELECTOR = '@zone-exclude-self'
 MAX_BACKLOG_BLOCKS = 6
 
 def is_self_token(token: str, node_id: str, name: str) -> bool:
@@ -238,32 +268,9 @@ def _boost_current_thread() -> None:
       （项目里 v1.39 已经因为编译吃满 CPU 出现过同样的"咔"）。MMCSS 是 Windows
       给实时音频线程的正规通道，和设备类型无关；线程退出时系统会自动归还。
       失败时退回 THREAD_PRIORITY_HIGHEST，仍然比默认强。
+    ★ 2.54.20：实现抽到 audio/rtprio.py，采集/本机循环/域发送/接收线程共用同一套。
     """
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        avrt = ctypes.WinDLL("avrt.dll")
-        avrt.AvSetMmThreadCharacteristicsW.argtypes = [
-            wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
-        avrt.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
-        index = wintypes.DWORD()
-        if avrt.AvSetMmThreadCharacteristicsW("Audio", ctypes.byref(index)):
-            return
-    except Exception:
-        pass
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        k32 = ctypes.windll.kernel32
-        k32.GetCurrentThread.restype = wintypes.HANDLE
-        k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
-        k32.SetThreadPriority(k32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
-    except Exception:
-        pass
+    _rt_boost_current_thread("Audio")
 
 @dataclass
 class SinkEngine:
@@ -432,7 +439,7 @@ class _OutputLevelMeter(threading.Thread):
 
 
 def split_multi_devices(devices: list[dict[str, Any]], default_name: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """把「多耳机」清单拆成（真正要复制的设备, 直出的默认设备）。
+    """把「声音总控」清单拆成（真正要复制的设备, 直出的默认设备）。
 
     ★ Q2 改（2026-11-16 用户）：系统默认播放设备永远算在「在听」里，但它走系统
       原生直出 —— 我们绝不为它开输出、不做回环复制。以前是把它从列表里排除，
@@ -491,6 +498,8 @@ class AudioMixingNode:
         self.registry = DiscoveryRegistry(self.node_id)
         self.sender = Sender(self.node_id, self.name)
         self.receiver = Receiver(self.node_id, self.config.audio_port, on_first_packet=self._on_stream_start, accept_source=self._stream_is_accepted, resolve_source=self._node_id_for_host, bind_host=bind_host, self_origin_id=self.origin_id, broadcast_port=self.config.broadcast_port, accept_channel=self._channel_stream_is_accepted)
+        # ★ 2.54.1：域卡片音量 —— 混音时按「这条流来自哪台设备」乘本地增益（0~2）。
+        self.receiver.channel_stream_gain = self._zone_stream_output_gain
         self.sinks = {}
         self.hub = CaptureHub()
         self.tap = AudioTap(name='out')
@@ -506,6 +515,20 @@ class AudioMixingNode:
         self._a2dp_meter = None
         self._a2dp_meter_name = ""
         self._a2dp_meter_lock = threading.RLock()
+        # ★ 2026-12-19：蓝牙重连自动重启的状态机（device_id → 连接基线/断开时刻/重试）。
+        #   只跟踪 config.bt_always（「打开」名单）里的设备；关闭的卡片不记录、不动作。
+        self._bt_link_seen: dict[str, dict[str, Any]] = {}
+        self._bt_link_lock = threading.RLock()
+        self._bt_link_poll_at = 0.0
+        # ★ 2.54：device_id → 保护截止时刻（本程序自己重连/重启蓝牙期间，不触发自动重启）。
+        self._bt_link_guard: dict[str, float] = {}
+        # ★ 2.54.34：电脑→手机自动化直传：等待手机回执的分享记录（share_id -> 记录）。
+        self._automation_shares: dict[str, dict[str, Any]] = {}
+        self._automation_share_lock = threading.RLock()
+        # ★ 2.53：环境自动化（WiFi 连接/断开触发）的状态。_wifi_ssid_provider 供测试注入。
+        self._env_wifi_last: str | None = None
+        self._env_wifi_poll_at = 0.0
+        self._wifi_ssid_provider: Callable[[], str] | None = None
         self._silent_captures = {}
         self._local_logged = ''
         self._last_capture_switch = None
@@ -516,6 +539,19 @@ class AudioMixingNode:
         self._last_fallback_at = 0.0
         self._dead_since = {}
         self._peer_seen = {}
+        # ★ 2026-12-19：点对点「智连」相互生效 —— 对端在统计包 smart_link 字段里
+        #   告知它是否对我们开了智连；这里记上一次看到的值，用来识别 true→false 的
+        #   明确关闭（首次 false 不撤销本机刚打开的开关，避免请求在途时误删）。
+        self._peer_smart_seen = {}
+        # ★ 2026-12-19：最近向哪些对端报过 smart_link=true（关掉后继续发一小段 false，
+        #   否则没有路由的纯智连对端收不到「已关闭」，相互智连关不掉）。
+        self._smart_last_on = {}
+        # ★ 2026-12-19：自动化最近执行记录（id -> 结果）+ 执行/保存的轻量锁。
+        self._automation_runs = {}
+        # ★ 2026-12-19 用户：「快捷键点击是启动，再点应当关闭」—— 记录每条规则当前是否处于
+        #   已启动状态；同一个快捷键再次触发时执行相反步骤（逆序）并把状态切回关闭。
+        self._automation_active: dict[str, bool] = {}
+        self._automation_lock = threading.RLock()
         # ★ 2026-11-29（审计第 1 轮）：HTTP 探活/拉路由都是**同步阻塞**调用，
         #   不能每 0.5 秒一次压在 reconcile 线程上 —— 对端被防火墙丢包时
         #   一次 0.8s 超时就把路由、音量、自动收听全部拖慢。这里按主机限频，
@@ -544,10 +580,34 @@ class AudioMixingNode:
         self._stats_grace = {}
         self._bt_requests = {}
         self._bt_request_at = {}
+        # ★ 2026-12-20 私域服务端模式：邀请 / 申请 / 移出 / 角色控制的临时状态
+        #   （白名单与开关本身持久化在 config.zone_* 里）。
+        self._zone_invites: dict[str, dict[str, Any]] = {}       # 收到的邀请（成员端）
+        self._zone_out_invites: dict[str, dict[str, Any]] = {}   # 发出的邀请（服务端）
+        self._zone_applies: dict[str, dict[str, Any]] = {}       # 收到的加入申请（服务端）
+        self._zone_out_apply: dict[str, Any] | None = None       # 本机发出的加入申请（成员端）
+        self._zone_apply_error = ""
+        self._zone_kicks: dict[str, dict[str, Any]] = {}
+        self._zone_kick_hide: dict[str, float] = {}
+        self._zone_ctl_seen: dict[tuple, float] = {}
+        self._zone_req_seq = 0
+        self._zone_master_missing_since = 0.0
+        self._zone_master_not_server_since = 0.0
+        # ★ 2.54：域（原私域）会话态 —— 端口绑定错误与端口下发节流。
+        self._zone_port_error = ""
+        self._zone_port_notify_at = 0.0
+        # ★ 2.54.3：域音量同步 —— 刚下发给对端的新值先在本机生效（等对端信标 zone_vol 确认）。
+        self._zone_vol_pending: dict[str, tuple[float, float]] = {}
         self._gain_ts = {}
         self._gain_published = {}
         self.routes = []
         self._routes_lock = threading.RLock()
+        # ★ 2.54.12：路由对齐（apply_routes）必须跨线程互斥。
+        #   原来只做了同线程重入保护，HTTP 面板线程和后台维护线程可能同时进入
+        #   _start_sink：两边都看到 sinks 里没有 channel，都启动一个渲染线程，
+        #   后写入的覆盖前者，旧线程泄漏后继续读同一份抖动缓冲并往同一个耳机写
+        #   → 读帧翻倍、欠载 100%、两路错位叠加，听感就是“电音/机器人音”。
+        self._apply_lock = threading.RLock()
         # ★ 2.44.1（#6）：路由 epoch —— 本地每次改表递增；对端按作者记最高 epoch。
         self._route_epoch = int(getattr(self.config, 'route_epoch', 0) or 0)
         self._push_epochs: dict[str, int] = {}
@@ -556,7 +616,12 @@ class AudioMixingNode:
         # ★ 2.46.5：可选的 USB 自动触发（adb）。默认关，没 adb 时线程自己退出。
         self._usb_bridge: usb_auto.UsbAutoBridge | None = None
         self._wake = threading.Event()
+        # ★ 2.76：域虚拟音频总线 —— 域在「声音总控」里既是采音设备又是出声设备。
+        self.zone_rx_bus = VirtualBus(name="域接收")
+        self.zone_tx_bus = VirtualBus(name="域发声")
         self.multi_out = MultiOut(self.hub)
+        self.multi_out.zone_source_reader = lambda: self.zone_rx_bus.subscribe(name="域（收域内声音）")
+        self.multi_out.zone_sink_publisher = self.zone_tx_bus.publish
         # ★ Q2 改：系统默认输出永远算「在听」，但它直出、我们不复制。
         self.multi_passthrough: dict[str, Any] | None = None
         self._multi_passthrough_noted = False
@@ -598,6 +663,10 @@ class AudioMixingNode:
         self.beacon = None
         self.devices = []
         self.devices_refreshed_at = 0.0
+        # ★ 2.52.17：channel 状态的设备短缓存（见 `_fresh_device_list` / `_local_capture_names`）。
+        self._devices_fn = None
+        self._device_enum_cache: dict[str, Any] = {}
+        self._capture_names_cache: dict[str, Any] = {}
         self.started_at = time.time()
         self.log = []
         self.last_reconcile_at = 0.0
@@ -619,6 +688,11 @@ class AudioMixingNode:
         stamp = time.strftime("%H:%M:%S")
         self.log.append("%s %s" % (stamp, message))
         del self.log[:-200]
+
+    def save_config(self) -> None:
+        """把当前配置落盘（统一入口：历史上多处误写成 self.save_config() 而实际不存在，
+        AttributeError 被 except 吞掉 → 私域/声音总控设置从未真正写进 config.json）。"""
+        self.config.save()
 
     def source_list(self) -> list[dict[str, Any]]:
         """Capture devices, grouped so the UI can show the useful ones first.
@@ -670,11 +744,54 @@ class AudioMixingNode:
         if not force and time.time() - self.devices_refreshed_at < 4.0:
             return self.devices
         try:
-            self.devices = audio_base.list_all_devices()
+            fn = audio_base.list_all_devices
+            devices = fn()
+            self.devices = devices
             self.devices_refreshed_at = time.time()
+            self._devices_fn = fn
+            # ★ 2.52.17：这次枚举结果同时放进 channel 状态用的共享短缓存，
+            #   见 `_fresh_device_list()` 的说明。
+            self._device_enum_cache = {"fn": fn, "own": devices,
+                                       "at": time.monotonic(),
+                                       "devices": list(devices or [])}
         except Exception as exc:  # a device API can fail transiently
             self.last_error = "device enumeration failed: %s" % exc
         return self.devices
+
+    def _fresh_device_list(self, max_age: float = 2.0) -> list[audio_base.AudioDevice]:
+        """最近一次枚举到的设备清单（最多复用 max_age 秒）。
+
+        ★ 2.52.17 用户：「软件感觉反应有点慢，有时候按键按下去没有反应」。
+        实测根因之一：面板每 800ms 拉一次 `/api/status`，而 `channel_state()`
+        每次都会走 `_local_capture_names()` 和 `_capture_names_for()`，两处各自
+        调 `audio_base.list_all_devices()`（Windows 上是约 25ms 的 WASAPI 枚举）
+        → 一次 `/api/status` 实测 55~70ms，白白占着 CPU 和 GIL。
+        这里让它们共用同一份短缓存：同一轮状态只枚举一次，后面的轮询直接命中。
+
+        缓存键带上枚举函数对象与 `self.devices` 的列表身份：测试/调用方替换
+        `audio_base.list_all_devices` 或刷新设备清单后会立即失效，不会读到旧数据。
+        """
+        fn = audio_base.list_all_devices
+        own = self.devices
+        now = time.monotonic()
+        # 优先直接复用引擎自己的 4 秒设备清单（`tick()` 每 0.5 秒调 `refresh_devices()`，
+        # 真正枚举每 4 秒才一次，且发生在引擎线程）—— 面板轮询（每 800ms）走 HTTP 线程，
+        # 这里不能再触发 25ms 的 WASAPI 枚举，否则每几秒就卡一下。
+        if (fn is getattr(self, "_devices_fn", None)
+                and time.time() - float(getattr(self, "devices_refreshed_at", 0.0)) < 4.0):
+            return list(own or [])
+        cache = getattr(self, "_device_enum_cache", None)
+        if (isinstance(cache, dict) and cache.get("fn") is fn
+                and cache.get("own") is own
+                and now - float(cache.get("at") or 0.0) < max_age):
+            return list(cache.get("devices") or [])
+        try:
+            devices = list(fn() or [])
+        except Exception:
+            devices = []
+        self._device_enum_cache = {"fn": fn, "own": own,
+                                   "at": now, "devices": devices}
+        return list(devices)
 
     def default_source_spec(self) -> dict[str, Any]:
         backend = audio_base.default_backend_name()
@@ -728,6 +845,39 @@ class AudioMixingNode:
         # 选的是麦克风就按输入打开，选的是输出设备才采它的回环。
         return {"backend": "wasapi", "device": selector,
                 "loopback": self._selector_is_loopback(selector)}
+
+    def _desktop_all_apps_spec(self) -> dict[str, Any] | None:
+        """「本机桌面音频」的全软件采集规格（★ 2.54.18）。
+
+        用户要求「系统桌面音频应当包含电脑上所有软件的声音」。普通 WASAPI 回环只采
+        Windows 默认输出端点，软件一旦把声音送到第二块声卡 / 显示器音频 / 串流设备，
+        就会从「本机桌面音频」里消失。按进程回环「排除本机进程树」覆盖所有输出端点上的
+        其它软件，同时不会把本程序自己播出的声音再采回来（避免数字回声/叠音）。
+        Win10 2004 之前不支持按进程回环，返回 None 由调用方退回默认端点回环。
+        """
+        if getattr(self, "simulate", False):
+            return None
+        try:
+            if "wasapi" not in audio_base.available_backends():
+                return None
+        except Exception:
+            return None
+        spec = self._zone_process_loopback_spec()
+        if spec is None:
+            return None
+        out = dict(spec)
+        out["kind"] = "desktop-all"
+        out["name"] = "系统桌面音频（电脑上所有软件）"
+        return out
+
+    def _desktop_source_spec(self) -> dict[str, Any]:
+        """声音总控「本机桌面音频」/ 默认桌面路由实际使用的采集规格。"""
+        selector = str(getattr(self.config, "source_device", "") or "").strip()
+        if not selector or selector.lower() in ("default", "@default"):
+            spec = self._desktop_all_apps_spec()
+            if spec is not None:
+                return spec
+        return self.default_source_spec()
 
     def _resolve_device_name(self, selector: str, detail: str | None = None) -> str:
         """把用户选择器换成设备清单里真实存在的名字（同名端点优先精确匹配）。
@@ -981,6 +1131,11 @@ class AudioMixingNode:
             device_id = str(device_id or "").strip()
             if not device_id:
                 continue
+            # ★ 2.54：这次连接是本程序自己拉起的，先挂保护窗，别把「挂上常开」误判成手机重连。
+            try:
+                self.bt_runtime_reset(device_id, guard_s=BT_RESTART_GUARD_S)
+            except Exception:
+                pass
             try:
                 result = bt.always_on(device_id)
             except Exception as exc:
@@ -991,12 +1146,285 @@ class AudioMixingNode:
                 done.append(device_id)
         return done
 
+    # ────────────────────────── ★ 2026-12-19：手机蓝牙重连 → 自动重启对应蓝牙卡片 ──────────────────────────
+
+    def _bt_card_names(self, wanted: list[str]) -> dict[str, str]:
+        """从蓝牙缓存里取「打开」卡片的显示名（按名字兜底匹配/日志用，绝不触发枚举）。"""
+        try:
+            from . import bluetooth as bt
+            devices = bt.cached_devices() or []
+        except Exception:
+            return {}
+        out: dict[str, str] = {}
+        for dev in devices:
+            if not isinstance(dev, dict):
+                continue
+            name = str(dev.get("name") or "").strip()
+            if not name:
+                continue
+            ids = [str(dev.get("id") or "")] + [str(x) for x in (dev.get("ids") or [])]
+            for did in ids:
+                did = did.strip()
+                if did and did in wanted and did not in out:
+                    out[did] = name
+        return out
+
+    def _bt_reconnect_tick(self, now: float | None = None) -> None:
+        """★ 2026-12-19 用户需求：手机蓝牙离开后重新连回电脑时，如果电脑上对应的蓝牙设备
+        卡片原本就是「打开」状态，自动执行一次「重启」（关掉旧助手再重新挂上）；
+        卡片原本是「关闭」状态则什么都不做。
+
+        为什么需要：手机离开再回来时，Windows 蓝牙会直接重连，但常驻助手的
+        WinRT AudioPlaybackConnection 可能沿用旧连接对象（面板甚至仍写 Opened），
+        表现为「手机蓝牙连上了但电脑没声音」，手动点卡片「重启」才恢复。
+
+        检测信号用 Windows 蓝牙物理连接状态（bthprops，几毫秒）：手机离开 → fConnected
+        变 false，回来 → 变 true；离开至少 BT_RECONNECT_MIN_AWAY_S 才认定是一次真重连，
+        避免蓝牙射频抖动误触发。只遍历 config.bt_always（打开名单），关闭的卡片不碰。
+        """
+        now = time.monotonic() if now is None else float(now)
+        if self._zone_in_domain():
+            return      # ★ 2.53：私域开启期间不允许蓝牙自动重连/重启（进入私域已断开蓝牙）
+        if now - float(getattr(self, "_bt_link_poll_at", 0.0)) < BT_RECONNECT_POLL_INTERVAL_S:
+            return
+        self._bt_link_poll_at = now
+        wanted = [str(x).strip() for x in (getattr(self.config, "bt_always", None) or [])
+                  if str(x).strip()]
+        with self._bt_link_lock:
+            for key in list(self._bt_link_seen):
+                if key not in wanted:
+                    self._bt_link_seen.pop(key, None)
+        if not wanted:
+            return
+        try:
+            from . import bluetooth as bt
+            states = bt.physical_connection_map()
+        except Exception:
+            return
+        if not states:
+            return      # 非 Windows / 没有适配器 / API 不可用：不猜，不动作
+        names = self._bt_card_names(wanted)
+        for did in wanted:
+            name = names.get(did, "")
+            try:
+                connected = bt.device_physical_state(did, name=name, map_data=states)
+            except Exception:
+                connected = None
+            if connected is None:
+                continue
+            self._bt_reconnect_observe(did, name or did, bool(connected), now)
+
+    def bt_runtime_reset(self, device_id: str = "", *, guard_s: float = 0.0) -> None:
+        """★ 2.54：面板「打开 / 重启 / 关闭」与手动连接后重置引擎侧的蓝牙运行态。
+
+        用户反馈：「手机传输蓝牙声音一顿一顿。点击重启依旧存在问题，关闭再打开问题消失」。
+        两条链路（重启 = 关旧助手后立刻重开；关闭再打开 = 中间隔着人手操作的几秒）
+        在引擎侧并不等价：
+          · 重启时 `bt_always` 一直非空，`_touch_bt_audio_beat()` 不会停掉旧的 A2DP 峰值表，
+            旧端点句柄被带进新连接；关闭时 `bt_always` 清空，下一拍 `_stop_a2dp_meter()`
+            释放旧端点，再打开时重新建一份干净的。
+          · 重启后 helper 自己 Open() 让物理连接由断变连，`_bt_reconnect_observe()` 会把它
+            当成「手机重新连回电脑」再自动重启一次（2.53 现场日志 23:10:33 实测），
+            等于刚连上就被拆掉重建；启动时自动挂常开也会踩同一个坑。
+        这里统一：停掉旧 A2DP 峰值表、清音频心跳；`guard_s>0` 表示本程序马上要自己重连，
+        在保护窗内观察到的连接只记基线、不触发自动重启；`guard_s=0` 表示真的关闭了卡片，
+        连历史观察一起清掉。
+        """
+        try:
+            self._stop_a2dp_meter()
+        except Exception:
+            pass
+        try:
+            self._bt_beat_at = 0.0
+        except Exception:
+            pass
+        did = str(device_id or "").strip()
+        if not did:
+            return
+        now = time.monotonic()
+        guard_active = bool(guard_s and float(guard_s) > 0)
+        with self._bt_link_lock:
+            if guard_active:
+                self._bt_link_guard[did] = now + float(guard_s)
+            else:
+                self._bt_link_guard.pop(did, None)
+            entry = self._bt_link_seen.get(did)
+            if entry is not None:
+                if guard_active:
+                    entry["restarting"] = True
+                    entry["attempts"] = 0
+                    entry["next_retry_at"] = 0.0
+                else:
+                    self._bt_link_seen.pop(did, None)
+
+    def _bt_reconnect_observe(self, device_id: str, shown: str, connected: bool, now: float) -> None:
+        """记录一次物理连接观察并决定是否触发自动重启（状态机与真实动作分开，便于测试）。"""
+        guard_until = float(getattr(self, "_bt_link_guard", {}).get(device_id, 0.0) or 0.0)
+        if guard_until > 0:
+            if now < guard_until:
+                # ★ 2.54：本程序自己再次挂上的连接：只更新基线，绝不自动重启。
+                with self._bt_link_lock:
+                    entry = self._bt_link_seen.get(device_id)
+                    if entry is None:
+                        self._bt_link_seen[device_id] = {
+                            "name": shown, "connected": bool(connected),
+                            "disconnected_since": 0.0 if connected else now,
+                            "restarting": False, "attempts": 0,
+                            "next_retry_at": 0.0, "last_restart_at": 0.0,
+                        }
+                    else:
+                        if shown:
+                            entry["name"] = shown
+                        entry["connected"] = bool(connected)
+                        entry["disconnected_since"] = 0.0 if connected else now
+                        entry["restarting"] = False
+                        entry["attempts"] = 0
+                        entry["next_retry_at"] = 0.0
+                return
+            with self._bt_link_lock:
+                self._bt_link_guard.pop(device_id, None)
+        action = ""
+        with self._bt_link_lock:
+            entry = self._bt_link_seen.get(device_id)
+            if entry is None:
+                # 首次观察只记基线：刚打开卡片/刚启动时手机已经连着就不该立刻重启一次
+                self._bt_link_seen[device_id] = {
+                    "name": shown, "connected": bool(connected),
+                    "disconnected_since": 0.0 if connected else now,
+                    "restarting": False, "attempts": 0,
+                    "next_retry_at": 0.0, "last_restart_at": 0.0,
+                }
+                return
+            if shown:
+                entry["name"] = shown
+            was = bool(entry.get("connected"))
+            if connected and not was:
+                away = now - float(entry.get("disconnected_since") or now)
+                entry["connected"] = True
+                entry["attempts"] = 0
+                entry["next_retry_at"] = 0.0
+                entry["disconnected_since"] = 0.0
+                if (away >= BT_RECONNECT_MIN_AWAY_S
+                        and not entry.get("restarting")
+                        and now - float(entry.get("last_restart_at") or 0.0) >= BT_RECONNECT_COOLDOWN_S):
+                    entry["restarting"] = True
+                    entry["last_restart_at"] = now
+                    action = "reconnect"
+            elif not connected and was:
+                entry["connected"] = False
+                entry["disconnected_since"] = now
+                return
+            elif not connected and not was:
+                # 还在断开期间：清掉失效的重试计划（等真的重连再说）
+                entry["next_retry_at"] = 0.0
+                entry["attempts"] = 0
+                return
+            else:
+                # 一直连着：上次自动重启失败的话，到点重试（次数有限，不无限刷）
+                attempts = int(entry.get("attempts") or 0)
+                if (not entry.get("restarting") and 0 < attempts < BT_RECONNECT_MAX_ATTEMPTS
+                        and now >= float(entry.get("next_retry_at") or 0.0)
+                        and now - float(entry.get("last_restart_at") or 0.0) >= BT_RECONNECT_RETRY_DELAY_S):
+                    entry["restarting"] = True
+                    entry["last_restart_at"] = now
+                    action = "retry"
+            shown_now = str(entry.get("name") or shown or device_id)
+        if action:
+            self.note("检测到手机蓝牙重新连回电脑（%s），自动重启对应蓝牙接收端…" % shown_now)
+            self._spawn_bt_auto_restart(device_id, shown_now, action)
+
+    def _spawn_bt_auto_restart(self, device_id: str, shown: str, action: str = "reconnect") -> None:
+        if self._zone_in_domain():
+            return
+        threading.Thread(target=self._bt_auto_restart_worker, args=(device_id, shown, action),
+                         name="audiomixing-bt-auto-restart", daemon=True).start()
+
+    def _bt_auto_restart_worker(self, device_id: str, shown: str, action: str = "reconnect") -> None:
+        """★ 自动重启的真实动作：与面板「重启」按钮完全同一条链路（always_off → always_on）。
+
+        停旧助手前后都再确认该设备仍在 config.bt_always（「打开」名单）里：
+        如果用户在自动重启期间点了「关闭」，绝不能把它重新打开。
+        """
+        from . import bluetooth as bt
+        ok = False
+        user_closed = False
+        detail = ""
+        # ★ 2.54：先停旧 A2DP 峰值表并挂保护窗，避免自己这次重启再次被当成手机重连。
+        try:
+            self.bt_runtime_reset(device_id, guard_s=BT_RESTART_GUARD_S)
+        except Exception:
+            pass
+        try:
+            stopped = dict(bt.always_off(device_id) or {})
+        except Exception as exc:
+            stopped = {"ok": False, "error": str(exc)}
+        if stopped.get("ok", False):
+            ids_now = [str(x).strip() for x in (getattr(self.config, "bt_always", None) or [])
+                       if str(x).strip()]
+            if device_id not in ids_now:
+                user_closed = True
+                detail = "已关闭"
+            else:
+                # ★ 2.54：重启要和「关闭再打开」一样等旧蓝牙链路真正释放，再挂新助手；
+                #   否则立刻重开容易沿用半断开的旧连接 → 声音一顿一顿。
+                try:
+                    bt.wait_link_released(device_id)
+                except Exception:
+                    pass
+                try:
+                    result = dict(bt.always_on(device_id) or {})
+                except Exception as exc:
+                    result = {"ok": False, "error": str(exc)}
+                ok = (bool(result.get("ok"))
+                      and not str(result.get("state") or "").startswith("always:error:"))
+                if ok:
+                    detail = str(result.get("state") or "已重新挂上")
+                else:
+                    detail = str(result.get("note") or result.get("error")
+                                 or result.get("state") or "未知原因")
+        else:
+            detail = str(stopped.get("error") or "旧蓝牙助手没有退出")
+        if ok:
+            self.note("已自动重启蓝牙「%s」：手机蓝牙重新连回电脑后旧连接对象已销毁，接收端重新挂上（%s）"
+                      % (shown, detail))
+        elif user_closed:
+            self.note("自动重启蓝牙「%s」已取消：检测到设备已被关闭，不再重新打开" % shown)
+        else:
+            self.note("检测到手机蓝牙重新连回电脑，但自动重启蓝牙「%s」没成功：%s" % (shown, detail))
+        with self._bt_link_lock:
+            entry = self._bt_link_seen.get(device_id)
+            if entry is not None:
+                entry["restarting"] = False
+                if ok:
+                    entry["attempts"] = 0
+                    entry["next_retry_at"] = 0.0
+                elif not user_closed:
+                    entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                    entry["next_retry_at"] = time.monotonic() + BT_RECONNECT_RETRY_DELAY_S
+
     def start(self, *, announce: bool=True) -> None:
         '''Bring the node up: receiver, device list, discovery, background loops.
 
         `announce=False` keeps everything off the network, which is what the tests use.
         '''
 
+        # ★ 2026-12-19：旧版声音总控「锁定默认播放」功能已整套删除；如果老配置还停在
+        #   锁住未还原状态，启动时一次性把 Windows 默认播放放回当时的原设备。
+        legacy_lock = getattr(self.config, "_legacy_restore_default", None)
+        if isinstance(legacy_lock, dict) and str(legacy_lock.get("id") or "").strip():
+            try:
+                from .audio import defaultdev
+
+                err = defaultdev.set_default_render(str(legacy_lock["id"]))
+                if not err:
+                    self.note("旧版声音总控「锁定默认播放」已停用，系统默认播放已还原为「%s」"
+                              % (legacy_lock.get("name") or legacy_lock["id"]))
+                try:
+                    delattr(self.config, "_legacy_restore_default")
+                except Exception:
+                    pass
+            except Exception:
+                pass
         self.receiver.start()
         bind_error = str(getattr(self.receiver, "broadcast_bind_error", "") or "")
         if bind_error:
@@ -1018,7 +1446,7 @@ class AudioMixingNode:
             except Exception as exc:
                 self.note('恢复上次的路由失败（已跳过）：%s' % exc)
         if announce:
-            self.beacon = BeaconService(self.registry, self.node_id, self.name, self.config.audio_port, self.config.web_port, self.source_list, self.sink_list, port=self.config.discovery_port, version=__version__, bt_provider=self._bt_names, device_id=self.device_id, instance_id=self.instance_id, broadcast_port=self.config.broadcast_port, quality=self.local_quality(), state_provider=self._beacon_send_state)
+            self.beacon = BeaconService(self.registry, self.node_id, self.name, self.config.audio_port, self.config.web_port, self.source_list, self.sink_list, port=self.config.discovery_port, version=__version__, bt_provider=self._bt_names, device_id=self.device_id, instance_id=self.instance_id, broadcast_port=self.config.broadcast_port, quality=self.local_quality(), state_provider=self._beacon_send_state, theme_provider=self._beacon_theme, phone_version=__phone_version__, update_port=self.config.web_port, zone_on=bool(getattr(self.config, 'zone_on', False)), zone_mode=str(getattr(self.config, 'zone_mode', '') or ''), zone_state=self.config.zone_state, zone_mic=self.config.zone_mic, zone_server=bool(getattr(self.config, 'zone_server', False)), zone_master=str(getattr(self.config, 'zone_master', '') or ''))
             for peer in self.config.manual_peers:
                 host = str(peer.get('host') or '')
                 if not host:
@@ -1039,6 +1467,11 @@ class AudioMixingNode:
             threading.Thread(target=self._bt_always, args=(always,),
                              name='audiomixing-bt-always', daemon=True).start()
         self.apply_routes()
+        # ★ 2026-12-19：用户配了「软件启动时」的自动化 → 等网络/设备稍稳后后台执行。
+        try:
+            self._schedule_startup_automations()
+        except Exception as exc:
+            self.note('启动自动化安排失败（已忽略）：%s' % exc)
         # ★ 2.46.5：插上 USB 自动触发（只有用户显式打开、且本机有 adb 才跑）。
         self._start_usb_bridge()
 
@@ -1051,7 +1484,8 @@ class AudioMixingNode:
         if bridge is not None and bridge.is_alive():
             bridge.set_enabled(True)
             return
-        self._usb_bridge = usb_auto.UsbAutoBridge(on_note=self.note)
+        self._usb_bridge = usb_auto.UsbAutoBridge(on_note=self.note,
+                                                  tether_enabled=self.usb_tether_enabled)
         self._usb_bridge.set_enabled(True)
         self._usb_bridge.start()
 
@@ -1067,13 +1501,6 @@ class AudioMixingNode:
     def stop(self) -> None:
         self._stop.set()
         self._stop_usb_bridge(shutdown=True)
-        # ★ Q2：正常退出时把用户原来的默认播放设备还回去；异常退出靠下次启动的
-        #   multi_lock_status()['needs_restore'] 给出还原入口。
-        try:
-            if getattr(self.config, "multi_lock_active", False):
-                self.restore_multi_default()
-        except Exception:
-            pass
         try:
             self.multi_out.stop()
         except Exception:
@@ -1084,8 +1511,9 @@ class AudioMixingNode:
         self._stop_a2dp_meter()
         self._restore_send_mute()
         self.sender.stop_all()
-        for engine in list(self.sinks.values()):
-            self._stop_sink(engine.route_id)
+        with self._apply_lock:
+            for engine in list(self.sinks.values()):
+                self._stop_sink(engine.route_id)
         if self.beacon is not None:
             self.beacon.stop()
         self.receiver.stop()
@@ -1137,9 +1565,12 @@ class AudioMixingNode:
             rid = str(key).split("|", 1)[0]
             if not rid:
                 continue
-            if rid.startswith("channel"):
-                # 广播通道由开关控制：开关关着、且零字节，才清
-                if self.config.broadcast or self.config.listen:
+            if rid.startswith(CHANNEL_ROUTE_ID):
+                # 广播/域通道由开关控制：广播、听广播、域内任一开着，这条就是在线路由。
+                # ★ 2.54.13：以前只认 broadcast/listen，私域里的 channel|<peer> 被当成
+                #   "路由不在表里"——自动音质切档重建会话后，新会话还没发出第一包就被扫掉，
+                #   接着再重建，反复断流。域激活时 channel 路由真实存在，不能清。
+                if self.config.broadcast or self.config.listen or self._zone_active():
                     continue
             elif rid in live and rid not in stale:
                 # 路由真实在线：零字节可能只是音源当前静音，不能当成死会话。
@@ -1160,7 +1591,19 @@ class AudioMixingNode:
             seen = getattr(self, "_session_first_seen", None)
             if seen is None:
                 seen = self._session_first_seen = {}
-            first_seen = seen.setdefault(key, now)
+            # ★ 2.54.13：这个"第一次见到"必须绑定**会话对象本身**。以前只用 key 记时间，
+            #   旧的零数据会话在表里留下的旧时间会被新建的同 key 会话继承，导致新会话
+            #   几秒内（甚至同一拍）就被当成"挂了很久的死会话"清掉 —— 现场日志里
+            #   「自动音质切档 → sending channel|realme → 清掉残留发送端 channel|realme」
+            #   每次切档都发生，手机端 0.5~3 秒无声。
+            seen_obj = getattr(self, "_session_seen_obj", None)
+            if seen_obj is None:
+                seen_obj = self._session_seen_obj = {}
+            sid = id(session)
+            if seen_obj.get(key) != sid or key not in seen:
+                seen_obj[key] = sid
+                seen[key] = now
+            first_seen = seen[key]
             age = now - first_seen
             started = float(getattr(session, "started_at", 0.0) or 0.0)
             if started > 0:
@@ -1169,11 +1612,36 @@ class AudioMixingNode:
                 continue
             # 会话还在，就把记录清掉，避免长期占用
             seen.pop(key, None)
+            seen_obj.pop(key, None)
             try:
                 self.sender.remove(key)
                 self.note("清掉残留发送端 %s（一直没有数据，判定为死会话）" % key)
             except Exception as exc:
                 self._note_once("清理残留发送端失败：%s" % exc)
+
+    def _zone_silent_output_endpoint(self) -> str:
+        """★ 2.54.3：域内「激活(未点出声)=本机默认不出声」→ 要静音的默认输出端点（空=不静音）。
+
+        用户口径：进入域后所有设备默认没有声音，控制哪台设备「出声」哪台才出声。
+        这里静音本机默认输出端点，让本机其它 App 的媒体声也安静下来（ProcessLoopback
+        采集的是进程混音流，端点静音不影响采集，声音照常送往域内）。
+        """
+        if self.simulate:
+            return ""
+        try:
+            if not self._zone_in_domain():
+                return ""
+            if int(getattr(self.config, "zone_state", 0) or 0) == 2:
+                return ""
+            spec = self.default_sink_spec()
+        except Exception:
+            return ""
+        if str(spec.get("backend") or "") != "wasapi":
+            return ""
+        name = str(spec.get("device") or "").strip()
+        if not name or name.lower() in ("default", "@default", "null"):
+            return ""
+        return name
 
     def _apply_send_mute(self, wanted) -> None:
         """电脑「静音送音」：送声时静音源输出端点，远端照常收。
@@ -1188,6 +1656,13 @@ class AudioMixingNode:
         except Exception:
             return
         endpoints: list[str] = []
+        # ★ 2.54.3：域内激活(未出声)默认静音本机输出（出声/离开域自动还原）。
+        try:
+            zone_ep = self._zone_silent_output_endpoint()
+        except Exception:
+            zone_ep = ""
+        if zone_ep:
+            endpoints.append(zone_ep)
         if self.config.send_muted:
             for _rid, _target, rule in (wanted or []):
                 try:
@@ -1201,6 +1676,7 @@ class AudioMixingNode:
                     endpoints.append(name)
 
         saved = dict(getattr(self.config, "send_mute_saved", {}) or {})
+        saved_before = dict(saved)
         changed = False
         for name in list(saved):
             if name in endpoints:
@@ -1214,6 +1690,22 @@ class AudioMixingNode:
             changed = True
         for name in endpoints:
             if name in saved:
+                # ★ 2.54.37：静音送音/域不出声期间，用户可能误调音量或手动取消系统静音，
+                #   声音会重新漏出来而界面仍显示静音。维护循环每次复查实际静音状态：
+                #   一旦被外部解除就立即重新静音并提示（已经被我们静音的不重复设置）。
+                if name in saved_before:
+                    try:
+                        actual_muted = wasapi_backend.get_endpoint_mute(name)
+                    except Exception:
+                        actual_muted = None
+                    if actual_muted is False:
+                        try:
+                            if wasapi_backend.set_endpoint_mute(name, True):
+                                self._note_once(
+                                    "检测到系统静音被手动取消，已重新静音本机输出「%s」"
+                                    "（当前静音送音/域不出声仍然生效；退出或切到出声时会还原）" % name)
+                        except Exception:
+                            pass
                 continue
             try:
                 was_muted = wasapi_backend.get_endpoint_mute(name)
@@ -1276,13 +1768,24 @@ class AudioMixingNode:
                 self._stop.wait(0.5)
 
     def _ping_loop(self) -> None:
+        # ★ 2026-12-18（深度找 bug）：原来把 targets 只算一次就传进
+        #   `receiver.ping_loop(lambda: targets)` —— 而 ping_loop 自身是个
+        #   "直到 receiver 停止才返回"的阻塞循环。于是第一台对端上线后，目标表
+        #   就被永远钉死：之后新上线的设备一次 PING 都收不到 → 时钟永远 sync 不上
+        #   （clock_ready=False，抖动缓冲退回按到达时间起锚、迟到统计也失效），
+        #   而已经下线的旧地址还会被一直探测。这里把"取目标"做成每轮现算。
+        def _targets() -> list[tuple[str, int, str]]:
+            out: list[tuple[str, int, str]] = []
+            try:
+                for peer in self.registry.online(include_local=True):
+                    if peer.audio_port:
+                        out.append((peer.host, peer.audio_port, peer.node_id))
+            except Exception:
+                pass
+            return out
+
         while not self._stop.is_set():
-            targets = []
-            for peer in self.registry.online(include_local=True):
-                if peer.audio_port:
-                    targets.append((peer.host, peer.audio_port, peer.node_id))
-            if targets:
-                self.receiver.ping_loop(lambda: targets, interval=1.0)
+            self.receiver.ping_loop(_targets, interval=1.0)
             self._stop.wait(0.5)
 
     def tick(self) -> None:
@@ -1321,6 +1824,100 @@ class AudioMixingNode:
                 self._refresh_route_staleness()
             except Exception as exc:
                 self._note_once('设备/路由清理出错（已忽略）：%s' % exc)
+        try:
+            self._bt_reconnect_tick()
+        except Exception as exc:
+            self._note_once('蓝牙重连自动重启检测出错（已忽略）：%s' % exc)
+        try:
+            self._zone_tick()
+        except Exception as exc:
+            self._note_once('私域维护出错（已忽略）：%s' % exc)
+        try:
+            self._environment_tick()
+        except Exception as exc:
+            self._note_once('环境自动化检测出错（已忽略）：%s' % exc)
+        try:
+            self._automation_share_tick()
+        except Exception as exc:
+            self._note_once('自动化分享重试/超时检查出错（已忽略）：%s' % exc)
+
+    def _current_wifi_ssid(self) -> str:
+        """当前连接的 WiFi 名称（Windows：netsh wlan show interfaces）；读不到返回空串。"""
+        provider = getattr(self, '_wifi_ssid_provider', None)
+        if callable(provider):
+            try:
+                return automation.normalize_ssid(provider())
+            except Exception:
+                return ''
+        if sys.platform != 'win32':
+            return ''
+        try:
+            import re as _re
+            import subprocess as _sp
+            flags = getattr(_sp, 'CREATE_NO_WINDOW', 0)
+            proc = _sp.run(['netsh', 'wlan', 'show', 'interfaces'],
+                           capture_output=True, timeout=3, creationflags=flags)
+            raw = proc.stdout or b''
+        except Exception:
+            return ''
+        text = ''
+        for enc in ('utf-8', 'mbcs', 'gbk'):
+            try:
+                text = raw.decode(enc)
+                break
+            except Exception:
+                continue
+        if not text:
+            return ''
+        for line in text.splitlines():
+            m = _re.match(r'^\s*SSID\s*:\s*(.+?)\s*$', line)
+            if m:
+                ssid = automation.normalize_ssid(m.group(1))
+                if ssid:
+                    return ssid
+        return ''
+
+    def _fire_environment_wifi(self, trigger: str, ssid: str) -> None:
+        try:
+            res = self.run_automations(trigger, wait=False, ssid=ssid)
+            if res.get('configured'):
+                self.note('环境变化：%s「%s」→ 执行 %d 条自动化'
+                          % (automation.TRIGGER_LABELS.get(trigger, trigger), ssid,
+                             int(res.get('configured') or 0)))
+        except Exception as exc:
+            self._note_once('环境自动化（WiFi「%s」）执行失败：%s' % (ssid, exc))
+
+    def _environment_tick(self) -> None:
+        """环境自动化：检测 WiFi 连接/断开变化并触发对应规则。
+
+        ★ 2.53 用户：环境自动化是「当环境发生特定变化自动化执行某些行为」，
+        例如接入 A 家 WiFi 自动加入私域 A、接入 B 家 WiFi 自动加入私域 B。
+        没有配置 WiFi 规则时完全不调 netsh，零开销。
+        """
+        rules = automation.normalize_rules(getattr(self.config, 'automations', None) or [])
+        wifi_rules = [r for r in rules if r.get('enabled')
+                      and r.get('kind') == automation.KIND_ENVIRONMENT
+                      and r.get('trigger') in (automation.TRIGGER_WIFI_CONNECTED,
+                                               automation.TRIGGER_WIFI_DISCONNECTED)]
+        if not wifi_rules:
+            self._env_wifi_last = None
+            return
+        now = time.monotonic()
+        if now - float(getattr(self, '_env_wifi_poll_at', 0.0) or 0.0) < ENV_WIFI_POLL_INTERVAL_S:
+            return
+        self._env_wifi_poll_at = now
+        ssid = self._current_wifi_ssid()
+        if self._env_wifi_last is None:
+            # 首次观察：把“当前已连着的 WiFi”当成一次连接事件，配置规则后立刻生效。
+            self._env_wifi_last = ''
+        old = str(self._env_wifi_last or '')
+        if ssid == old:
+            return
+        self._env_wifi_last = ssid
+        if old:
+            self._fire_environment_wifi(automation.TRIGGER_WIFI_DISCONNECTED, old)
+        if ssid:
+            self._fire_environment_wifi(automation.TRIGGER_WIFI_CONNECTED, ssid)
 
     def _apply_pushed_routes(self) -> None:
         """Accept route tables pushed by another node's control panel.
@@ -1341,7 +1938,11 @@ class AudioMixingNode:
         if origin == self.node_id:
             return
         # ★ 2.44.1（#6）：优先用作者自己的 epoch 判新旧；老对端没有 epoch 再用 ts。
-        epoch = int(newest.get("epoch") or 0)
+        # ★ 2026-12-18：这两个字段来自局域网 UDP，坏值不能把整拍 tick 打崩。
+        try:
+            epoch = int(newest.get("epoch") or 0)
+        except (TypeError, ValueError):
+            epoch = 0
         if epoch > 0:
             last_epoch = self._push_epochs.get(origin, 0)
             if epoch <= last_epoch:
@@ -1349,7 +1950,10 @@ class AudioMixingNode:
             self._push_epochs[origin] = epoch
         else:
             # Only newer pushes win: ignore anything older than what we already applied.
-            stamp = float(newest.get("ts") or 0)
+            try:
+                stamp = float(newest.get("ts") or 0)
+            except (TypeError, ValueError):
+                stamp = 0.0
             if stamp and stamp <= getattr(self, "_last_push_ts", 0.0):
                 return
             self._last_push_ts = stamp or time.time()
@@ -2038,7 +2642,11 @@ class AudioMixingNode:
                 return ['*']
             if isinstance(value, str):
                 return [value]
-            return [str(v) for v in value]
+            try:
+                return [str(v) for v in value]
+            except TypeError:
+                # 来自对端推送的坏形状（数字/对象）：当成单个 token，别让 tick 崩。
+                return [str(value)]
 
         def resolve(tokens: list[str]) -> list[str]:
             if not author_id:
@@ -2153,7 +2761,10 @@ class AudioMixingNode:
         广播对端没公布广播口（老版本）时返回 0 —— 绝不回落到 audio_port，
         否则两条通道又混在同一个端口上，端口隔离就失效了。
         """
-        if rule.get('kind') == 'broadcast':
+        if rule.get('kind') == 'zone_broadcast' and self._zone_mode() == 'private':
+            # ★ 2.54：私域声音只走私域专用端口（服务端协商/用户指定），不再走 47832 广播口。
+            return int(getattr(self.config, 'zone_port', 0) or 0)
+        if rule.get('kind') in ('broadcast', 'zone_broadcast'):
             return int(getattr(target, 'broadcast_port', 0) or 0)
         return int(getattr(target, 'audio_port', 0) or 0)
 
@@ -2219,21 +2830,39 @@ class AudioMixingNode:
     def usb_auto_enabled(self) -> bool:
         return bool(getattr(self.config, 'usb_auto', False))
 
+    def usb_tether_enabled(self) -> bool:
+        """是否允许自动开启 USB 网络共享（默认关：开了可能改整机默认路由 → 游戏掉线）。"""
+        return bool(getattr(self.config, 'usb_tether', False))
+
     def usb_auto_state(self) -> dict[str, Any]:
         bridge = self._usb_bridge
         return {
             'enabled': self.usb_auto_enabled(),
+            'tether': self.usb_tether_enabled(),
             'adb': str(getattr(bridge, 'adb', '') or usb_auto.find_adb()),
             'running': bool(bridge is not None and bridge.is_alive()
                             and bridge.enabled()),
             'error': str(getattr(bridge, 'last_error', '') or ''),
         }
 
+    def set_usb_tether(self, value: Any, *, persist: bool = True) -> bool:
+        """打开/关闭「允许自动开启 USB 网络共享」（默认关）。"""
+        on = usb_auto.as_bool(value)
+        self.config.usb_tether = on
+        if persist:
+            try:
+                self.config.save()
+            except OSError as exc:
+                self.note('保存 USB 网络共享开关失败（本次仍生效）：%s' % exc)
+        self.note('已允许自动开启 USB 网络共享（会改变整机上网路由）' if on
+                  else '已关闭自动开启 USB 网络共享（只启动手机 App）')
+        return on
+
     def set_usb_auto(self, value: Any, *, persist: bool = True) -> bool:
         """打开/关闭「插上 USB 自动触发」。
 
         这不是普通应用能自己开 USB 共享：必须手机已开 USB 调试、电脑端有 adb。
-        命令是固定的（启动 App + 尝试 rndis），不执行任何用户输入。
+        命令是固定的（启动 App；只有另开了 usb_tether 才尝试 rndis），不执行任何用户输入。
         """
         on = usb_auto.as_bool(value)
         self.config.usb_auto = on
@@ -2318,7 +2947,7 @@ class AudioMixingNode:
         }
 
     def _auto_quality_tick(self) -> None:
-        """自动档的节拍：每 5 秒看一次；升档要连续 3 次、降档连续 2 次，切档冷却 30 秒。"""
+        """自动档的节拍：每 2 秒看一次；升/降档都连续 2 次命中，切档冷却 10 秒。"""
         if not bool(getattr(self.config, 'quality_auto', True)):
             return
         now = time.monotonic()
@@ -2329,6 +2958,25 @@ class AudioMixingNode:
         self._auto_signals = signals
         candidate, reason = quality.auto_choice(signals)
         current = quality.normalize(getattr(self, '_auto_quality', quality.DEFAULT))
+        # ★ 2.54.13：高音质有"加深缓冲"职责，带滞回，避免 均衡↔高音质 来回抖。
+        #   现场日志：接收迟到/欠载 1.3% → 升到高音质；缓冲加深后降到 0.2~1.0% 之间，
+        #   又被判"还不够稳"降回均衡；于是每 10~20 秒来回切一次。现在只要接收还有
+        #   轻微卡顿（> AUTO_CLEAN）且 CPU/对端丢包都没告警，就继续留在高音质。
+        if current == 'high' and candidate == 'balanced':
+            try:
+                in_bad = max(float(signals.get('in_late_pct') or 0.0),
+                             float(signals.get('in_underrun_pct') or 0.0))
+                out_loss = float(signals.get('out_loss_pct') or 0.0)
+                cpu = signals.get('cpu_load')
+                cpu_ok = cpu is None or float(cpu) <= quality.AUTO_CPU_IN_BAD_MAX
+            except (TypeError, ValueError):
+                in_bad, out_loss, cpu_ok = 0.0, 99.0, False
+            if cpu_ok and out_loss <= quality.AUTO_CLEAN and in_bad > quality.AUTO_CLEAN:
+                self._auto_candidate = ''
+                self._auto_candidate_hits = 0
+                self._auto_reason = ('高音质缓冲仍在吸收轻微卡顿（接收 %.1f%%），保持'
+                                     % in_bad)
+                return
         if candidate == current:
             self._auto_candidate = ''
             self._auto_candidate_hits = 0
@@ -2339,8 +2987,8 @@ class AudioMixingNode:
         else:
             self._auto_candidate = candidate
             self._auto_candidate_hits = 1
-        # 升档更保守（15 秒确认），降档 10 秒确认；再叠加 30 秒冷却，避免来回抖。
-        need = 2 if quality.rank(candidate) < quality.rank(current) else 3
+        # ★ 2.52.18：升/降都连续 2 次命中（约 4 秒）就切，配合 10 秒冷却。
+        need = 2
         if self._auto_candidate_hits < need:
             return
         if now - self._auto_last_switch < AUTO_QUALITY_SWITCH_COOLDOWN_S:
@@ -2461,13 +3109,14 @@ class AudioMixingNode:
         ones, so a multi-target route played on a single speaker.
         '''
 
-        listen_only = bool(self.config.listen) and not bool(self.config.broadcast)
+        listen_only = (bool(self.config.listen) and not bool(self.config.broadcast)
+                       and not self._zone_active())
         # ★ 2.42.3：对端上下线会改变协商结果（取较低档），每轮对齐一次接收端。
         self._sync_quality()
         out = []
         self._senders_blocked = {}
         for rule in self.effective_routes():
-            if rule.get('kind') == 'listen':
+            if rule.get('kind') in ('listen', 'zone_listen'):
                 continue
             if listen_only and rule.get('kind') == 'broadcast':
                 continue
@@ -2481,6 +3130,13 @@ class AudioMixingNode:
             for target in sorted(self._matching_nodes(rule['to']),
                                  key=lambda p: (1 if p.manual else 0, str(p.node_id))):
                 if target.node_id == self.node_id:
+                    continue
+                if rule.get('kind') == 'zone_broadcast' and not self._zone_target_is_member(target):
+                    continue  # 私域声音只发给同一私域成员，绝不泄漏给局域网其它设备
+                # ★ 2.75（用户第 2 条）：开启域/私域的设备不支持点对点与广播（在本机对端列表不可见）；
+                #   只有域自己的 zone_broadcast 规则可以发给域成员。
+                if rule.get('kind') not in ('zone_broadcast', 'zone_listen') \
+                        and self._zone_peer_declares_zone(target):
                     continue
                 port = self._send_target_port(rule, target)
                 if not port:
@@ -2522,7 +3178,11 @@ class AudioMixingNode:
         for rule in self.effective_routes():
             if not any(is_self_token(t, self.node_id, self.name) for t in rule["to"]) and "*" not in rule["to"]:
                 continue
-            peers = [p for p in self._matching_nodes(rule["from"]) if p.node_id != self.node_id]
+            # ★ 2.75（用户第 2 条）：开启域/私域的设备不参与点对点路由；只有同一域规则由域通道接管。
+            peers = [p for p in self._matching_nodes(rule["from"])
+                     if p.node_id != self.node_id
+                     and (rule.get("kind") in ("zone_listen", "zone_broadcast")
+                          or not self._zone_peer_declares_zone(p))]
             # ★ 2026-10-16 用户真机反馈第 6 条：「广播模式下。电脑开只听没有声音。」
             #   根因就在这里：这条规则原来是"一个在线的发送方都没有 → 干脆不建播放端"。
             #   频道（from:["*"]）是**广播式**的：收听方根本不需要先认识广播方 ——
@@ -2615,6 +3275,31 @@ class AudioMixingNode:
         the same sound device is captured and played, which is the operator's call.
         """
         out: list[dict[str, Any]] = []
+        # ★ 2026-12-20「私域」：同时收听 + 发声（全双工会议）。
+        #   复用频道广播的 47832 端口与收发链路，但和电台「收听/广播」互斥开关解耦：
+        #   私域激活时只生成私域的两条规则；退出私域后恢复原来的电台规则。
+        if self._zone_active():
+            # ★ 2.54.1：本机播放增益 × 频道增益；激活（戴耳机）却没检测到耳机时静音，
+            #   必须点「出声」才用扬声器外放（或接上耳机自动恢复播放）。
+            try:
+                local_gain = float(getattr(self.config, "zone_local_gain", 1.0))
+            except (TypeError, ValueError):
+                local_gain = 1.0
+            local_gain = max(0.0, min(2.0, local_gain))
+            out.append({
+                "id": CHANNEL_ROUTE_ID, "from": ["*"], "to": [self.node_id],
+                "gain": float(self.config.channel_gain) * local_gain,
+                "mute": bool(self._zone_listen_muted()),
+                "codec": self.config.codec, "source_device": "", "sink_device": "",
+                "label": "域收听", "origin": self.node_id, "kind": "zone_listen",
+            })
+            out.append({
+                "id": CHANNEL_ROUTE_ID, "from": [self.node_id], "to": ["*"],
+                "gain": 1.0, "mute": False,
+                "codec": self.config.codec, "source_device": "", "sink_device": "",
+                "label": "私域发声", "origin": self.node_id, "kind": "zone_broadcast",
+            })
+            return out
         if self.config.listen:
             out.append({
                 "id": CHANNEL_ROUTE_ID, "from": ["*"], "to": [self.node_id],
@@ -2634,6 +3319,1687 @@ class AudioMixingNode:
             })
         return out
 
+    def _zone_is_server(self) -> bool:
+        return bool(getattr(self.config, "zone_server", False))
+
+    def _zone_on(self) -> bool:
+        return bool(getattr(self.config, "zone_on", False))
+
+    def _zone_mode(self) -> str:
+        """本机域模式：""=域关闭；"public"=公域；"private"=私域（服务端或成员）。"""
+        if not self._zone_on():
+            return ""
+        if self._zone_is_server() or str(getattr(self.config, "zone_master", "") or "").strip():
+            return "private"
+        return "public"
+
+    def _zone_joined(self) -> bool:
+        """本机是私域成员（非服务端）。公域成员不算 joined。"""
+        return (self._zone_on() and not self._zone_is_server()
+                and bool(str(getattr(self.config, "zone_master", "") or "").strip())
+                and self._zone_active())
+
+    def _zone_in_domain(self) -> bool:
+        """本机是否打开了域（公域或私域）。关闭 = 对局域网完全隐身。"""
+        return self._zone_on() and self._zone_active()
+
+    def _zone_active(self) -> bool:
+        if int(getattr(self.config, "zone_state", 0) or 0) <= 0:
+            return False
+        return self._zone_on()
+
+    @staticmethod
+    def _zone_peer_enabled(peer: Any) -> bool:
+        """对端是否打开了域。老版本/没打开 = 就像这个模式从来不存在。"""
+        if peer is None:
+            return False
+        if not bool(getattr(peer, "zone_on", False)):
+            return False
+        try:
+            state = int(getattr(peer, "zone_state", 0) or 0)
+        except (TypeError, ValueError):
+            state = 0
+        return state > 0
+
+    @classmethod
+    def _zone_peer_mode(cls, peer: Any) -> str:
+        """对端的域模式：""（未开域/状态不完整）/ "public" / "private"。"""
+        if not cls._zone_peer_enabled(peer):
+            return ""
+        mode = str(getattr(peer, "zone_mode", "") or "").strip().lower()
+        if mode in ("public", "private"):
+            return mode
+        server = bool(getattr(peer, "zone_server", False))
+        master = str(getattr(peer, "zone_master", "") or "").strip()
+        return "private" if (server or master) else ""
+
+    @classmethod
+    def _zone_peer_declares_zone(cls, peer: Any) -> bool:
+        """对端是否打开了域（公域或私域）。未打开的设备不进任何域、不被标记。"""
+        return cls._zone_peer_enabled(peer)
+
+    @classmethod
+    def _zone_row_mode(cls, row: dict[str, Any]) -> str:
+        if not row or not row.get("zone_on") or int(row.get("zone_state") or 0) <= 0:
+            return ""
+        mode = str(row.get("zone_mode") or "").strip().lower()
+        if mode in ("public", "private"):
+            return mode
+        return "private" if (row.get("zone_server") or row.get("zone_master")) else ""
+
+    def _zone_headphones_connected(self) -> bool:
+        """★ 2.54.1：本机默认输出是不是耳机/耳麦（决定「激活（戴耳机）」要不要播放）。
+
+        用户反馈：没有点「出声」却直接收到并播放了声音 ——
+        激活（默认）本意是戴耳机的设备全双工收听；电脑默认输出是扬声器时原来照样外放。
+        现在：激活且没检测到耳机 → 静音不播放（点「出声」才用扬声器外放；接耳机后自动恢复）。
+        """
+        override = getattr(self, "_zone_headphone_provider", None)
+        if callable(override):
+            try:
+                return bool(override())
+            except Exception:
+                return False
+        if self.simulate:
+            return False
+        name = ""
+        try:
+            spec = self.default_sink_spec()
+            name = str(spec.get("device") or "").strip()
+        except Exception:
+            name = ""
+        if not name or name.lower() in ("@default", "default", "null"):
+            try:
+                name = str(self._default_render_name() or "").strip()
+            except Exception:
+                name = ""
+        keywords = ("耳机", "耳麦", "耳塞", "headphone", "headset", "earphone",
+                    "earbud", "airpods", "buds", "in-ear")
+        devices: list[Any] = []
+        try:
+            devices = list(getattr(self, "devices", []) or [])
+        except Exception:
+            devices = []
+        matched = None
+        for item in devices:
+            try:
+                if str(getattr(item, "kind", "")) != "sink":
+                    continue
+                iname = str(getattr(item, "name", "") or "")
+                if not iname:
+                    continue
+                if name and iname == name:
+                    matched = item
+                    break
+                if not name and bool(getattr(item, "is_default", False)):
+                    matched = item
+                    break
+            except Exception:
+                continue
+        if matched is not None:
+            extra = getattr(matched, "extra", None) or {}
+            try:
+                ff = int(extra.get("form_factor", -1))
+            except Exception:
+                ff = -1
+            if ff in (3, 5):
+                return True
+            if ff == 1:
+                return False
+            iname = str(getattr(matched, "name", "") or "").lower()
+            return any(k in iname for k in keywords)
+        return any(k in name.lower() for k in keywords)
+
+    def _zone_listen_muted(self) -> bool:
+        """★ 2.54.1/2.54.2：只有点过「出声」(state=2) 本机才播放域声音。
+
+        用户口径：「依据设定应该是手机出声，电脑不出声」——激活（没点出声）只加入域
+        （收发本机媒体声），本机一律不播放；即使默认输出恰好是已连接的耳机也不放行，
+        避免手机已「出声」时电脑又把同一路声音播出来。
+        """
+        if not self._zone_active():
+            return False
+        # ★ 2.76：如果「声音总控」已经把域接收作为音源接到具体输出设备，
+        #   本机默认域播放端静音（由 MultiOut 按矩阵送到指定设备），避免两路叠音。
+        if self._multi_zone_source_configured():
+            return True
+        return int(getattr(self.config, "zone_state", 0) or 0) != 2
+
+    def _zone_pending_volume(self, node_id: str) -> float | None:
+        """★ 2.54.3：刚发给对端的音量（等对端信标 zone_vol 确认；8 秒后过期）。"""
+        key = str(node_id or "")
+        if not key:
+            return None
+        item = self._zone_vol_pending.get(key)
+        if not item:
+            return None
+        val, until = item
+        if time.monotonic() > until:
+            self._zone_vol_pending.pop(key, None)
+            return None
+        return float(val)
+
+    def _zone_peer_volume_from_row(self, row: dict[str, Any]) -> float:
+        """★ 2.54.3：一台设备的「域音量」—— 新对端以它信标里的 zone_vol 为准（全域网内同一个值）；
+        老对端没发 zone_vol 时退回本地缓存（兼容旧行为）。"""
+        node_id = str(row.get("node_id") or "")
+        pend = self._zone_pending_volume(node_id)
+        try:
+            adv = float(row.get("zone_vol", 1.0))
+        except Exception:
+            adv = 1.0
+        if pend is not None:
+            if abs(adv - pend) < 0.01:
+                self._zone_vol_pending.pop(node_id, None)
+                return round(max(0.0, min(2.0, pend)), 3)
+            return round(max(0.0, min(2.0, pend)), 3)
+        if bool(row.get("zone_vol_known")):
+            return round(max(0.0, min(2.0, adv)), 3)
+        vols = getattr(self.config, "zone_volumes", None) or {}
+        try:
+            cached = float(vols.get(node_id, 1.0)) if isinstance(vols, dict) else 1.0
+        except Exception:
+            cached = 1.0
+        return round(max(0.0, min(2.0, cached)), 3)
+
+    def _zone_volume_for_owner(self, owner: str) -> float:
+        """★ 2.54.3：按流来源（node_id / IP / host:port）查该设备的「域音量」（同步值），默认 1.0。"""
+        key = str(owner or "").strip()
+        if not key:
+            return 1.0
+        rows = self._zone_peer_rows()
+        row = self._zone_find_row(rows, key)
+        if row is None:
+            host = key.split(":", 1)[0] if ":" in key else key
+            row = self._zone_find_row(rows, host)
+        if row is not None:
+            return self._zone_peer_volume_from_row(row)
+        # 对端不在发现列表（刚离线 / 单元测试）：退回本地缓存
+        vols = getattr(self.config, "zone_volumes", None) or {}
+        if isinstance(vols, dict):
+            host = key.split(":", 1)[0] if key.count(".") == 3 and ":" in key else key
+            for cand in (key, host):
+                try:
+                    if cand in vols:
+                        return round(max(0.0, min(2.0, float(vols[cand]))), 3)
+                except Exception:
+                    pass
+        return 1.0
+
+    def _zone_stream_output_gain(self, owner: str) -> float:
+        if not self._zone_active():
+            return 1.0
+        try:
+            return max(0.0, min(2.0, float(self._zone_volume_for_owner(owner))))
+        except Exception:
+            return 1.0
+
+    def _zone_row_volume(self, row: dict[str, Any]) -> float:
+        return self._zone_peer_volume_from_row(row)
+
+    def zone_set_volume(self, target: Any = "self", value: Any = 1.0, *, persist: bool = True) -> dict[str, Any]:
+        """★ 2.54.3：调节域卡片音量（全域网内同步）。
+        target=self/空/本机 node_id = 本机域音量；否则=那台设备的域音量（发控制消息让它本机改，所有设备同步）。"""
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("音量必须是 0~2 的数字（100% = 1）")
+        if v != v or v < 0.0:
+            raise ValueError("音量不能小于 0%")
+        v = round(min(2.0, v), 3)
+        raw = str(target or "").strip()
+        if raw in ("", "self", "local", self.node_id):
+            local = getattr(self, "config", None)
+            setattr(local, "zone_local_gain", v)
+            self._zone_commit(persist=persist,
+                              note_text="域：本机音量 %d%%" % int(round(v * 100)))
+            return self.zone_status()
+        rows = self._zone_peer_rows()
+        row = self._zone_find_row(rows, raw)
+        key = str(row["node_id"]) if row else raw
+        vols = dict(getattr(self.config, "zone_volumes", {}) or {})
+        if abs(v - 1.0) < 0.005:
+            vols.pop(key, None)
+        else:
+            vols[key] = v
+        self.config.zone_volumes = vols
+        self._zone_vol_pending[key] = (v, time.monotonic() + 8.0)
+        sent = False
+        if row is not None and row.get("online"):
+            sent = self._zone_send({"t": "zone_vol", "req": self._zone_next_req("vol"), "vol": v},
+                                   row["node_id"], row["host"], row.get("audio_port", 0))
+        label = (row or {}).get("name") or key
+        note_txt = "域：「%s」音量 %d%%%s" % (
+            label, int(round(v * 100)), "" if (sent or row is None) else "（对方不在线，等上线后生效）")
+        self._zone_commit(persist=persist, note_text=note_txt)
+        return self.zone_status()
+
+    def _zone_target_is_member(self, peer: Any) -> bool:
+        """对端是不是「本机当前域」的声音互通对象。
+
+        公域 = 所有打开域且处于公域的设备；私域 = 同一私域的服务端/成员。
+        """
+        if peer is None:
+            return False
+        mode = self._zone_mode()
+        pmode = self._zone_peer_mode(peer)
+        if mode == "public":
+            return pmode == "public"
+        if mode != "private":
+            return False
+        try:
+            pstate = int(getattr(peer, "zone_state", 0) or 0)
+        except (TypeError, ValueError):
+            pstate = 0
+        if self._zone_is_server():
+            return (pmode == "private"
+                    and str(getattr(peer, "zone_master", "") or "") == self.node_id
+                    and pstate > 0)
+        master = str(getattr(self.config, "zone_master", "") or "").strip()
+        if not master:
+            return False
+        if str(getattr(peer, "node_id", "") or "") == master:
+            return pmode == "private" and bool(getattr(peer, "zone_server", False))
+        return (pmode == "private"
+                and str(getattr(peer, "zone_master", "") or "") == master
+                and pstate > 0)
+
+    def _zone_disconnect_bluetooth(self) -> None:
+        """私域开启时断开所有蓝牙连接并暂停蓝牙自动重连。
+
+        用户反馈：「私域打开，蓝牙没有断开。」——蓝牙（尤其是「手机媒体音频」A2DP 接收端）
+        和私域都走本机音频链路，同时开着会抢输出/回采；私域模式只保留局域网私域链路。
+        与点对点/广播同一口径：进入私域即关闭，退出后保持关闭（需手动重新打开）。
+        """
+        had_always = list(getattr(self.config, "bt_always", None) or [])
+        if had_always:
+            self.config.bt_always = []
+        if self.simulate:
+            return
+        closed = 0
+        try:
+            from . import bluetooth as bt
+            res = bt.disconnect_all() or {}
+            closed = int(res.get("count") or 0)
+            try:
+                bt.invalidate_cache()
+            except Exception:
+                pass
+        except Exception as exc:
+            self._note_once("私域开启时断开蓝牙失败（已忽略）：%s" % exc)
+        try:
+            with self._bt_link_lock:
+                self._bt_link_seen.clear()
+            self._bt_link_poll_at = time.monotonic()
+        except Exception:
+            pass
+        if closed:
+            self.note("域开启：已断开 %d 个蓝牙连接（关闭域后保持关闭，需手动重新打开）" % closed)
+        elif had_always:
+            self.note("域开启：已关闭蓝牙常开接收端（关闭域后保持关闭，需手动重新打开）")
+
+    def _zone_disable_point_to_point_and_broadcast(self) -> None:
+        """进入私域时真正关闭点对点与广播（不是临时屏蔽，退出私域后也保持关闭）。
+
+        用户口径：「私域开启后点对点和广播都是关闭。只要设备进入私域点对点和广播都会被关闭。」
+        同时按用户反馈「私域打开，蓝牙没有断开」断开蓝牙接收端并清空常开名单。
+        """
+        self.config.broadcast = False
+        self.config.listen = False
+        self.config.local = False
+        try:
+            self._zone_disconnect_bluetooth()
+        except Exception:
+            pass
+        ids = [str(r.get("id") or "") for r in (self.routes or []) if str(r.get("id") or "")]
+        try:
+            if ids:
+                self.set_routes([], persist=False, drop=ids)
+            else:
+                with self._routes_lock:
+                    self.routes = []
+                    self.config.routes = []
+        except Exception:
+            with self._routes_lock:
+                self.routes = []
+                self.config.routes = []
+
+    @staticmethod
+    def _zone_process_loopback_spec() -> dict[str, Any] | None:
+        """私域采集源：按进程回环「排除本进程树」——其它 App 的媒体声照常送，
+        本机自己播放的私域混合声不会被再采回去（消除数字回环/机器人音）。"""
+        try:
+            from .audio.backends import wasapi_com as _wc
+            ok, _reason = _wc.process_loopback_available()
+        except Exception:
+            ok = False
+        if not ok:
+            return None
+        return {
+            "backend": "wasapi", "kind": "zone-exclude", "exclude_self": True,
+            "device": ZONE_EXCLUDE_SELECTOR, "loopback": False,
+            "name": "系统媒体声（不含本机私域回放）",
+        }
+
+    def _zone_sync_beacon(self) -> None:
+        beacon = self.beacon
+        if beacon is None:
+            return
+        try:
+            beacon.zone_on = self._zone_on()
+            beacon.zone_mode = self._zone_mode()
+            beacon.zone_state = max(0, min(2, int(getattr(self.config, "zone_state", 0) or 0)))
+            beacon.zone_mic = bool(getattr(self.config, "zone_mic", False))
+            beacon.zone_server = self._zone_is_server()
+            beacon.zone_master = str(getattr(self.config, "zone_master", "") or "")
+            # ★ 2.54.3：本机域音量随信标公布（所有域内设备显示/应用同一个值）。
+            try:
+                bez = float(getattr(self.config, "zone_local_gain", 1.0) or 0.0)
+            except (TypeError, ValueError):
+                bez = 1.0
+            beacon.zone_vol = round(max(0.0, min(2.0, bez)), 3)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _zone_match_entries(entries: Any, keys: list[str]) -> bool | None:
+        """名单为空返回 None（不限制）；非空返回是否命中。"""
+        norm = {str(x or "").strip().lower() for x in (entries or []) if str(x or "").strip()}
+        if not norm:
+            return None
+        for key in keys:
+            if str(key or "").strip().lower() in norm:
+                return True
+        return False
+
+    @staticmethod
+    def _zone_row_keys(row: dict[str, Any]) -> list[str]:
+        keys: list[str] = []
+        for name in ("node_id", "device_id", "instance_id", "host", "name"):
+            value = str(row.get(name) or "").strip()
+            if value and value not in keys:
+                keys.append(value)
+        for alias in row.get("alias_ids") or []:
+            value = str(alias or "").strip()
+            if value and value not in keys:
+                keys.append(value)
+        return keys
+
+    @staticmethod
+    def _zone_clean_list(value: Any) -> list[str]:
+        out: list[str] = []
+        if not isinstance(value, list):
+            return out
+        for item in value:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out
+
+    def _zone_next_req(self, _prefix: str = "") -> int:
+        # 用毫秒时间戳当请求号：重启后也不会和上一轮的请求撞号。
+        self._zone_req_seq = max(int(self._zone_req_seq or 0) + 1,
+                                 int(time.time() * 1000) % 2000000000)
+        return int(self._zone_req_seq)
+
+    def _zone_peer_rows(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        try:
+            snapshot = list(self.registry.snapshot() or [])
+        except Exception:
+            snapshot = []
+        whitelist = getattr(self.config, "zone_whitelist", [])
+        trusted = getattr(self.config, "zone_trusted", [])
+        for peer in snapshot:
+            if bool(peer.get("local")):
+                continue
+            row = {
+                "node_id": str(peer.get("node_id") or ""),
+                "name": str(peer.get("name") or peer.get("node_id") or ""),
+                "host": str(peer.get("host") or ""),
+                "platform": str(peer.get("platform") or ""),
+                "online": bool(peer.get("online")),
+                "zone_on": bool(peer.get("zone_on")),
+                "zone_mode": str(peer.get("zone_mode") or ""),
+                "zone_state": max(0, min(2, int(peer.get("zone_state") or 0))),
+                "zone_mic": bool(peer.get("zone_mic")),
+                "zone_server": bool(peer.get("zone_server")),
+                "zone_master": str(peer.get("zone_master") or ""),
+                "zone_vol": max(0.0, min(2.0, float(peer.get("zone_vol", 1.0) or 0.0))),
+                "zone_vol_known": bool(peer.get("zone_vol_known")),
+                "device_id": str(peer.get("device_id") or ""),
+                "instance_id": str(peer.get("instance_id") or ""),
+                "alias_ids": list(peer.get("alias_ids") or []),
+                "audio_port": int(peer.get("audio_port") or 0),
+            }
+            keys = self._zone_row_keys(row)
+            wl = self._zone_match_entries(whitelist, keys)
+            tr = self._zone_match_entries(trusted, keys)
+            row["in_whitelist"] = (wl is True)
+            row["whitelist_ok"] = (wl is not False)
+            row["in_trusted"] = (tr is True)
+            row["trusted_ok"] = (tr is not False)
+            rows.append(row)
+        rows.sort(key=lambda r: (0 if r["online"] else 1, str(r["name"])))
+        return rows
+
+    @staticmethod
+    def _zone_find_row(rows: list[dict[str, Any]], target: str) -> dict[str, Any] | None:
+        text = str(target or "").strip().lower()
+        if not text:
+            return None
+        for row in rows:
+            for key in (row.get("node_id"), row.get("host"), row.get("name"), row.get("device_id")):
+                if str(key or "").strip().lower() == text:
+                    return row
+        return None
+
+    @staticmethod
+    def _zone_row_matches_targets(row: dict[str, Any], *targets: Any) -> bool:
+        wanted = {str(t or "").strip().lower() for t in targets if str(t or "").strip()}
+        if not wanted:
+            return False
+        keys = {str(row.get(k) or "").strip().lower()
+                for k in ("node_id", "host", "name", "device_id")}
+        return bool(keys & wanted)
+
+    def _zone_control_keys(self, node_id: str, name: str, host: str) -> list[str]:
+        keys = [str(x or "").strip() for x in (node_id, name, host) if str(x or "").strip()]
+        rows = self._zone_peer_rows()
+        row = self._zone_find_row(rows, node_id) or (self._zone_find_row(rows, host) if host else None)
+        if row is not None:
+            for key in self._zone_row_keys(row):
+                if key not in keys:
+                    keys.append(key)
+        return keys
+
+    def _zone_send(self, body: dict[str, Any], node_id: str = "", host: str = "",
+                   audio_port: int = 0) -> bool:
+        """发一条私域控制消息（走发现层控制通路，和统计包同一套新旧兼容）。"""
+        target = None
+        try:
+            if node_id:
+                target = self.registry.get(node_id)
+            if target is None and host:
+                target = self.registry.resolve(host)
+        except Exception:
+            target = None
+        if target is not None:
+            node_id = str(getattr(target, "node_id", "") or node_id)
+            host = str(getattr(target, "host", "") or host)
+            audio_port = int(getattr(target, "audio_port", 0) or audio_port)
+        if not host:
+            return False
+        payload = dict(body)
+        payload.setdefault("from", self.node_id)
+        payload.setdefault("from_name", self.name)
+        try:
+            self._send_ctl(payload, node_id, host, audio_port or proto.PORT_AUDIO)
+            return True
+        except Exception as exc:
+            self._note_once("私域控制消息发送失败（已忽略）：%s" % exc)
+            return False
+
+    def _zone_loopback_selector(self) -> str:
+        """私域默认送出的「设备媒体声」：系统默认输出设备的回环采集。"""
+        name = self._default_loopback_name() or self._best_loopback_selector()
+        return str(name or "").strip()
+
+    def _zone_mic_selector(self) -> str:
+        """可选的麦克风采集设备（默认麦克风优先，否则第一块非回环输入）。"""
+        try:
+            devices = list(self.devices or [])
+        except Exception:
+            devices = []
+        fallback = ""
+        for d in devices:
+            if getattr(d, "kind", "") != audio_base.KIND_SOURCE:
+                continue
+            if (getattr(d, "kind_detail", "") or "") == "loopback":
+                continue
+            name = str(getattr(d, "name", "") or "").strip()
+            if not name:
+                continue
+            if bool(getattr(d, "is_default", False)):
+                return name
+            if not fallback:
+                fallback = name
+        return fallback
+
+    def _zone_source_spec(self) -> dict[str, Any]:
+        """私域发声音源：默认系统媒体声（回环）；状态 1 且勾了麦克风时混入麦克风。
+
+        状态 2「出声」会自动忽略麦克风（防回声/啸叫），只送设备媒体声。
+        ★ 2.52.47：优先用「按进程回环·排除本进程树」——本机播放的私域混合声不再被
+        采回去发给对端（否则两端互送对方声音形成数字回环，听感像机器人/赛博坦语）。
+        系统不支持按进程回环时才退回普通默认输出回环。
+        """
+        # ★ 2.76：如果「声音总控」配置了虚拟输出 `@zone`，域发送端直接读它混好的音频
+        #   （音源由矩阵里接到「域」列的那些采音设备决定），不再固定采默认桌面混音。
+        if self._multi_zone_output_entry() is not None:
+            return {"backend": "zone_bus", "device": "@zone", "name": "域发声"}
+        if self.simulate:
+            return self.default_source_spec()
+        spec = self._zone_process_loopback_spec()
+        loop = ""
+        if spec is None:
+            loop = self._zone_loopback_selector()
+            if not loop:
+                return self.default_source_spec()
+            try:
+                spec = dict(self._single_source_spec(loop))
+            except Exception:
+                return self.default_source_spec()
+        want_mic = (bool(getattr(self.config, "zone_mic", False))
+                    and int(getattr(self.config, "zone_state", 0) or 0) == 1)
+        if want_mic:
+            mic = self._zone_mic_selector()
+            if mic:
+                merged = dict(spec)
+                first = ZONE_EXCLUDE_SELECTOR if spec.get("exclude_self") else loop
+                merged["sources"] = [first, mic]
+                merged["device"] = first
+                return merged
+        return spec
+
+    def _zone_commit(self, *, note_text: str = "", persist: bool = True) -> None:
+        self._zone_sync_beacon()
+        self._zone_sync_port()
+        if persist:
+            try:
+                self.save_config()
+            except Exception:
+                pass
+        try:
+            self.apply_routes()
+        except Exception as exc:
+            self.note("私域应用路由失败：%s" % exc)
+        if note_text:
+            self.note(note_text)
+
+    def _zone_sync_port(self) -> None:
+        """★ 2.54：把私域专用端口同步到接收端：私域=绑定该端口；公域/关闭=关闭该端口。"""
+        want = int(getattr(self.config, "zone_port", 0) or 0) if self._zone_mode() == "private" else 0
+        if self.simulate:
+            return
+        recv = getattr(self, "receiver", None)
+        if recv is None or not hasattr(recv, "set_zone_port"):
+            return
+        try:
+            if int(getattr(recv, "zone_port", -1) or 0) == want and (
+                    want == 0 or getattr(recv, "_zone_sock", None) is not None):
+                self._zone_port_error = ""
+                return
+        except Exception:
+            pass
+        try:
+            res = recv.set_zone_port(want)
+        except Exception as exc:
+            res = {"ok": False, "port": 0, "error": str(exc)}
+        if not res.get("ok"):
+            self._zone_port_error = str(res.get("error") or "私域端口绑定失败")
+            try:
+                self.note(self._zone_port_error)
+            except Exception:
+                pass
+        else:
+            self._zone_port_error = ""
+
+    def _zone_pick_port(self, preferred: int = 0) -> int:
+        """★ 2.54：为私域挑一个空闲 UDP 端口：用户指定优先，否则每次随机高位端口。"""
+        import random
+        import socket as _socket
+        try:
+            pref = int(preferred or 0)
+        except (TypeError, ValueError):
+            pref = 0
+        reserved = {int(getattr(self.config, "audio_port", 0) or 0),
+                    int(getattr(self.config, "broadcast_port", 0) or 0),
+                    int(getattr(self.config, "discovery_port", 0) or 0)}
+        if pref and not (1024 <= pref <= 65534):
+            raise ValueError("私域端口必须在 1024-65534 之间")
+        rng = random.SystemRandom()
+        candidates: list[int] = [pref] if pref else []
+        if not pref:
+            for _ in range(32):
+                p = rng.randint(49152, 65534)
+                if p not in reserved and p not in candidates:
+                    candidates.append(p)
+        for port in candidates:
+            if port in reserved:
+                if pref:
+                    raise ValueError("私域端口 %d 和本机点对点/广播/发现端口冲突，请换一个" % port)
+                continue
+            if self.simulate:
+                return int(port)
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            try:
+                s.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+                s.bind(("0.0.0.0", int(port)))
+            except OSError:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+                if pref:
+                    raise ValueError("私域端口 %d 已被占用，请换一个端口" % port)
+                continue
+            try:
+                s.close()
+            except Exception:
+                pass
+            return int(port)
+        raise ValueError("没有找到可用的私域端口，请手动指定一个（1024-65534）")
+
+    def _zone_notify_port(self) -> None:
+        """服务端把当前私域专用端口私下发给每个在线成员，让它们切换端口。"""
+        if not self._zone_is_server() or self._zone_mode() != "private":
+            return
+        port = int(getattr(self.config, "zone_port", 0) or 0)
+        if port <= 0:
+            return
+        for r in self._zone_peer_rows():
+            if (r["online"] and r["zone_on"] and r["zone_master"] == self.node_id
+                    and self._zone_row_mode(r) == "private" and int(r["zone_state"] or 0) > 0):
+                self._zone_send({"t": "zone_port", "port": port}, r["node_id"],
+                                r["host"], r["audio_port"])
+
+    def _zone_set_private_port(self, port: int) -> None:
+        """★ 2.54：私域成员收到服务端协商的端口后，把本机接收/发送端口统一切过去。"""
+        try:
+            p = int(port or 0)
+        except (TypeError, ValueError):
+            p = 0
+        if not (1024 <= p <= 65534):
+            return
+        if p == int(getattr(self.config, "zone_port", 0) or 0):
+            return
+        if not self.simulate and hasattr(self.receiver, "set_zone_port"):
+            try:
+                res = self.receiver.set_zone_port(p)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            if not res.get("ok"):
+                self._zone_port_error = str(res.get("error") or ("私域端口 %d 绑定失败" % p))
+                self.note(self._zone_port_error)
+                return
+        self.config.zone_port = p
+        self._zone_port_error = ""
+        self._zone_commit(note_text="私域端口已切换为 %d（由服务端协商）" % p)
+
+    def zone_set_on(self, on: bool, *, persist: bool = True,
+                    state: Any = None) -> dict[str, Any]:
+        """★ 2.54 域总开关。关 = 对局域网完全隐身（无法被加入任何域，也不会被标记）；
+        开 = 进入公域（所有打开域的设备自动声音互通）。
+
+        ★ 2.75：`state` 可指定加入时的默认角色（1=激活不播放，2=本设备出声，默认 2）——
+        「加入域前有一个默认本设备出声的按键」。
+        """
+        on = bool(on)
+        if on:
+            if self._zone_in_domain():
+                return self.zone_status()
+            self.config.zone_on = True
+            self.config.zone_server = False
+            self.config.zone_master = ""
+            self.config.zone_port = 0
+            self.config.zone_mode = "public"
+            st = 1
+            try:
+                if state is not None and int(state) in (1, 2):
+                    st = int(state)
+            except (TypeError, ValueError):
+                st = 1
+            if state is not None or int(getattr(self.config, "zone_state", 0) or 0) <= 0:
+                self.config.zone_state = st
+            self._zone_invites.clear()
+            self._zone_out_invites.clear()
+            self._zone_applies.clear()
+            self._zone_out_apply = None
+            self._zone_apply_error = ""
+            self._zone_port_error = ""
+            self._zone_master_missing_since = 0.0
+            self._zone_master_not_server_since = 0.0
+            self._zone_disable_point_to_point_and_broadcast()
+            label = {1: "激活（耳机全双工）", 2: "出声（扬声器外放）"}.get(
+                int(getattr(self.config, "zone_state", 1) or 1), "激活")
+            self._zone_commit(
+                persist=persist,
+                note_text="域已打开：进入公域（%s）；所有打开域的设备自动声音互通；点对点、广播与蓝牙已关闭" % label)
+            return self.zone_status()
+        if self._zone_is_server():
+            self._zone_kick_all_members("服务端已关闭域")
+        elif self._zone_joined():
+            self._zone_notify_leave()
+        self.config.zone_on = False
+        self.config.zone_mode = ""
+        self.config.zone_port = 0
+        self.config.zone_server = False
+        self.config.zone_master = ""
+        self.config.zone_state = 0
+        self.config.zone_mic = False
+        self._zone_invites.clear()
+        self._zone_out_invites.clear()
+        self._zone_applies.clear()
+        self._zone_out_apply = None
+        self._zone_apply_error = ""
+        self._zone_port_error = ""
+        self._zone_master_missing_since = 0.0
+        self._zone_master_not_server_since = 0.0
+        self._zone_commit(
+            persist=persist,
+            note_text="域已关闭：对局域网完全隐身（无法被加入任何域，也不会被标记）")
+        return self.zone_status()
+
+    def zone_set_port(self, port: Any = 0, *, persist: bool = True) -> dict[str, Any]:
+        """★ 2.54：用户手动指定私域专用端口（仅私域服务端）。port=0/留空 = 恢复随机并立即换新端口。"""
+        if not self._zone_is_server():
+            raise ValueError("只有正在主持私域的服务端才能设置私域端口")
+        try:
+            want = int(port or 0)
+        except (TypeError, ValueError):
+            raise ValueError("私域端口必须是 1024-65534 的整数（留空 = 每次随机）")
+        if want != 0 and not (1024 <= want <= 65534):
+            raise ValueError("私域端口必须在 1024-65534 之间")
+        old = int(getattr(self.config, "zone_port", 0) or 0)
+        chosen = int(self._zone_pick_port(want))
+        if chosen == old:
+            self.config.zone_port_pref = int(want if want else 0)
+            if persist:
+                try:
+                    self.save_config()
+                except Exception:
+                    pass
+            return self.zone_status()
+        if not self.simulate and hasattr(self.receiver, "set_zone_port"):
+            try:
+                res = self.receiver.set_zone_port(chosen)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            if not res.get("ok"):
+                raise ValueError(str(res.get("error") or ("私域端口 %d 绑定失败" % chosen)))
+        self.config.zone_port = chosen
+        self.config.zone_port_pref = int(want if want else 0)
+        self._zone_port_error = ""
+        self._zone_commit(persist=persist,
+                          note_text="私域端口已改为 %d（成员将自动切换到该端口）" % chosen)
+        try:
+            self._zone_notify_port()
+        except Exception:
+            pass
+        return self.zone_status()
+
+    def _zone_notify_leave(self) -> None:
+        master = str(getattr(self.config, "zone_master", "") or "").strip()
+        if not master:
+            return
+        rows = self._zone_peer_rows()
+        row = next((r for r in rows if r["node_id"] == master), None)
+        self._zone_send({"t": "zone_leave", "req": self._zone_next_req("leave")},
+                        master, (row or {}).get("host", ""), (row or {}).get("audio_port", 0))
+
+    def zone_leave(self, *, notify: bool = True, persist: bool = True,
+                   note_text: str = "已退出私域") -> dict[str, Any]:
+        """私域成员退出当前私域：域仍打开时回到公域；域关闭时彻底退出。"""
+        if self._zone_is_server() and not str(getattr(self.config, "zone_master", "") or "").strip():
+            return self.zone_set_server(False, persist=persist)
+        if notify:
+            self._zone_notify_leave()
+        self.config.zone_master = ""
+        self.config.zone_port = 0
+        self.config.zone_mic = False
+        self._zone_out_apply = None
+        self._zone_invites.clear()
+        self._zone_apply_error = ""
+        self._zone_master_missing_since = 0.0
+        self._zone_master_not_server_since = 0.0
+        if self.config.zone_on:
+            self.config.zone_mode = "public"
+            if int(getattr(self.config, "zone_state", 0) or 0) <= 0:
+                self.config.zone_state = 1
+            if note_text == "已退出私域":
+                note_text = "已退出私域，回到公域"
+        else:
+            self.config.zone_mode = ""
+            self.config.zone_state = 0
+        self._zone_commit(note_text=note_text, persist=persist)
+        return self.zone_status()
+
+    def zone_join(self, master_id: str, host: str = "", name: str = "",
+                  port: Any = 0, *, persist: bool = True) -> dict[str, Any]:
+        """加入某个私域服务端（离开公域，自动切到服务端协商的专用端口）。"""
+        master_id = str(master_id or "").strip()
+        if not master_id:
+            raise ValueError("缺少要加入的私域服务端标识")
+        try:
+            pnum = int(port or 0)
+        except (TypeError, ValueError):
+            pnum = 0
+        if pnum and not (1024 <= pnum <= 65534):
+            pnum = 0
+        if self._zone_is_server():
+            self.zone_set_server(False, persist=persist)
+        elif self._zone_joined() and str(self.config.zone_master or "") != master_id:
+            self._zone_notify_leave()
+        self.config.zone_on = True
+        self.config.zone_server = False
+        self.config.zone_master = master_id
+        self.config.zone_mode = "private"
+        self.config.zone_port = pnum
+        if int(getattr(self.config, "zone_state", 0) or 0) <= 0:
+            self.config.zone_state = 1
+        self.config.zone_mic = False
+        self._zone_invites.clear()
+        self._zone_out_apply = None
+        self._zone_apply_error = ""
+        self._zone_port_error = ""
+        self._zone_master_missing_since = 0.0
+        self._zone_master_not_server_since = 0.0
+        self._zone_disable_point_to_point_and_broadcast()
+        label = name or master_id
+        tail = ("；专用端口 %d（成员自动切换端口）" % pnum) if pnum else "；等待服务端协商专用端口"
+        role = {1: "激活", 2: "出声"}.get(int(self.config.zone_state or 1), "激活")
+        self._zone_commit(persist=persist,
+                          note_text="已加入「%s」的私域（%s）%s" % (label, role, tail))
+        return self.zone_status()
+
+    def zone_set_server(self, on: bool, *, port: Any = None, persist: bool = True) -> dict[str, Any]:
+        """★ 2.54 私域服务端开关：打开 = 主持私域并协商专用端口（随机或手动指定）；
+        关闭 = 移出所有成员并回到公域（域仍打开时）。
+        """
+        on = bool(on)
+        if on:
+            if self._zone_joined():
+                self._zone_notify_leave()
+            if self._zone_is_server() and self._zone_mode() == "private":
+                if port is None:
+                    return self.zone_status()
+                return self.zone_set_port(port, persist=persist)
+            preferred = int(getattr(self.config, "zone_port_pref", 0) or 0)
+            if port is not None:
+                try:
+                    preferred = int(port or 0)
+                except (TypeError, ValueError):
+                    raise ValueError("私域端口必须是 1024-65534 的整数")
+                if preferred and not (1024 <= preferred <= 65534):
+                    raise ValueError("私域端口必须在 1024-65534 之间")
+            chosen = self._zone_pick_port(preferred)
+            if not self.simulate and hasattr(self.receiver, "set_zone_port"):
+                try:
+                    res = self.receiver.set_zone_port(chosen)
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                if not res.get("ok"):
+                    raise ValueError(str(res.get("error") or ("私域端口 %d 绑定失败" % chosen)))
+            self.config.zone_on = True
+            self.config.zone_server = True
+            self.config.zone_master = ""
+            self.config.zone_mode = "private"
+            self.config.zone_port = int(chosen)
+            if int(getattr(self.config, "zone_state", 0) or 0) <= 0:
+                self.config.zone_state = 1
+            self._zone_invites.clear()
+            self._zone_out_invites.clear()
+            self._zone_applies.clear()
+            self._zone_out_apply = None
+            self._zone_apply_error = ""
+            self._zone_port_error = ""
+            self._zone_master_missing_since = 0.0
+            self._zone_master_not_server_since = 0.0
+            self._zone_disable_point_to_point_and_broadcast()
+            label = {1: "激活", 2: "出声"}.get(
+                int(getattr(self.config, "zone_state", 1) or 1), "激活")
+            self._zone_commit(
+                persist=persist,
+                note_text="私域服务端已开启：专用端口 %d（%s）；成员将自动切换到该端口；点对点、广播与蓝牙已关闭" % (
+                    int(chosen), label))
+            try:
+                self._zone_notify_port()
+            except Exception:
+                pass
+            return self.zone_status()
+        was_server = self._zone_is_server()
+        if was_server:
+            self._zone_kick_all_members("服务端已关闭私域")
+            self._zone_out_invites.clear()
+            self._zone_applies.clear()
+        if self._zone_joined():
+            self._zone_notify_leave()
+        self.config.zone_server = False
+        self.config.zone_master = ""
+        self.config.zone_port = 0
+        self._zone_invites.clear()
+        self._zone_out_apply = None
+        self._zone_apply_error = ""
+        self._zone_port_error = ""
+        self._zone_master_missing_since = 0.0
+        self._zone_master_not_server_since = 0.0
+        if self.config.zone_on:
+            self.config.zone_mode = "public"
+            if int(getattr(self.config, "zone_state", 0) or 0) <= 0:
+                self.config.zone_state = 1
+            self._zone_commit(
+                persist=persist,
+                note_text=("私域服务端已关闭：已退出服务端并回到公域" if was_server
+                           else "私域：回到公域"))
+        else:
+            self.config.zone_mode = ""
+            self.config.zone_state = 0
+            self.config.zone_mic = False
+            self._zone_commit(persist=persist, note_text="私域开关：已关闭")
+        return self.zone_status()
+
+    def _zone_apply_role(self, state: int, mic: Any = None, *, persist: bool = True,
+                         note_text: str = "") -> dict[str, Any]:
+        st = max(1, min(2, int(state or 1)))
+        if mic is not None:
+            self.config.zone_mic = bool(mic)
+        self.config.zone_state = st
+        mic_eff = bool(getattr(self.config, "zone_mic", False)) and st == 1
+        if not note_text:
+            label = {1: "激活", 2: "出声"}.get(st, "激活")
+            note_text = "域：%s%s" % (label, "（含麦克风）" if mic_eff else "（仅设备媒体声）")
+        self._zone_commit(note_text=note_text, persist=persist)
+        return self.zone_status()
+
+    def zone_set_role(self, state: int, mic: Any = None, *, persist: bool = True) -> dict[str, Any]:
+        """已打开域后切换本机角色：1 激活（耳机全双工）/ 2 出声（扬声器外放）。"""
+        if not self._zone_in_domain():
+            raise ValueError("本机还没有打开域：请先打开域开关（公域），或加入/主持一个私域")
+        st = int(state) if state is not None else 0
+        if st not in (1, 2):
+            raise ValueError("域角色只能是 1（激活）或 2（出声）")
+        return self._zone_apply_role(st, mic, persist=persist)
+
+    def set_zone_state(self, state: Any = 0, mic: Any = None, *, persist: bool = True) -> dict[str, Any]:
+        """兼容旧接口：state>0 打开域并设置角色；state=0 关闭域/退出私域到公域。"""
+        try:
+            st = max(0, min(2, int(state or 0)))
+        except (TypeError, ValueError):
+            st = 0
+        if st == 0:
+            if self._zone_on():
+                return self.zone_set_on(False, persist=persist)
+            self.config.zone_state = 0
+            if mic is not None:
+                self.config.zone_mic = bool(mic)
+            self._zone_commit(note_text="域：未打开", persist=persist)
+            return self.zone_status()
+        if not self._zone_in_domain():
+            self.zone_set_on(True, persist=persist)
+        return self._zone_apply_role(st, mic, persist=persist)
+
+    def _zone_prune_transient(self, now: float) -> None:
+        for key, inv in list(self._zone_invites.items()):
+            if now - float(inv.get("at") or 0.0) > 15.0:
+                self._zone_invites.pop(key, None)
+        for key, app in list(self._zone_applies.items()):
+            if now - float(app.get("at") or 0.0) > 120.0:
+                self._zone_applies.pop(key, None)
+        for key, until in list(self._zone_kick_hide.items()):
+            if float(until or 0.0) <= now:
+                self._zone_kick_hide.pop(key, None)
+        # 去重键必须比 beacon.control_messages 的保留时间活得久（那份列表按 200 条滚动，
+        # 低流量时一条旧消息能留好几分钟）；以前 30 秒就清，旧的 zone_apply / zone_invite
+        # 会被反复当成新消息重放（真机实测：已同意的申请半小时后又冒出来）。
+        if len(self._zone_ctl_seen) > 5000:
+            for key in sorted(list(self._zone_ctl_seen),
+                              key=lambda k: self._zone_ctl_seen.get(k, 0.0))[:2500]:
+                self._zone_ctl_seen.pop(key, None)
+        for key, at in list(self._zone_ctl_seen.items()):
+            if now - float(at or 0.0) > 1800.0:
+                self._zone_ctl_seen.pop(key, None)
+
+    def _zone_kick_target(self, row: dict[str, Any], reason: str = "") -> None:
+        req = self._zone_next_req("kick")
+        now = time.monotonic()
+        target = str(row.get("node_id") or "")
+        if not target:
+            return
+        self._zone_kicks[target] = {
+            "req": req, "target": target, "name": row.get("name") or target,
+            "host": row.get("host") or "", "reason": reason,
+            "created": now, "last_sent": now, "until": now + 10.0,
+        }
+        self._zone_kick_hide[target] = now + 10.0
+        self._zone_send({"t": "zone_kick", "req": req, "reason": reason},
+                        target, row.get("host") or "", row.get("audio_port") or 0)
+
+    def _zone_kick_all_members(self, reason: str) -> None:
+        try:
+            rows = self._zone_peer_rows()
+        except Exception:
+            rows = []
+        for row in rows:
+            if (row.get("zone_master") == self.node_id
+                    and int(row.get("zone_state") or 0) > 0):
+                self._zone_kick_target(row, reason)
+
+    def zone_invite(self, target: str) -> dict[str, Any]:
+        """服务端邀请一台公域设备加入私域。
+
+        互为白名单（服务端 zone_whitelist 包含它 + 它本机 zone_trusted 包含服务端）
+        时，对方会像「智连」一样自动接受；否则对方收到提示后手动同意。
+        """
+        if not self._zone_is_server():
+            raise ValueError("只有打开私域开关、承担服务端角色的设备才能邀请设备")
+        rows = self._zone_peer_rows()
+        row = self._zone_find_row(rows, target)
+        if row is None:
+            raise ValueError("找不到设备：%s" % (target or "（空）"))
+        if not row.get("zone_on") or self._zone_row_mode(row) == "":
+            raise ValueError("「%s」没有打开域功能：无法被加入任何域（对方先打开域后才会出现在可邀请列表）"
+                             % row.get("name"))
+        if row.get("zone_server"):
+            raise ValueError("「%s」本身也是私域服务端，不能作为成员邀请" % row.get("name"))
+        if row.get("zone_master") == self.node_id and self._zone_row_mode(row) == "private" \
+                and int(row.get("zone_state") or 0) > 0:
+            raise ValueError("「%s」已在本机私域中" % row.get("name"))
+        if self._zone_row_mode(row) == "private":
+            raise ValueError("「%s」已在其它私域中，请先让对方退出那个私域" % row.get("name"))
+        wl_match = self._zone_match_entries(getattr(self.config, "zone_whitelist", []),
+                                            self._zone_row_keys(row))
+        if wl_match is False:
+            raise ValueError("「%s」不在私域白名单中：请先把它加入白名单再邀请" % row.get("name"))
+        # 只有“服务端白名单明确包含它”(严格命中，不是空名单不限制) 才告诉对方可能互为白名单。
+        wl_flag = 1 if wl_match is True else 0
+        existing = None
+        for inv in list(self._zone_out_invites.values()):
+            if self._zone_row_matches_targets(row, inv.get("target"), inv.get("host"), inv.get("target_name")):
+                existing = inv
+                break
+        if existing is None:
+            req = self._zone_next_req("inv")
+            now = time.monotonic()
+            existing = {
+                "req": req, "target": row["node_id"], "target_name": row["name"],
+                "host": row["host"], "audio_port": row["audio_port"],
+                "created": now, "last_sent": now, "wl": wl_flag,
+            }
+            self._zone_out_invites[str(req)] = existing
+            self.note("已向「%s」发出私域邀请（互为白名单会自动接受，否则等对方手动同意）" % row["name"])
+        else:
+            existing["wl"] = wl_flag
+        self._zone_send({"t": "zone_invite", "req": existing["req"],
+                         "port": int(getattr(self.config, "zone_port", 0) or 0),
+                         "wl": int(existing.get("wl") or 0)},
+                        row["node_id"], row["host"], row["audio_port"])
+        existing["last_sent"] = time.monotonic()
+        return self.zone_status()
+
+    def zone_cancel_invite(self, req: Any = None, target: Any = None) -> dict[str, Any]:
+        victim = None
+        if req is not None:
+            victim = self._zone_out_invites.pop(str(req), None)
+        elif target:
+            for key, inv in list(self._zone_out_invites.items()):
+                if str(target).strip().lower() in {
+                        str(inv.get("target") or "").lower(),
+                        str(inv.get("host") or "").lower(),
+                        str(inv.get("target_name") or "").lower()}:
+                    victim = self._zone_out_invites.pop(key, None)
+                    break
+        if victim is None:
+            raise ValueError("没有找到这条待处理的邀请")
+        self._zone_send({"t": "zone_invite_cancel", "req": victim["req"]},
+                        victim.get("target") or "", victim.get("host") or "",
+                        victim.get("audio_port") or 0)
+        self.note("已取消对「%s」的私域邀请" % (victim.get("target_name") or "设备"))
+        return self.zone_status()
+
+    def zone_respond_invite(self, req: Any, accept: bool) -> dict[str, Any]:
+        """成员端手动同意/拒绝收到的私域邀请。"""
+        key = str(req)
+        inv = self._zone_invites.get(key)
+        if inv is None and req is None and len(self._zone_invites) == 1:
+            key = next(iter(self._zone_invites))
+            inv = self._zone_invites[key]
+        if inv is None:
+            raise ValueError("没有这条私域邀请（可能已过期或已处理）")
+        self._zone_invites.pop(key, None)
+        if not accept:
+            self._zone_send({"t": "zone_invite_resp", "req": inv["req"], "action": "reject",
+                             "reason": "对方拒绝邀请"}, inv.get("from") or "",
+                            inv.get("host") or "")
+            self.note("已拒绝「%s」的私域邀请" % (inv.get("from_name") or inv.get("from") or "服务端"))
+            return self.zone_status()
+        from_id = str(inv.get("from") or "")
+        from_name = str(inv.get("from_name") or from_id)
+        host = str(inv.get("host") or "")
+        # 再校验一次可信私域白名单（名单可能刚被改过）。
+        if self._zone_match_entries(getattr(self.config, "zone_trusted", []),
+                                    self._zone_control_keys(from_id, from_name, host)) is False:
+            self._zone_send({"t": "zone_invite_resp", "req": inv["req"], "action": "reject",
+                             "reason": "服务端不在本机可信私域白名单"}, from_id, host)
+            raise ValueError("「%s」不在本机可信私域白名单中，已拒绝邀请" % from_name)
+        self.zone_join(from_id, host=host, name=from_name, port=int(inv.get("port") or 0))
+        self._zone_send({"t": "zone_invite_resp", "req": inv["req"], "action": "accept"},
+                        from_id, host)
+        return self.zone_status()
+
+    def zone_apply(self, master: str) -> dict[str, Any]:
+        """★ 2.75（用户第 1 条）：私域只能由服务端邀请加入，不再支持主动申请。"""
+        raise ValueError("私域只能由服务端邀请加入：未加入的私域不可见，也不支持主动申请")
+
+    def zone_cancel_apply(self) -> dict[str, Any]:
+        if self._zone_out_apply is None:
+            raise ValueError("本机当前没有待处理的加入申请")
+        self._zone_out_apply = None
+        self._zone_apply_error = ""
+        self.note("已取消加入申请")
+        return self.zone_status()
+
+    def zone_respond_apply(self, req: Any, accept: bool) -> dict[str, Any]:
+        """★ 2.75（用户第 1 条）：私域只能被邀请加入，旧的“申请加入”流程停用。"""
+        raise ValueError("私域只能由服务端邀请加入，不支持主动申请")
+
+    def zone_kick(self, target: str) -> dict[str, Any]:
+        if not self._zone_is_server():
+            raise ValueError("只有私域服务端可以移出成员")
+        rows = self._zone_peer_rows()
+        row = self._zone_find_row(rows, target)
+        if row is None:
+            raise ValueError("找不到设备：%s" % (target or "（空）"))
+        if (row.get("zone_master") != self.node_id or int(row.get("zone_state") or 0) <= 0
+                or self._zone_row_mode(row) != "private"):
+            raise ValueError("「%s」不在你的私域中" % row.get("name"))
+        self._zone_kick_target(row, "服务端已将设备移出私域，成员回到公域")
+        self.note("已将「%s」移出私域（对方回到公域）" % row.get("name"))
+        return self.zone_status()
+
+    def zone_set_member_role(self, target: str, state: int) -> dict[str, Any]:
+        """★ 2.54.3：把同一域内（公域任意设备 / 同私域成员）某台设备切到 激活 或 出声。"""
+        if not self._zone_in_domain():
+            raise ValueError("本机还没有打开/加入域")
+        st = int(state) if state is not None else 0
+        if st not in (1, 2):
+            raise ValueError("域角色只能是 1（激活）或 2（出声）")
+        rows = self._zone_peer_rows()
+        row = self._zone_find_row(rows, target)
+        if row is None:
+            raise ValueError("找不到设备：%s" % (target or "（空）"))
+        if int(row.get("zone_state") or 0) <= 0 or not row.get("zone_on"):
+            raise ValueError("「%s」没有打开域" % row.get("name"))
+        my_mode = self._zone_mode()
+        peer_mode = self._zone_row_mode(row)
+        allowed = False
+        if my_mode == "public" and peer_mode == "public":
+            allowed = True
+        elif my_mode == "private":
+            if self._zone_is_server():
+                allowed = (peer_mode == "private" and str(row.get("zone_master") or "") == self.node_id)
+            elif self._zone_joined():
+                allowed = (peer_mode == "private"
+                           and str(row.get("zone_master") or "") == str(self.config.zone_master or ""))
+        if not allowed:
+            raise ValueError("「%s」不在你当前所在的域中" % row.get("name"))
+        req = self._zone_next_req("role")
+        self._zone_send({"t": "zone_role", "req": req, "state": st},
+                        row["node_id"], row["host"], row.get("audio_port", 0))
+        label = {1: "激活", 2: "出声"}.get(st, "激活")
+        self.note("已请「%s」切换为「%s」" % (row.get("name"), label))
+        return self.zone_status()
+
+    def zone_update_list(self, which: str, action: str, value: Any = None,
+                         *, persist: bool = True) -> dict[str, Any]:
+        """维护双向白名单：which=whitelist（服务端设备名单）/ trusted（本机可信私域）。"""
+        attr = "zone_whitelist" if which == "whitelist" else "zone_trusted"
+        current = self._zone_clean_list(getattr(self.config, attr, []))
+        action = str(action or "").strip().lower()
+        if action == "clear":
+            current = []
+            self.note("私域白名单已清空（不再限制）" if which == "whitelist"
+                      else "可信私域白名单已清空（不再限制）")
+        else:
+            raw = str(value or "").strip()
+            if not raw:
+                raise ValueError("缺少要设置的设备/私域标识")
+            rows = self._zone_peer_rows()
+            row = self._zone_find_row(rows, raw)
+            ident = str((row or {}).get("node_id") or raw).strip()
+            if action == "add":
+                if ident not in current:
+                    current.append(ident)
+                label = (row or {}).get("name") or ident
+                if which == "whitelist":
+                    self.note("私域设备白名单已添加「%s」（非空后仅名单内设备可被邀请/加入）" % label)
+                else:
+                    self.note("可信私域白名单已添加「%s」（非空后仅接受名单内服务端的邀请）" % label)
+            elif action == "remove":
+                target = ident.lower()
+                current = [x for x in current if x.lower() != target
+                           and x.lower() != raw.lower()]
+                self.note("已从%s白名单移除「%s」" % ("私域设备" if which == "whitelist" else "可信私域",
+                                                    (row or {}).get("name") or raw))
+            else:
+                raise ValueError("白名单动作只能是 add / remove / clear")
+        setattr(self.config, attr, current)
+        if persist:
+            try:
+                self.save_config()
+            except Exception:
+                pass
+        return self.zone_status()
+
+    def zone_action(self, body: dict[str, Any] | None) -> dict[str, Any]:
+        """POST /api/zone 的统一入口：所有私域操作都返回最新 zone_status()。"""
+        payload = body if isinstance(body, dict) else {}
+        action = str(payload.get("action") or "").strip().lower()
+        if not action:
+            if "on" in payload:
+                return self.zone_set_on(bool(payload.get("on")))
+            if "server" in payload:
+                return self.zone_set_server(bool(payload.get("server")))
+            if "state" in payload:
+                try:
+                    st = int(payload.get("state") or 0)
+                except (TypeError, ValueError):
+                    raise ValueError("state 只能是 0 / 1 / 2")
+                if st not in (0, 1, 2):
+                    raise ValueError("state 只能是 0 / 1 / 2")
+                return self.set_zone_state(st, payload.get("mic") if "mic" in payload else None)
+            raise ValueError("缺少 action")
+        if action in ("on", "domain_on"):
+            return self.zone_set_on(True, state=payload.get("state") if "state" in payload else None)
+        if action in ("off", "domain_off"):
+            return self.zone_set_on(False)
+        if action == "server_on":
+            return self.zone_set_server(True, port=payload.get("port") if "port" in payload else None)
+        if action == "server_off":
+            return self.zone_set_server(False)
+        if action in ("set_port", "port"):
+            return self.zone_set_port(payload.get("port") if "port" in payload else payload.get("value"))
+        if action in ("set_volume", "volume"):
+            tgt = payload.get("target")
+            if tgt is None:
+                tgt = payload.get("device") or "self"
+            return self.zone_set_volume(tgt, payload.get("value", 1.0))
+        if action == "set_role":
+            target = str(payload.get("target") or "").strip()
+            try:
+                st = int(payload.get("state") or 0)
+            except (TypeError, ValueError):
+                raise ValueError("私域角色只能是 1（激活）或 2（出声）")
+            if target:
+                return self.zone_set_member_role(target, st)
+            return self.zone_set_role(st, payload.get("mic") if "mic" in payload else None)
+        if action == "set_mic":
+            if not self._zone_in_domain():
+                raise ValueError("本机尚未加入私域")
+            st = int(getattr(self.config, "zone_state", 1) or 1)
+            return self._zone_apply_role(st, bool(payload.get("mic")))
+        if action == "leave":
+            return self.zone_leave()
+        if action == "invite":
+            return self.zone_invite(str(payload.get("target") or ""))
+        if action == "cancel_invite":
+            return self.zone_cancel_invite(payload.get("req"), payload.get("target"))
+        if action == "respond_invite":
+            return self.zone_respond_invite(payload.get("req"), bool(payload.get("accept")))
+        if action == "apply":
+            return self.zone_apply(str(payload.get("master") or payload.get("target") or ""))
+        if action == "cancel_apply":
+            return self.zone_cancel_apply()
+        if action == "respond_apply":
+            return self.zone_respond_apply(payload.get("req"), bool(payload.get("accept")))
+        if action == "kick":
+            return self.zone_kick(str(payload.get("target") or ""))
+        if action == "whitelist_add":
+            return self.zone_update_list("whitelist", "add",
+                                         payload.get("device") or payload.get("target"))
+        if action == "whitelist_remove":
+            return self.zone_update_list("whitelist", "remove",
+                                         payload.get("device") or payload.get("target"))
+        if action == "whitelist_clear":
+            return self.zone_update_list("whitelist", "clear")
+        if action == "trust_add":
+            return self.zone_update_list("trusted", "add",
+                                         payload.get("server") or payload.get("target"))
+        if action == "trust_remove":
+            return self.zone_update_list("trusted", "remove",
+                                         payload.get("server") or payload.get("target"))
+        if action == "trust_clear":
+            return self.zone_update_list("trusted", "clear")
+        raise ValueError("不认识的私域动作：%s" % action)
+
+    def zone_status(self) -> dict[str, Any]:
+        """私域页面/接口用的实时状态（服务端/成员三色分区 + 邀请/申请/白名单）。"""
+        now = time.monotonic()
+        self._zone_prune_transient(now)
+        state = max(0, min(2, int(getattr(self.config, "zone_state", 0) or 0)))
+        mic = bool(getattr(self.config, "zone_mic", False))
+        server = self._zone_is_server()
+        mode = self._zone_mode()
+        on = self._zone_on()
+        master = str(getattr(self.config, "zone_master", "") or "").strip()
+        if server:
+            master = ""
+        in_domain = bool(on and state > 0)
+        joined = bool(in_domain and not server and master)
+        if not in_domain:
+            state = 0
+        if mode != "private":
+            master = ""
+        mic_eff = bool(mic and state == 1 and in_domain)
+        rows = self._zone_peer_rows()
+        by_id = {r["node_id"]: r for r in rows}
+        master_row = by_id.get(master) if master else None
+
+        # ★ 2.54：未打开域的设备「就像这个模式从来不存在」：不进任何列表/标记，也不能被加入。
+        #   本机域关闭时同样什么都不显示（不能被加入任何域，也看不到别人的域）。
+        # ★ 2.75（用户第 1 条）：未加入的私域不可见 —— 公域设备只看得到公域设备；
+        #   私域设备/成员只有同一私域的服务端或成员才看得到，其它私域服务端不再列出。
+        all_domain_rows = ([r for r in rows if r.get("zone_on") and self._zone_row_mode(r) != ""]
+                           if on else [])
+        domain_rows: list[dict[str, Any]] = []
+        for r in all_domain_rows:
+            rm = self._zone_row_mode(r)
+            if rm == "public":
+                domain_rows.append(r)
+                continue
+            if rm != "private":
+                continue
+            if server and in_domain:
+                if str(r.get("zone_master") or "") == self.node_id and int(r.get("zone_state") or 0) > 0:
+                    domain_rows.append(r)
+            elif joined:
+                if r.get("node_id") == master:
+                    domain_rows.append(r)
+                elif (str(r.get("zone_master") or "") == master
+                      and int(r.get("zone_state") or 0) > 0):
+                    domain_rows.append(r)
+        peers_payload: list[dict[str, Any]] = []
+        for r in domain_rows:
+            item = {k: r[k] for k in ("node_id", "name", "host", "platform", "online",
+                                      "zone_on", "zone_state", "zone_mic",
+                                      "zone_server", "zone_master",
+                                      "in_whitelist", "whitelist_ok", "in_trusted",
+                                      "trusted_ok")}
+            item["zone_mode"] = self._zone_row_mode(r)
+            peers_payload.append(item)
+
+        public_members: list[dict[str, Any]] = []
+        if in_domain and mode == "public":
+            for r in domain_rows:
+                if r["online"] and self._zone_row_mode(r) == "public":
+                    public_members.append(dict(r, zone_mode="public", role="member",
+                                               volume=self._zone_row_volume(r)))
+
+        green: list[dict[str, Any]] = []
+        if server and mode == "private":
+            for r in domain_rows:
+                if not r["online"]:
+                    continue
+                if self._zone_row_mode(r) != "private":
+                    continue
+                if r["zone_master"] != self.node_id or r["zone_state"] <= 0:
+                    continue
+                if float(self._zone_kick_hide.get(r["node_id"], 0) or 0) > now:
+                    continue
+                if not r["whitelist_ok"]:
+                    continue
+                green.append(dict(r, zone_mode="private", role="member",
+                                  volume=self._zone_row_volume(r)))
+        elif joined:
+            if (master_row is not None and master_row["online"]
+                    and self._zone_row_mode(master_row) == "private"):
+                green.append(dict(master_row, zone_mode="private", role="server",
+                                  volume=self._zone_row_volume(master_row)))
+            for r in domain_rows:
+                if r["node_id"] == master or not r["online"]:
+                    continue
+                if self._zone_row_mode(r) != "private":
+                    continue
+                if r["zone_master"] == master and r["zone_state"] > 0:
+                    green.append(dict(r, zone_mode="private", role="member",
+                                      volume=self._zone_row_volume(r)))
+
+        # 可邀请名单 = 公域里的域设备（仅私域服务端用于邀请进私域）；未打开域的设备完全不出现。
+        yellow: list[dict[str, Any]] = []
+        if server and mode == "private":
+            for r in domain_rows:
+                if not r["online"] or self._zone_row_mode(r) != "public":
+                    continue
+                item = dict(r, zone_mode="public", volume=self._zone_row_volume(r))
+                pending = None
+                for inv in list(self._zone_out_invites.values()):
+                    if self._zone_row_matches_targets(r, inv.get("target"), inv.get("host"),
+                                                      inv.get("target_name")):
+                        pending = inv
+                        break
+                item["invited"] = pending is not None
+                item["invite_req"] = pending.get("req") if pending else None
+                item["mutual"] = bool(pending and int(pending.get("wl") or 0) > 0)
+                yellow.append(item)
+
+        # ★ 2.75（用户第 1 条）：未加入的私域不可见 —— 不再把局域网内其它私域服务端列出来。
+        red: list[dict[str, Any]] = []
+
+        invites: list[dict[str, Any]] = []
+        for inv in sorted(list(self._zone_invites.values()), key=lambda x: x.get("at", 0.0)):
+            if inv.get("mutual"):
+                continue     # ★ 2.75：互为白名单的邀请自动接受，不弹手动同意
+            invites.append({
+                "req": inv.get("req"), "from": inv.get("from"),
+                "from_name": inv.get("from_name") or inv.get("from") or "服务端",
+                "host": inv.get("host") or "",
+                "age_s": round(max(0.0, now - float(inv.get("at") or now)), 1),
+            })
+        out_invites: list[dict[str, Any]] = []
+        for inv in list(self._zone_out_invites.values()):
+            out_invites.append({
+                "req": inv.get("req"), "target": inv.get("target"),
+                "target_name": inv.get("target_name") or inv.get("target"),
+                "host": inv.get("host") or "",
+            })
+        applies: list[dict[str, Any]] = []
+        for app in sorted(list(self._zone_applies.values()), key=lambda x: x.get("at", 0.0)):
+            applies.append({
+                "req": app.get("req"), "from": app.get("from"),
+                "name": app.get("name") or app.get("from") or "设备",
+                "host": app.get("host") or "",
+            })
+        applying = None
+        if self._zone_out_apply:
+            oa = self._zone_out_apply
+            mrow = by_id.get(str(oa.get("master") or ""))
+            applying = {
+                "req": oa.get("req"), "master": oa.get("master"),
+                "master_name": (mrow or {}).get("name") or oa.get("master_name") or oa.get("master"),
+                "since_s": round(max(0.0, now - float(oa.get("since") or now)), 1),
+            }
+
+        def _list_items(values: list[str]) -> list[dict[str, str]]:
+            out: list[dict[str, str]] = []
+            for ident in values:
+                row = self._zone_find_row(rows, ident)
+                out.append({"id": ident, "label": (row or {}).get("name") or ident})
+            return out
+
+        whitelist = self._zone_clean_list(getattr(self.config, "zone_whitelist", []))
+        trusted = self._zone_clean_list(getattr(self.config, "zone_trusted", []))
+
+        alerts: list[str] = []
+        if in_domain:
+            if (not self.simulate and self._zone_process_loopback_spec() is None
+                    and not self._zone_loopback_selector()):
+                alerts.append("没有找到系统默认输出的回环采集源：域暂发不出设备媒体声。")
+            if bool(mic) and state == 2:
+                alerts.append("出声会自动关闭麦克风上传，避免回声/啸叫。")
+            if mode == "private" and int(getattr(self.config, "zone_port", 0) or 0) <= 0:
+                alerts.append("私域专用端口尚未协商/指定，暂时不能互通。")
+        if server:
+            if not green and not yellow:
+                alerts.append("局域网里还没有其它打开域的设备；对方打开域后可在黄区邀请进私域。")
+        if self._zone_apply_error:
+            alerts.append(self._zone_apply_error)
+        if getattr(self, "_zone_port_error", ""):
+            alerts.append(str(self._zone_port_error))
+        if joined and master_row is None:
+            alerts.append("私域服务端暂时离线；长时间离线后会自动退出私域回到公域。")
+
+        label = ({1: "激活", 2: "出声"}.get(state, "激活") if in_domain else "未打开")
+        active_count = 0
+        if in_domain:
+            active_count = (1 + len(public_members)) if mode == "public" else (1 + len(green))
+        try:
+            local_volume = round(max(0.0, min(2.0, float(getattr(self.config, "zone_local_gain", 1.0)))), 3)
+        except (TypeError, ValueError):
+            local_volume = 1.0
+        headphones = bool(self._zone_headphones_connected()) if in_domain else False
+        listen_muted = bool(self._zone_listen_muted()) if in_domain else False
+        return {
+            "node_id": self.node_id,
+            "local_name": str(self.name or self.node_id or "本机"),
+            "on": bool(on),
+            "headphones": headphones,
+            "listen_muted": listen_muted,
+            "local_volume": local_volume,
+            "mode": mode,
+            "mode_label": {"": "未打开", "public": "公域", "private": "私域"}.get(mode, "未打开"),
+            "port": int(getattr(self.config, "zone_port", 0) or 0),
+            "port_pref": int(getattr(self.config, "zone_port_pref", 0) or 0),
+            "port_error": str(getattr(self, "_zone_port_error", "") or ""),
+            "server": server,
+            "master": master,
+            "master_name": (master_row or {}).get("name") or "",
+            "in_domain": in_domain,
+            "joined": joined,
+            "state": state,
+            "label": label,
+            "mic": mic,
+            "mic_effective": mic_eff,
+            "active_count": active_count,
+            "public_members": public_members,
+            "peers": peers_payload,
+            "yellow": yellow,
+            "green": green,
+            "red": red,
+            "invites": invites,
+            "out_invites": out_invites,
+            "applies": applies,
+            "applying": applying,
+            "whitelist": whitelist,
+            "whitelist_items": _list_items(whitelist),
+            "whitelist_mode": bool(whitelist),
+            "trusted": trusted,
+            "trusted_items": _list_items(trusted),
+            "trusted_mode": bool(trusted),
+            "alerts": alerts,
+            "source": ("含麦克风（设备媒体声 + 麦克风）" if mic_eff else "设备媒体声（系统默认输出）")
+                      if in_domain else "",
+        }
+
+    def _zone_tick(self) -> None:
+        """私域维护：邀请/申请重发、超时清理、踢出重试、服务端离线自动退出。"""
+        now = time.monotonic()
+        self._zone_prune_transient(now)
+        rows = self._zone_peer_rows()
+        by_id = {r["node_id"]: r for r in rows}
+        for key, inv in list(self._zone_out_invites.items()):
+            row = by_id.get(str(inv.get("target") or ""))
+            if (row is not None and row["online"] and row["zone_master"] == self.node_id
+                    and row["zone_state"] > 0):
+                self._zone_out_invites.pop(key, None)
+                self.note("「%s」已加入私域" % (row.get("name") or inv.get("target_name") or "设备"))
+                continue
+            if now - float(inv.get("created") or now) > 30.0:
+                self._zone_out_invites.pop(key, None)
+                self.note("邀请「%s」超时未回应，已自动取消"
+                          % (inv.get("target_name") or inv.get("target") or "设备"))
+                continue
+            if now - float(inv.get("last_sent") or 0.0) >= 1.5:
+                host = (row or {}).get("host") or inv.get("host") or ""
+                if host:
+                    self._zone_send({"t": "zone_invite", "req": inv["req"],
+                                     "port": int(getattr(self.config, "zone_port", 0) or 0),
+                                     "wl": int(inv.get("wl") or 0)},
+                                    inv.get("target") or "", host,
+                                    (row or {}).get("audio_port") or inv.get("audio_port") or 0)
+                    inv["last_sent"] = now
+        # ★ 2.75（用户第 3 条）：互为白名单（服务端白名单含本机 + 本机可信名单含服务端）
+        #   的邀请像「智连」一样自动接受，不再等用户手动点同意。
+        for key, inv in list(self._zone_invites.items()):
+            if inv.get("mutual"):
+                try:
+                    who = inv.get("from_name") or inv.get("from") or "服务端"
+                    self.zone_respond_invite(inv.get("req", key), True)
+                    self.note("已按互为白名单自动接受「%s」的私域邀请（类似智连）" % who)
+                except Exception as exc:
+                    self._note_once("自动接受私域邀请失败：%s" % exc)
+        oa = self._zone_out_apply
+        if oa:
+            master = str(oa.get("master") or "")
+            row = by_id.get(master)
+            if row is None or not row["online"] or not row["zone_server"]:
+                self._zone_out_apply = None
+                self._zone_apply_error = "申请加入失败：该私域服务端已离线或已关闭"
+                self.note(self._zone_apply_error)
+            elif now - float(oa.get("since") or now) > 25.0:
+                self._zone_out_apply = None
+                self._zone_apply_error = "申请加入超时（服务端未处理），请稍后重试"
+                self.note(self._zone_apply_error)
+            elif now - float(oa.get("last_sent") or 0.0) >= 1.5:
+                self._zone_send({"t": "zone_apply", "req": oa["req"]},
+                                master, row.get("host") or oa.get("host") or "",
+                                row.get("audio_port") or oa.get("audio_port") or 0)
+                oa["last_sent"] = now
+        for key, kick in list(self._zone_kicks.items()):
+            row = by_id.get(str(kick.get("target") or key))
+            if (row is None or not row["online"] or row["zone_master"] != self.node_id
+                    or row["zone_state"] <= 0):
+                self._zone_kicks.pop(key, None)
+                continue
+            if now > float(kick.get("until") or 0.0):
+                self._zone_kicks.pop(key, None)
+                self._zone_kick_hide.pop(key, None)
+                continue
+            if now - float(kick.get("last_sent") or 0.0) >= 1.5:
+                self._zone_send({"t": "zone_kick", "req": kick["req"],
+                                 "reason": kick.get("reason") or ""},
+                                kick.get("target") or "", row.get("host") or kick.get("host") or "",
+                                row.get("audio_port") or 0)
+                kick["last_sent"] = now
+        if self._zone_is_server() and getattr(self.config, "zone_whitelist", []):
+            for row in rows:
+                if (row["online"] and row["zone_master"] == self.node_id
+                        and row["zone_state"] > 0 and not row["whitelist_ok"]
+                        and row["node_id"] not in self._zone_kicks):
+                    self._zone_kick_target(row, "不在私域白名单")
+        if self._zone_joined():
+            master = str(self.config.zone_master or "")
+            row = by_id.get(master)
+            if row is None or not row["online"]:
+                self._zone_master_not_server_since = 0.0
+                if not self._zone_master_missing_since:
+                    self._zone_master_missing_since = now
+                elif now - self._zone_master_missing_since >= 12.0:
+                    self._zone_master_missing_since = 0.0
+                    self.zone_leave(notify=False, persist=True,
+                                    note_text="私域服务端已离线，本机退出私域回到公域")
+            elif not row["zone_server"]:
+                self._zone_master_missing_since = 0.0
+                if not self._zone_master_not_server_since:
+                    self._zone_master_not_server_since = now
+                elif now - self._zone_master_not_server_since >= 4.0:
+                    self._zone_master_not_server_since = 0.0
+                    self.zone_leave(notify=False, persist=True,
+                                    note_text="私域服务端已关闭，本机退出私域回到公域")
+            else:
+                self._zone_master_missing_since = 0.0
+                self._zone_master_not_server_since = 0.0
+        if self._zone_is_server() and self._zone_mode() == "private":
+            if now - float(getattr(self, "_zone_port_notify_at", 0.0) or 0.0) >= 2.5:
+                self._zone_port_notify_at = now
+                try:
+                    self._zone_notify_port()
+                except Exception:
+                    pass
+        try:
+            self._zone_follow_theme()
+        except Exception as exc:
+            self._note_once('域内主题跟随出错（已忽略）：%s' % exc)
+
     def _broadcast_sources(self) -> list[str]:
         """广播真正允许使用的音源：配置清单里、扣除「已排除」的那些。
 
@@ -2644,8 +5010,46 @@ class AudioMixingNode:
         return [str(s).strip() for s in self.config.channel_sources
                 if str(s).strip() and str(s).strip() not in excluded]
 
+    @staticmethod
+    def _is_system_sound_token(name: Any) -> bool:
+        return str(name or "").strip().lower() in ("@system", "system", "系统声音")
+
+    def _resolve_channel_selectors(self, names: list[str]) -> list[str]:
+        """把广播音源里的特殊标记 `@system` 解析成当前系统默认输出的回环端点。
+
+        ★ 2.76（用户第 2 条）：广播页只保留一张「系统声音（跟随系统默认输出）」卡，
+        不再把每个扬声器/耳机的 loopback 都列成一张卡。
+        """
+        out: list[str] = []
+        for raw in names or []:
+            name = str(raw).strip()
+            if not name:
+                continue
+            if self._is_system_sound_token(name):
+                dev = ""
+                try:
+                    # 「跟随系统默认输出」：优先当前默认输出的回环端点，其次默认输出本身。
+                    dev = (self._default_loopback_name() or self._default_render_name()
+                           or self._pick_live_capture())
+                except Exception:
+                    dev = ""
+                if not dev:
+                    try:
+                        dev = str(self.default_source_spec().get("device") or "")
+                    except Exception:
+                        dev = ""
+                if dev:
+                    out.append(dev)
+                continue
+            out.append(name)
+        return out
+
     def effective_routes(self) -> list[dict[str, Any]]:
         """The table plus the synthesised channel rules (never persisted)."""
+        # ★ 2.75（用户第 2 条）：开启域或私域的设备都不支持点对点和广播 —— 域内自动互通，
+        #   只保留域的那两条合成规则；配置里的点对点路由一律不生效（进入域时也会清一次）。
+        if self._zone_active():
+            return self.channel_routes()
         with self._routes_lock:
             table = list(self.routes)
         return self.channel_routes() + self._dedupe_routes(table)
@@ -2672,7 +5076,9 @@ class AudioMixingNode:
         bytes_sent = sum(int(getattr(s, "bytes_sent", 0) or 0) for s in sessions)
         per_target: dict[str, dict[str, int]] = {}
         for session in sessions:
-            key = str(getattr(session, "node_id", "") or "")
+            # ★ 2026-12-18（深度找 bug）：优先用创建会话时记下的目标 node_id
+            #   （真实会话的 session.node_id 是本机 id，不是对端）。
+            key = str(getattr(session, "target_node_id", "") or getattr(session, "node_id", "") or "")
             if not key:
                 continue
             acc = per_target.setdefault(key, {"packets": 0, "bytes": 0})
@@ -2832,6 +5238,32 @@ class AudioMixingNode:
         report = self.channel_sources_report()
         # ★ 2.42.1：广播接收端清单 + 本机发送证据（同一次采样，避免两个数字对不上）。
         broadcast = self.broadcast_receiver_state()
+        if self._zone_active():
+            # ★ 2.75（用户第 2、6 条）：域开启时广播/听广播不可用；域内全双工流量不是广播。
+            return {
+                "broadcast": False,
+                "listen": False,
+                "gain": round(float(self.config.channel_gain), 3),
+                "id": CHANNEL_ROUTE_ID,
+                "zone_active": True,
+                "zone_mode": self._zone_mode(),
+                "sources": report.get("sources", []),
+                "usable": False,
+                "missing": report.get("missing", []),
+                "excluded": report.get("excluded", []),
+                "effective": [],
+                "live": [],
+                "will_send": False,
+                "receivers": 0,
+                "broadcast_blocked": "域开启中：点对点与广播不可用（由域全双工接管）",
+                "broadcast_sent": {"sessions": 0, "packets": 0, "bytes": 0, "targets": 0},
+                "receiver_list": [],
+                "broadcasters": [],
+                "channel_muted": sorted(self._channel_muted_keys()),
+                "legacy_peers": [],
+                "warnings": ["域开启中：点对点、广播与蓝牙已关闭；域内设备自动互通"],
+                "switch": None,
+            }
         return {
             "broadcast": bool(self.config.broadcast),
             "listen": bool(self.config.listen),
@@ -2901,16 +5333,24 @@ class AudioMixingNode:
         if getattr(tl, "on", False):
             self._apply_reentered = int(getattr(self, "_apply_reentered", 0)) + 1
             return
-        tl.on = True
-        started = time.monotonic()
-        try:
-            self._apply_routes_once()
-        finally:
-            tl.on = False
-            self._apply_ms = (time.monotonic() - started) * 1000.0
+        # ★ 2.54.12：别的线程（HTTP 面板 / 维护循环 / 统计回调）必须串行等待，
+        #   否则会并发 _start_sink 泄漏播放渲染线程（听感：电音、双份错位）。
+        with self._apply_lock:
+            tl.on = True
+            started = time.monotonic()
+            try:
+                self._apply_routes_once()
+            finally:
+                tl.on = False
+                self._apply_ms = (time.monotonic() - started) * 1000.0
 
     def recover_audio(self) -> dict[str, Any]:
-        """重开所有本机播放端（等同在 Windows 声音里切换一次输出）。
+        """重开所有本机播放端（等同在 Windows 声音里切换一次输出）。"""
+        with self._apply_lock:
+            return self._recover_audio_locked()
+
+    def _recover_audio_locked(self) -> dict[str, Any]:
+        """重开所有本机播放端（内置实现；调用方必须已持有 _apply_lock）。
 
         ★ 2026-10-26 用户：其他终端（蓝牙/WiFi）连上后没声音，去 Windows 声音里
           切换几下输出就恢复，至少 7 个版本如此。自动看门狗会处理“打开着但不再
@@ -2968,6 +5408,11 @@ class AudioMixingNode:
         for rid in list(self.sender.sessions.keys()):
             if rid not in wanted_ids:
                 self.sender.remove(rid)
+                try:
+                    getattr(self, '_session_first_seen', {}).pop(rid, None)
+                    getattr(self, '_session_seen_obj', {}).pop(rid, None)
+                except Exception:
+                    pass
                 entry = self._senders_blocked.get(rid)
                 if isinstance(entry, dict) and entry.get('source_error'):
                     self._senders_blocked.pop(rid, None)
@@ -3003,16 +5448,33 @@ class AudioMixingNode:
                            and session.host == target.host
                            and session.port == target_port
                            and have_codec == int(want_codec)
-                           and int(getattr(session, 'frames_per_packet', -1)) == int(expect_frames)
-                           and getattr(session, 'quality_preset', None) == want_q)
+                           and int(getattr(session, 'frames_per_packet', -1)) == int(expect_frames))
             if same_target and getattr(session, 'source_resolved', None) == resolved_key:
                 if session.gain != rule['gain']:
                     session.gain = rule['gain']
+                if getattr(session, 'target_node_id', None) != target.node_id:
+                    session.target_node_id = target.node_id
+                # ★ 2.54.13：均衡↔高音质 帧长/编码完全相同，只有码率/复杂度不同。
+                #   以前这里要求 quality_preset 相等，自动音质每切一次档就把所有发送会话
+                #   连同采集源重建一遍 → 对端 0.5~3 秒无声。现在原地更新编码器，不断流。
+                if getattr(session, 'quality_preset', None) != want_q:
+                    upd = getattr(session, 'set_audio_quality', None)
+                    if callable(upd):
+                        try:
+                            upd(int(qprof['opus_bitrate']), int(qprof['opus_complexity']))
+                        except Exception:
+                            pass
+                    session.quality_preset = want_q
                 continue
             if session is not None:
                 if sender_session_dead(session):
                     self._note_once('发送端 %s 没有启动，已自动重建' % rid)
                 self.sender.remove(rid)
+                try:
+                    getattr(self, '_session_first_seen', {}).pop(rid, None)
+                    getattr(self, '_session_seen_obj', {}).pop(rid, None)
+                except Exception:
+                    pass
             source = None
             try:
                 source = self._open_source(spec)
@@ -3057,6 +5519,18 @@ class AudioMixingNode:
             session.request_codec = want_codec
             session.source_key = source_key
             session.source_resolved = resolved_key
+            try:
+                getattr(self, '_session_first_seen', {}).pop(rid, None)
+                getattr(self, '_session_seen_obj', {}).pop(rid, None)
+            except Exception:
+                pass
+            # ★ 2026-12-18（深度找 bug）：`SenderSession.node_id` 是**本机** node_id
+            #   （用于派生稳定的 ssrc，同一发送端+路由重启后不变）；对端身份必须单独记。
+            #   以前 `_send_peer_stats` / `broadcast_receiver_state` 拿 `session.node_id`
+            #   当对端 id，真实会话里它永远是本机 id —— 所有发送会话挤进同一个键、
+            #   同一条统计被发两遍（一遍 sending=true 一遍 sending=false），
+            #   want_listen 用本机 id 查「智连」永远为假，多目标时只剩最后一台能收到。
+            session.target_node_id = target.node_id
             if not session.supported:
                 self.note('codec %s unavailable, falling back to pcm_s16' % rule['codec'])
                 session.codec = proto.CODEC_PCM_S16
@@ -3182,7 +5656,9 @@ class AudioMixingNode:
         self._sample_quality()
         try:
             from . import bluetooth as _bt_refresh
-            _bt_refresh.list_devices_cached(max_age=600.0 if _bt_refresh.held_count() else 20.0)
+            # ★ 2.54.29：后台刷新，不阻塞 apply_routes/reconcile 线程；周期 20→60 秒。
+            _bt_refresh.request_refresh_async(
+                max_age=600.0 if _bt_refresh.held_count() else 60.0)
             try:
                 loop = getattr(self, '_loop', None)
                 if loop is not None:
@@ -3204,6 +5680,60 @@ class AudioMixingNode:
                     self._pull_peer_routes()
         except Exception as exc:
             self._note_once(f'蓝牙列表刷新失败：{type(exc).__name__!s}: {exc!s}')
+
+    def _beacon_theme(self) -> dict[str, Any]:
+        """★ 2.52.18：随信标发给手机的主题（手机连上电脑后直接跟随）。"""
+        raw = getattr(self.config, "theme", None)
+        if not isinstance(raw, dict) or not raw:
+            return {}
+        appearance = str(raw.get("appearance") or "").strip().lower()
+        if appearance not in ("light", "dark"):
+            return {}
+
+        def _hex(value: Any) -> str:
+            text = str(value or "").strip().lower()
+            if len(text) == 7 and text.startswith("#"):
+                try:
+                    int(text[1:], 16)
+                    return text
+                except ValueError:
+                    return ""
+            return ""
+
+        base = str(raw.get("base") or "blue").strip().lower()
+        if base not in ("green", "blue", "purple", "orange"):
+            base = "blue"
+        c1 = _hex(raw.get("c1"))
+        c2 = _hex(raw.get("c2"))
+        custom = bool(raw.get("custom")) and bool(c1)
+        gradient = bool(raw.get("gradient", True)) if custom else True
+        if custom:
+            c2 = c2 or c1
+            if not gradient:
+                c2 = c1
+        # ★ 2026-12-20：流动灯效也随主题下发（手机同步开关/速度/颜色）。
+        flow = bool(raw.get("flow", True))
+        try:
+            flow_speed = int(round(float(raw.get("flow_speed", 8))))
+        except (TypeError, ValueError):
+            flow_speed = 8
+        flow_speed = max(2, min(20, flow_speed))
+        flow_c1 = _hex(raw.get("flow_c1"))
+        flow_c2 = _hex(raw.get("flow_c2"))
+        flow_c1, flow_c2 = sanitize_flow_colors(appearance, base, custom,
+                                                 c1 if custom else "", c2 if custom else "",
+                                                 flow_c1, flow_c2)
+        try:
+            theme_ts = int(raw.get("ts") or 0)
+        except (TypeError, ValueError):
+            theme_ts = 0
+        return {"appearance": appearance, "base": base, "custom": custom,
+                "c1": c1 if custom else "", "c2": c2 if custom else "",
+                "gradient": gradient,
+                "flow": flow, "flow_speed": flow_speed,
+                "flow_c1": flow_c1, "flow_c2": flow_c2,
+                # ★ 2.54.4：最后一次改主题的时间（手机与多电脑按 ts 选最新主题）
+                "ts": theme_ts}
 
     def _note_peer_seen(self, *keys: str) -> None:
         """记下"刚刚听到这台对端"（信标 / 统计包 / 它的音频流 / HTTP 探测成功都算）。"""
@@ -3450,17 +5980,26 @@ class AudioMixingNode:
                 return
         self._last_peer_stats = now
         try:
-            sessions = list(self.sender.sessions.values())
+            sessions = list(self.sender.sessions.items())
         except Exception:
             return
         targets = {}
-        for session in sessions:
+        for skey, session in sessions:
             # ★ 2026-11-04（第 11 条）：强制推送（刚建好发送会话 / 刚改路由）时，
             #   哪怕第一个音频包还没发出去也要送 listen_req —— 用户要的是"第一个包
             #   就能接上"，不是等统计攒够再通知。周期性统计仍只报已经出过包的对端。
             if int(getattr(session, 'packets_sent', 0) or 0) <= 0 and not force:
                 continue
-            peer_id = str(getattr(session, 'node_id', '') or '')
+            # ★ 2026-12-18（深度找 bug）：对端身份优先取创建会话时记下的
+            #   `target_node_id`。`session.node_id` 是本机 node_id（用来派生 ssrc），
+            #   以前当对端 id 用 → 键全是本机 id：多目标挤成一个、拼出的统计与
+            #   路由补发的那条互相矛盾（同一台对端一周期收两条，后一条 sending=false
+            #   / want_listen=false），`want_listen` 查本机 id 也永远被智连门拦成 False。
+            peer_id = str(getattr(session, 'target_node_id', '') or '')
+            if not peer_id:
+                peer_id = str(getattr(session, 'node_id', '') or '')
+            if not peer_id and '|' in str(skey):
+                peer_id = str(skey).rsplit('|', 1)[1]
             key = peer_id or str(getattr(session, 'host', '') or '')
             if not key:
                 continue
@@ -3471,6 +6010,53 @@ class AudioMixingNode:
             targets.setdefault(key, info)
         for key, info in self._route_peer_targets().items():
             targets.setdefault(key, info)
+        # ★ 2026-12-19：本机给这台设备开了「智连」→ 即使现在没有路由/没在收发，也把
+        #   「本机已开智连」随统计报给它，让对端立即镜像成相互智连（无需两边各开一次）。
+        try:
+            for peer in self.registry.online(include_local=False):
+                try:
+                    allowed = self.smart_link_allows(peer.node_id, getattr(peer, 'name', ''))
+                except Exception:
+                    allowed = False
+                host = str(getattr(peer, 'host', '') or '')
+                port = int(getattr(peer, 'audio_port', 0) or 0)
+                peer_nid = str(getattr(peer, 'node_id', '') or '')
+                if not allowed:
+                    continue
+                if not host or port <= 0:
+                    continue
+                targets.setdefault(peer_nid or host, {
+                    'node_id': peer_nid, 'host': host, 'port': port,
+                    'sending': False, 'sent': 0, 'bytes': 0,
+                    'want_listen': False, 'smart_only': True,
+                })
+                self._smart_last_on[peer_nid or host] = {
+                    'at': now, 'host': host, 'port': port, 'node_id': peer_nid}
+            # 曾经报过 smart_link=true、现在关掉了：短时继续发 false，让对端镜像关闭。
+            for key, saved in list(self._smart_last_on.items()):
+                host = str(saved.get('host') or '')
+                port = int(saved.get('port') or 0)
+                if not host or port <= 0:
+                    self._smart_last_on.pop(key, None)
+                    continue
+                node_id = str(saved.get('node_id') or '')
+                still_on = False
+                if node_id:
+                    try:
+                        still_on = self.smart_link_allows(node_id, self._peer_name_of(node_id))
+                    except Exception:
+                        still_on = False
+                if not still_on:
+                    if now - float(saved.get('at') or 0.0) > 30.0:
+                        self._smart_last_on.pop(key, None)
+                        continue
+                    targets.setdefault(node_id or host, {
+                        'node_id': node_id, 'host': host, 'port': port,
+                        'sending': False, 'sent': 0, 'bytes': 0,
+                        'want_listen': False, 'smart_only': True,
+                    })
+        except Exception:
+            pass
         # ★ 2.42.1（B）：频道收听（from:"*"）没有一台具体的对端，上面两张表都会跳过，
         #   于是广播接收端**永远不回统计** —— 发送方只能看到"对端未上报"，
         #   哪怕音频已经收到了也说不清是"没建立流"还是"建立了但没出声"。
@@ -3576,6 +6162,12 @@ class AudioMixingNode:
             #   「静音档传音，手机调音量电脑那头不变」。现在只下发 last_nonzero。
             body['silent_vol_policy'] = 'last_nonzero'
             body['silent_vol_policy_req'] = int(getattr(self, '_silent_policy_seq', 0) or 0)
+            # ★ 2026-12-19：本机对这台设备是否开了「智连」（对端据此镜像成相互智连）。
+            try:
+                body['smart_link'] = bool(self.smart_link_allows(
+                    peer_id, self._peer_name_of(peer_id) if peer_id else ''))
+            except Exception:
+                body['smart_link'] = False
             self._send_ctl(body, peer_id, host, int(info.get('port') or 0))
             continue
 
@@ -3772,13 +6364,378 @@ class AudioMixingNode:
             pass
         return keys
 
+    def _handle_zone_control(self, msg: dict[str, Any]) -> None:
+        """处理私域控制消息（邀请 / 申请 / 角色 / 移出 / 退出）。"""
+        typ = str(msg.get("_type") or "").strip().upper()
+        if not typ.startswith("ZONE_"):
+            return
+        now = time.monotonic()
+        at = float(msg.get("_at") or 0.0)
+        src = str(msg.get("_from") or "")
+        host = src.split(":", 1)[0]
+        req_raw = msg.get("req")
+        req_key = str(req_raw) if req_raw is not None else ""
+        dedup = (src, typ, round(at, 4), req_key)
+        if dedup in self._zone_ctl_seen:
+            return
+        self._zone_ctl_seen[dedup] = now
+        from_id = str(msg.get("from") or msg.get("node") or "").strip()
+        if not from_id and host:
+            try:
+                from_id = str(self._node_id_for_host(host) or "")
+            except Exception:
+                from_id = ""
+        name = str(msg.get("from_name") or msg.get("name") or from_id or host or "设备")
+
+        if typ == "ZONE_JOIN_REQUEST":
+            # ★ 2.54.33：手机自动化「请求加入私域」→ 触发电脑端「收到加入私域请求」自动化，
+            #   由电脑规则里的「邀请指定设备加入私域」向请求方发邀请；规则目标不匹配则跳过。
+            if not from_id and not host:
+                return
+            if from_id and str(from_id) == str(self.node_id):
+                return
+            try:
+                peer = None
+                if from_id:
+                    peer = self.registry.get(from_id)
+                if peer is None and host:
+                    peer = self.registry.resolve(host)
+                if peer is None:
+                    self.note("收到「%s」加入私域请求，但找不到对应在线设备" % name)
+                    return
+            except Exception:
+                return
+            requester = {"node_id": from_id, "host": host, "name": name}
+            try:
+                res = self.run_automations(automation.TRIGGER_ZONE_JOIN_REQUEST,
+                                           wait=True, requester=requester)
+                if not res.get("count"):
+                    self.note("收到「%s」加入私域请求，但电脑端没有配置「收到加入私域请求」自动化规则" % name)
+                elif not res.get("ok"):
+                    self.note("处理「%s」加入私域请求时部分步骤失败：%s" % (
+                        name, "；".join(str(r.get("error") or r.get("note") or "")
+                                       for r in (res.get("results") or []) if not r.get("ok"))))
+            except Exception as exc:
+                self._note_once("处理加入私域请求失败（已忽略）：%s" % exc)
+            return
+
+        if typ == "ZONE_VOL":
+            # ★ 2.54.3：对端把「我」的域音量改了（音量在所有域设备间同步）。
+            if not self._zone_in_domain():
+                return
+            try:
+                vol = float(msg.get("vol"))
+            except (TypeError, ValueError):
+                return
+            if vol != vol or vol < 0.0:
+                return
+            vol = round(max(0.0, min(2.0, vol)), 3)
+            try:
+                peer = self.registry.get(from_id) or self.registry.resolve(host)
+            except Exception:
+                peer = None
+            if peer is None or not self._zone_target_is_member(peer):
+                return
+            try:
+                cur = float(getattr(self.config, "zone_local_gain", 1.0))
+            except (TypeError, ValueError):
+                cur = 1.0
+            if abs(cur - vol) < 0.005:
+                return
+            self.config.zone_local_gain = vol
+            self._zone_commit(persist=True,
+                              note_text="域：「%s」把本机音量调到 %d%%" % (name, int(round(vol * 100))))
+            return
+
+        if typ == "ZONE_INVITE":
+            if not self._zone_on():
+                # ★ 2.54：域关闭 = 完全隐身，不接受任何域的邀请/加入。
+                self._zone_send({"t": "zone_invite_resp", "req": req_raw, "action": "reject",
+                                 "reason": "本机没有打开域功能"}, from_id, host)
+                return
+            if self._zone_is_server():
+                self._zone_send({"t": "zone_invite_resp", "req": req_raw, "action": "reject",
+                                 "reason": "本机正在主持私域"}, from_id, host)
+                return
+            if self._zone_joined():
+                if str(self.config.zone_master) == from_id:
+                    return  # 已经在这个服务端的私域里，忽略重复邀请
+                self._zone_send({"t": "zone_invite_resp", "req": req_raw, "action": "reject",
+                                 "reason": "本机已在其它私域中"}, from_id, host)
+                return
+            keys = self._zone_control_keys(from_id, name, host)
+            trusted_match = self._zone_match_entries(getattr(self.config, "zone_trusted", []), keys)
+            if trusted_match is False:
+                self._zone_send({"t": "zone_invite_resp", "req": req_raw, "action": "reject",
+                                 "reason": "服务端不在本机可信私域白名单"}, from_id, host)
+                return
+            try:
+                inv_port = int(msg.get("port") or 0)
+            except (TypeError, ValueError):
+                inv_port = 0
+            if not (1024 <= inv_port <= 65534):
+                inv_port = 0
+            # ★ 2.75（用户第 3 条）：双方白名单互相明确命中 → 自动接受（类似智连）；
+            #   只要任一方是空名单/不包含对方，就仍走手动同意。
+            mutual = bool(msg.get("wl")) and trusted_match is True
+            self._zone_invites[req_key] = {
+                "req": req_raw, "from": from_id, "from_name": name,
+                "host": host, "at": now, "port": inv_port, "mutual": mutual,
+            }
+            while len(self._zone_invites) > 4:
+                oldest = min(self._zone_invites, key=lambda k: self._zone_invites[k].get("at", 0.0))
+                self._zone_invites.pop(oldest, None)
+            return
+
+        if typ == "ZONE_INVITE_CANCEL":
+            inv = self._zone_invites.get(req_key)
+            if inv is not None and (not inv.get("from") or inv.get("from") == from_id):
+                self._zone_invites.pop(req_key, None)
+            return
+
+        if typ == "ZONE_INVITE_RESP":
+            if not self._zone_is_server():
+                return
+            inv = self._zone_out_invites.get(req_key)
+            if inv is None:
+                return
+            self._zone_out_invites.pop(req_key, None)
+            action = str(msg.get("action") or "").strip().lower()
+            target_name = inv.get("target_name") or name or "设备"
+            if action == "accept":
+                keys = self._zone_control_keys(from_id, name, host)
+                if self._zone_match_entries(getattr(self.config, "zone_whitelist", []), keys) is False:
+                    rows = self._zone_peer_rows()
+                    row = self._zone_find_row(rows, inv.get("target") or from_id)
+                    if row is not None:
+                        self._zone_kick_target(row, "不在私域白名单")
+                    self.note("「%s」同意加入，但它不在私域白名单中，已拒绝" % target_name)
+                else:
+                    self.note("「%s」已同意加入私域" % target_name)
+            else:
+                reason = str(msg.get("reason") or "对方拒绝邀请")
+                self.note("「%s」拒绝加入私域：%s" % (target_name, reason))
+            return
+
+        if typ == "ZONE_APPLY":
+            # ★ 2.75（用户第 1 条）：私域只能由服务端邀请加入，主动申请一律拒绝（兼容旧端提示）。
+            self._zone_send({"t": "zone_apply_resp", "req": req_raw, "action": "reject",
+                             "reason": "私域只能由服务端邀请加入，不支持主动申请"}, from_id, host)
+            return
+
+        if typ == "ZONE_APPLY_RESP":
+            oa = self._zone_out_apply
+            if not oa or str(oa.get("req")) != req_key:
+                return
+            self._zone_out_apply = None
+            action = str(msg.get("action") or "").strip().lower()
+            if action == "accept":
+                try:
+                    jport = int(msg.get("port") or 0)
+                except (TypeError, ValueError):
+                    jport = 0
+                self.zone_join(str(oa.get("master") or from_id), host=host,
+                               name=str(oa.get("master_name") or name), port=jport)
+            else:
+                reason = str(msg.get("reason") or "服务端拒绝加入申请")
+                self._zone_apply_error = "加入私域被拒绝：%s" % reason
+                self.note(self._zone_apply_error)
+            return
+
+        if typ == "ZONE_PORT":
+            # ★ 2.54：服务端协商私域专用端口 → 成员统一切换收发端口。
+            if not self._zone_joined() or from_id != str(self.config.zone_master or ""):
+                return
+            try:
+                port = int(msg.get("port") or 0)
+            except (TypeError, ValueError):
+                return
+            if not (1024 <= port <= 65534):
+                return
+            if port != int(getattr(self.config, "zone_port", 0) or 0):
+                self._zone_set_private_port(port)
+            return
+
+        if typ == "ZONE_ROLE":
+            # ★ 2.54.3：允许同一域内任意设备把本机切到「出声 / 激活」（控制哪台设备出声哪台才出声）。
+            if not self._zone_in_domain():
+                return
+            try:
+                peer = self.registry.get(from_id) or self.registry.resolve(host)
+            except Exception:
+                peer = None
+            if peer is None or not self._zone_target_is_member(peer):
+                return
+            try:
+                st = int(msg.get("state") or 0)
+            except (TypeError, ValueError):
+                return
+            if st not in (1, 2):
+                return
+            label = {1: "激活", 2: "出声"}.get(st, "激活")
+            self._zone_apply_role(st, None, persist=True,
+                                  note_text="「%s」把本机域角色设为「%s」" % (name, label))
+            return
+
+        if typ == "ZONE_KICK":
+            if not self._zone_joined() or from_id != str(self.config.zone_master or ""):
+                return
+            reason = str(msg.get("reason") or "")
+            text = "已被服务端移出私域" + ("：%s" % reason if reason else "")
+            self.zone_leave(notify=False, persist=True, note_text=text)
+            return
+
+        if typ == "ZONE_LEAVE":
+            if not self._zone_is_server():
+                return
+            keys = {"node_id": from_id, "host": host, "name": name}
+            for key, inv in list(self._zone_out_invites.items()):
+                if self._zone_row_matches_targets(keys, inv.get("target"), inv.get("host"),
+                                                  inv.get("target_name")):
+                    self._zone_out_invites.pop(key, None)
+            for key, app in list(self._zone_applies.items()):
+                if str(app.get("from") or "") == from_id or (host and app.get("host") == host):
+                    self._zone_applies.pop(key, None)
+            self.note("「%s」已退出私域" % name)
+            return
+
+    def _adopt_theme_dict(self, raw: Any, ts: int, source_label: str = '') -> bool:
+        """★ 2.55：把一份对端主题规整后按 ts 采纳（只有比本机更新才采纳）；返回是否采纳。"""
+        norm = normalize_peer_theme(raw, ts)
+        if norm is None:
+            return False
+        old_raw = getattr(self.config, 'theme', None)
+        try:
+            old_ts = int(old_raw.get('ts') or 0) if isinstance(old_raw, dict) else 0
+        except (TypeError, ValueError):
+            old_ts = 0
+        if int(norm.get('ts') or 0) <= old_ts:
+            return False
+        self.config.theme = norm
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        try:
+            if source_label:
+                self.note('已同步「%s」的主题' % source_label)
+        except Exception:
+            pass
+        return True
+
+    def _handle_theme_control(self, msg: dict[str, Any]) -> None:
+        """★ 2.54.4：收到对端的主题同步（t=theme）。
+
+        规则：手机在「点对点同时连着 A/B 电脑」时选它们中最后一次改主题的那套，
+        再把这套发给其余电脑；这里比较 ts，只有更新的主题才采纳（同样或更旧忽略，避免回环）。
+        """
+        from_src = str(msg.get('_from') or '')
+        host = from_src.split(':')[0]
+        from_id = str(msg.get('from') or msg.get('node') or '').strip()
+        peer = None
+        try:
+            peer = (self.registry.get(from_id) if from_id else None) or self.registry.resolve(host)
+        except Exception:
+            peer = None
+        if peer is None:
+            return
+        raw = msg.get('theme')
+        if not isinstance(raw, dict):
+            raw = msg
+        try:
+            ts = int(msg.get('ts') or raw.get('ts') or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        try:
+            pname = str(getattr(peer, 'name', '') or '') or from_id or host
+        except Exception:
+            pname = ''
+        self._adopt_theme_dict(raw, ts, pname)
+
+    def _zone_follow_theme(self) -> bool:
+        """★ 2.55：同一域内的电脑跟随另一台电脑最后修改的主题（与手机端同一口径）。
+
+        <ul>
+          <li>私域服务端：以本机主题为准，不跟随成员；</li>
+          <li>私域成员：只跟随服务端（zone_master）；</li>
+          <li>公域：跟随域内在线公域设备中 theme.ts 最大的那套（最后改的赢）。</li>
+        </ul>
+        只有比本机 theme.ts 更新才采纳，避免回环；对端主题来自信标里的 theme（PC 信标携带）。
+        """
+        if not self._zone_in_domain():
+            return False
+        local_raw = getattr(self.config, 'theme', None)
+        try:
+            local_ts = int(local_raw.get('ts') or 0) if isinstance(local_raw, dict) else 0
+        except (TypeError, ValueError):
+            local_ts = 0
+        mode = self._zone_mode()
+        if mode == 'private' and self._zone_is_server():
+            return False
+        master = str(getattr(self.config, 'zone_master', '') or '').strip()
+        chosen = None
+        chosen_ts = local_ts
+        try:
+            peers = self.registry.online(include_local=False)
+        except Exception:
+            peers = []
+        for peer in peers:
+            try:
+                if not self._zone_peer_enabled(peer):
+                    continue
+                theme = getattr(peer, 'theme', None)
+                if not isinstance(theme, dict) or not theme.get('appearance'):
+                    continue
+                p_ts = int(getattr(peer, 'theme_ts', 0) or theme.get('ts') or 0)
+                if p_ts <= chosen_ts:
+                    continue
+                if mode == 'private':
+                    if not master:
+                        continue
+                    matches_master = (str(getattr(peer, 'node_id', '') or '') == master
+                                      or str(getattr(peer, 'device_id', '') or '') == master
+                                      or master in (getattr(peer, 'alias_ids', None) or []))
+                    if not matches_master or self._zone_peer_mode(peer) != 'private':
+                        continue
+                else:
+                    if self._zone_peer_mode(peer) != 'public':
+                        continue
+                chosen = peer
+                chosen_ts = p_ts
+            except Exception:
+                continue
+        if chosen is None:
+            return False
+        label = str(getattr(chosen, 'name', '') or '') or str(getattr(chosen, 'node_id', '') or '')
+        return self._adopt_theme_dict(getattr(chosen, 'theme', None), chosen_ts, label)
+
     def _handle_peer_requests(self) -> None:
         '''处理对端发来的 T_STATS：① 它请我听它 → 自动建路由（可撤销）；② 共享增益。'''
 
         now = time.monotonic()
         messages = self._control_messages()
         for msg in messages:
-            if str(msg.get('_type') or '') != 'STATS':
+            mtype = str(msg.get('_type') or '').strip().upper()
+            if mtype == 'AUTOMATION_SHARE_ACK':
+                try:
+                    self._handle_automation_share_ack(msg)
+                except Exception as exc:
+                    self._note_once('处理自动化分享回执失败（已忽略）：%s' % exc)
+                continue
+            if mtype.startswith('ZONE_'):
+                try:
+                    self._handle_zone_control(msg)
+                except Exception as exc:
+                    self._note_once('处理私域控制消息失败（已忽略）：%s' % exc)
+                continue
+            if mtype == 'THEME':
+                # ★ 2.54.4：手机（或同连接的对端）把它选中的最新主题同步过来
+                try:
+                    self._handle_theme_control(msg)
+                except Exception as exc:
+                    self._note_once('处理主题同步消息失败（已忽略）：%s' % exc)
+                continue
+            if mtype != 'STATS':
                 continue
             at = float(msg.get('_at') or 0.0)
             if at <= getattr(self, '_handled_stats_at', 0.0):
@@ -3822,6 +6779,27 @@ class AudioMixingNode:
                             keys.add(str(alias))
                     for key in keys:
                         self._peer_rx_report[key] = report
+            # ★ 2026-12-19（用户）：点对点模式下两个设备的「智连」相互生效。
+            #   对端在统计包里带 smart_link（它是否对本机开了智连）；本机镜像它的
+            #   开关状态 → 任意一端打开，另一端卡片也亮、双向自动收听/请求都放行。
+            if node_id and 'smart_link' in msg:
+                raw_smart = msg.get('smart_link')
+                if isinstance(raw_smart, bool):
+                    remote_smart = raw_smart
+                elif isinstance(raw_smart, (int, float)):
+                    remote_smart = bool(raw_smart)
+                else:
+                    remote_smart = str(raw_smart or '').strip().lower() in ('1', 'true', 'yes', 'on')
+                raw_b = msg.get('broadcast')
+                peer_broadcast = raw_b if isinstance(raw_b, bool) else str(raw_b or '').strip().lower() in ('1', 'true', 'yes', 'on')
+                # 对端正在广播时它的 smart_link=false 只表示「广播中不可用」，不是关闭；
+                # 不能据此把本机开关也清掉。
+                if remote_smart or not peer_broadcast:
+                    try:
+                        if self._mirror_remote_smart(node_id, name, host, remote_smart):
+                            self.push_peer_stats_now()
+                    except Exception as exc:
+                        self._note_once('镜像对端智连状态失败（已忽略）：%s' % exc)
             if bool(msg.get('want_listen')):
                 self._grant_listen_request(node_id, name, host)
             elif node_id:
@@ -3851,10 +6829,32 @@ class AudioMixingNode:
                         self._peer_send_mode.pop(key, None)
             if bool(msg.get('want_bt')):
                 self._request_bluetooth(node_id, name)
+            # ★ 2026-12-18（深度找 bug）：gain / gain_rx 是局域网控制消息里的
+            #   未可信字段。原来直接 float(...) —— 遇到 "abc" 这类坏值会在
+            #   `_apply_routes_once` 里抛 ValueError，而 `_handled_stats_at` 要等
+            #   整批处理完才前移，于是这条坏消息每一拍（0.5 秒）都被重新处理、
+            #   每一拍都抛：路由调和、发送端/播放端更新从此**永久停摆**。
+            #   现在坏值只忽略这一项，绝不让一条消息卡死整条调和链。
             if msg.get('gain') is not None and node_id:
-                self._apply_shared_gain(node_id, 'in', float(msg['gain']), self._as_ms(msg.get('gain_ts')))
+                try:
+                    gain_in = float(msg['gain'])
+                except (TypeError, ValueError):
+                    gain_in = None
+                if gain_in is not None:
+                    try:
+                        self._apply_shared_gain(node_id, 'in', gain_in, self._as_ms(msg.get('gain_ts')))
+                    except Exception as exc:
+                        self._note_once('处理对端共享增益失败（已忽略）：%s' % exc)
             if msg.get('gain_rx') is not None and node_id:
-                self._apply_shared_gain(node_id, 'out', float(msg['gain_rx']), self._as_ms(msg.get('gain_rx_ts')))
+                try:
+                    gain_out = float(msg['gain_rx'])
+                except (TypeError, ValueError):
+                    gain_out = None
+                if gain_out is not None:
+                    try:
+                        self._apply_shared_gain(node_id, 'out', gain_out, self._as_ms(msg.get('gain_rx_ts')))
+                    except Exception as exc:
+                        self._note_once('处理对端共享增益失败（已忽略）：%s' % exc)
             if msg.get('vol') is None:
                 continue
             if not node_id:
@@ -3873,7 +6873,7 @@ class AudioMixingNode:
                 self._peer_volume[key] = value, now
             phone: dict[str, Any] = {}
             for key in ('vol_q14', 'gain_q14', 'total_q14', 'raw_peak', 'post_peak',
-                        'sys_q14', 'sys_mute'):
+                        'sys_q14', 'sys_mute', 'cap_drop'):
                 if msg.get(key) is not None:
                     try:
                         phone[key] = round(float(msg[key]), 4)
@@ -4327,13 +7327,38 @@ class AudioMixingNode:
             return False
         return bool(self._channel_mute_identity_keys(node_id) & muted)
 
+    def _zone_peer_is_member(self, node_id: str) -> bool:
+        """域音频准入：公域=只收打开域且在公域的设备；私域=只收同一私域成员。"""
+        nid = str(node_id or "").strip()
+        if not nid:
+            return False
+        try:
+            peer = self.registry.get(nid) or self.registry.resolve(nid)
+        except Exception:
+            peer = None
+        if peer is None:
+            return False
+        return self._zone_target_is_member(peer)
+
     def _channel_stream_is_accepted(self, node_id: str) -> bool:
         '''★ 2.42.2（第 2 条）广播口准入：频道在「收听」且这台设备没被点成「不听」。
 
         与具名路由、点对点声明完全无关 —— 一条的放行/拒收不会影响另一条。
         ★ 2.46.25：逐设备开关在**收包时**判定，所以点一下立刻生效，不用等流重建。
+        ★ 2026-12-20：私域激活时广播口承载私域全双工声音 —— 只收同一私域成员。
         '''
+        if self._zone_active():
+            if not self._zone_peer_is_member(node_id):
+                return False
+            return not self._channel_peer_is_muted(node_id)
         if not bool(self.config.listen):
+            return False
+        # ★ 2.54：域关闭（或普通听广播）时，不能听到任何打开域的设备（公域或私域）的声音。
+        try:
+            peer = self.registry.get(node_id) or self.registry.resolve(node_id)
+        except Exception:
+            peer = None
+        if self._zone_peer_declares_zone(peer):
             return False
         return not self._channel_peer_is_muted(node_id)
 
@@ -4351,6 +7376,13 @@ class AudioMixingNode:
         nid = str(node_id or '')
         if not nid:
             return True
+        # ★ 2.75（用户第 2 条）：已开启域/私域的设备不走点对点口（它们的域声音走域/广播口）。
+        try:
+            peer = self.registry.get(nid) or self.registry.resolve(nid)
+        except Exception:
+            peer = None
+        if self._zone_peer_declares_zone(peer):
+            return False
         # ★ 2026-11-06（第 1 条，回归到 BUG-20261104-04）：勾「只听」不等于放行点对点。
         #   v2.28 为了修"只听下彻底没声"把这里改成一律放行，结果没开「收听」的手机
         #   也能把点对点流灌进频道通配路由 —— 声音是进来了，但走的是"频道"那条
@@ -4597,6 +7629,55 @@ class AudioMixingNode:
             return str(getattr(best, 'node_id', '') or '')
         return ''
 
+    def _mirror_remote_smart(self, node_id: str, name: str, host: str, on: bool) -> bool:
+        """对端说它对本机开了/关了智连 → 本机镜像同一份名单（点对点相互智连）。
+
+        返回 True 表示本机名单真的变了（调用方据此立即推统计把新状态发回去）。
+        · 开启：对端打开 → 本机也加入这台设备（双向自动收听/赠送都放行，不需要两边各开一次）。
+        · 关闭：只有**先看到过对端 true、现在变成 false** 才镜像关闭；首次收到 false
+          不撤销本机刚打开的开关（否则请求还没到对端时，对方上一轮 false 会把本机开关弹掉）。
+        · 广播模式下不镜像（智连只服务点对点）。
+        """
+        if bool(getattr(self.config, 'broadcast', False)):
+            return False
+        peer_key = str(node_id or host or '').strip().lower()
+        if not peer_key:
+            return False
+        prev = self._peer_smart_seen.get(peer_key)
+        self._peer_smart_seen[peer_key] = bool(on)
+        keys = [str(x).strip() for x in (getattr(self.config, 'smart_link', None) or []) if str(x).strip()]
+        low = {k.lower() for k in keys}
+        if on:
+            add: list[str] = []
+            for value in (node_id, name):
+                text = str(value or '').strip()
+                if text and text.lower() not in low and text not in add:
+                    add.append(text)
+            if not add:
+                return False
+            self.config.smart_link = (keys + add)[:16]
+            try:
+                self.config.save()
+            except Exception:
+                pass
+            self.note('「智连」相互生效：%s 那边已开启，本机同步打开' % (name or node_id or host))
+            return True
+        if prev is not True:
+            return False
+        targets = {str(v).strip().lower() for v in (node_id, name) if str(v).strip()}
+        if not targets:
+            return False
+        kept = [k for k in keys if k.lower() not in targets]
+        if len(kept) == len(keys):
+            return False
+        self.config.smart_link = kept
+        try:
+            self.config.save()
+        except Exception:
+            pass
+        self.note('「智连」相互关闭：%s 那边已关闭，本机同步关闭' % (name or node_id or host))
+        return True
+
     def smart_link_keys(self) -> set[str]:
         """开了「智连」的设备（node_id / 名字，小写）。
 
@@ -4647,6 +7728,11 @@ class AudioMixingNode:
         self.note(f'「智连」{'已开' if on else '已关'!s}：{name or node_id!s}')
         try:
             self.apply_smart_link_now()
+        except Exception:
+            pass
+        # ★ 2026-12-19：立刻把「本机对这台设备是否开了智连」随统计报过去，对端镜像成相互智连。
+        try:
+            self.push_peer_stats_now()
         except Exception:
             pass
         return {'ok': True, 'smart_link': kept, 'on': bool(on)}
@@ -5199,23 +8285,45 @@ class AudioMixingNode:
         `find_device()`：它还会按 id 匹配，而 Windows 后端给端点编号，
         于是一台早就不在送声音的手机也能"解析"到恰好占了那个编号的随便哪块设备
         （这正是以前把耳机当成音源、还被反馈保护判成啸叫的原因）。
-        """
-        names = {d.name.strip().lower() for d in self.devices
-                 if d.kind == audio_base.KIND_SOURCE and d.name}
-        try:
-            # 外加一份现列的清单：手机刚开始送声音时，先出现在这里，
-            # 比周期性刷新更快一步（周期刷新最多 4 秒一次）。
-            names |= {d.name.strip().lower() for d in audio_base.list_all_devices()
-                      if d.kind == audio_base.KIND_SOURCE and d.name}
-        except Exception:
-            pass
-        try:
-            # ★ 2026-10-26：部分 Intel/Realtek 蓝牙驱动把 A2DP SNK 端点标成 active，
-            #   但 WASAPI 的 ACTIVE 枚举里没有它。名字要认，采集端再按注册表 id 打开。
-            from . import bluetooth as _bt
 
-            names |= {str(e.get("name") or "").strip().lower()
-                      for e in _bt.mmdevice_endpoints("") if e.get("active")}
+        ★ 2.52.17：WASAPI 枚举 + 蓝牙注册表端点清单做 2 秒短缓存（见
+        `_fresh_device_list`），否则每次 `/api/status` 要枚举两轮、耗时 55~70ms。
+        手机刚开始送声音（netmic）不在缓存里等 —— 那只是一个加锁取列表的极便宜
+        调用，每次都现取，保证手机一开送就能被认出来。
+        """
+        now = time.monotonic()
+        fn = audio_base.list_all_devices
+        own = self.devices
+        cache = getattr(self, "_capture_names_cache", None)
+        if (isinstance(cache, dict) and cache.get("fn") is fn
+                and cache.get("own") is own
+                and now - float(cache.get("at") or 0.0) < 2.0):
+            names = set(cache.get("names") or ())
+        else:
+            names = {d.name.strip().lower() for d in self.devices
+                     if d.kind == audio_base.KIND_SOURCE and d.name}
+            try:
+                # 外加一份现列的清单（短缓存内复用）：手机刚开始送声音时，
+                # 先出现在这里，比周期性刷新更快一步（周期刷新最多 4 秒一次）。
+                names |= {d.name.strip().lower() for d in self._fresh_device_list()
+                          if d.kind == audio_base.KIND_SOURCE and d.name}
+            except Exception:
+                pass
+            try:
+                # ★ 2026-10-26：部分 Intel/Realtek 蓝牙驱动把 A2DP SNK 端点标成 active，
+                #   但 WASAPI 的 ACTIVE 枚举里没有它。名字要认，采集端再按注册表 id 打开。
+                from . import bluetooth as _bt
+
+                names |= {str(e.get("name") or "").strip().lower()
+                          for e in _bt.mmdevice_endpoints("") if e.get("active")}
+            except Exception:
+                pass
+            self._capture_names_cache = {"fn": fn, "own": own, "at": now,
+                                         "names": set(names)}
+        try:
+            from .audio.backends import netmic as _netmic
+            names |= {str(m.name or "").strip().lower()
+                      for m in _netmic.active() if str(m.name or "").strip()}
         except Exception:
             pass
         return names
@@ -5234,7 +8342,7 @@ class AudioMixingNode:
         missing: list[str] = []
         names = self._local_capture_names()
         for selector in [str(s).strip() for s in self.config.channel_sources if str(s).strip()]:
-            if selector.lower() in names:
+            if self._is_system_sound_token(selector) or selector.lower() in names:
                 usable.append(selector)
             else:
                 missing.append(selector)
@@ -5413,7 +8521,13 @@ class AudioMixingNode:
                 "reason": "",
             }
             if entry["is_local"]:
-                stat = self._capture_stat_for(name)
+                lookup = name
+                if self._is_system_sound_token(name):
+                    try:
+                        lookup = (self._resolve_channel_selectors([name]) or [name])[0]
+                    except Exception:
+                        lookup = name
+                stat = self._capture_stat_for(lookup)
                 state, reason, _definite = self._capture_data_state(stat)
                 entry.update({
                     "state": state,
@@ -5973,16 +9087,31 @@ class AudioMixingNode:
             pass
         return False
 
+    # ★ 2.76：「声音总控」里的域虚拟节点（@zone 输出 / zone 音源行）。
+    def _multi_zone_output_entry(self) -> dict[str, Any] | None:
+        for item in list(getattr(self.config, "multi_out_devices", None) or []):
+            if str(item.get("device") or "").strip() == "@zone":
+                return item
+        return None
+
+    def _multi_zone_source_configured(self) -> bool:
+        for item in list(getattr(self.config, "multi_out_devices", None) or []):
+            for src in (item.get("sources") or []):
+                if isinstance(src, dict) and str(src.get("kind") or "").strip().lower() == "zone":
+                    return True
+        return False
+
     def set_multi_out(self, devices: list[dict[str, Any]], *,
                       gain_only: bool = False) -> None:
         """设置"本机多设备输出"的设备清单，并立刻生效。
 
         ★ Q2 改（2026-11-16 用户）：默认设备永远按「直出」算，不存进复制清单，
           避免它同时出现在清单里、又被系统直接播放 —— 那就是双声。
-          锁默认设备是可选动作：`multi_lock_device` 为空就完全不碰系统设置。
+        ★ 2026-12-19：锁默认播放 / 还原默认播放整套已按用户要求删除，
+          本方法不再改 Windows 默认设备；「全部停止」= 只保留默认设备直出。
 
         ★ 2.46.9：`gain_only=True` 是面板拖动音量滑杆的快速路径。它只把音量合并进
-          现有配置并让运行中的输出就地改增益，**不碰系统默认设备、不写配置文件**
+          现有配置并让运行中的输出就地改增益，**不写配置文件**
           —— 否则每 180ms 一次会反复枚举播放端点并写盘（正是蓝牙卡顿的老坑）。
         """
         try:
@@ -5995,21 +9124,14 @@ class AudioMixingNode:
             return
         self.config.multi_out_devices = clean
         self._apply_multi_out()
-        lock_name = str(getattr(self.config, "multi_lock_device", "") or "").strip()
-        try:
-            if clean and lock_name:
-                result = self.lock_multi_default()
-                if not result.get("ok") and result.get("error"):
-                    self.note(result["error"])
-            elif getattr(self.config, "multi_lock_active", False):
-                # 清单清空、或用户把「锁定目标」改回「不锁」——把系统默认还回去。
-                result = self.restore_multi_default()
-                if not result.get("ok") and result.get("error"):
-                    self.note(result["error"])
-        except Exception as exc:
-            self.note("处理系统默认播放设备时出错：%s" % exc)
         try:
             self.save_config()
+        except Exception:
+            pass
+        # ★ 2.76：域虚拟节点/域音源行变化后，立刻对齐域发送源与域播放静音（不等下一拍）。
+        try:
+            if self._zone_active():
+                self.apply_routes()
         except Exception:
             pass
 
@@ -6032,112 +9154,6 @@ class AudioMixingNode:
                 item["gain"] = wanted[name]
         self._apply_multi_out()
 
-    # ---- ★ Q2：多耳机 = 锁系统默认播放设备 ----
-    def multi_lock_status(self, devices: list | None = None) -> dict[str, Any]:
-        """当前锁定状态（读真实系统默认设备，不显示"勾选意愿"）。
-
-        ``devices`` 是调用方已经枚举好的一份设备快照，用于面板每秒轮询时
-        避免重复枚举（每次枚举都会打开所有端点读格式，包括蓝牙）。
-        """
-        from .audio import defaultdev
-
-        original = dict(getattr(self.config, "multi_lock_original", None) or {})
-        active = bool(getattr(self.config, "multi_lock_active", False))
-        name = str(getattr(self.config, "multi_lock_device", "") or "")
-        current = defaultdev.current_default_render(devices) or {}
-        target, candidates = (defaultdev.find_render_endpoint(name, devices)
-                              if name else (None, []))
-        pinned = bool(target and current.get("id") and current.get("id") == target.get("id"))
-        # 异常退出后：状态还是 active、系统默认仍钉在目标上、但原设备还没还原。
-        needs_restore = bool(active and pinned and original.get("id")
-                             and original.get("id") != current.get("id"))
-        return {
-            "platform_ok": sys.platform == "win32",
-            "device": name,
-            "optional": True,
-            "target": target or {},
-            "original": original,
-            "current": current,
-            "active": active,
-            "locked_now": bool(active and pinned),
-            "needs_restore": needs_restore,
-            "candidates": candidates,
-        }
-
-    def lock_multi_default(self, device: str | None = None) -> dict[str, Any]:
-        """把系统默认播放锁到 device（默认取配置里的 multi_lock_device）。"""
-        from .audio import defaultdev
-
-        if sys.platform != "win32":
-            return {"ok": False, "error": "只有 Windows 需要锁系统默认播放设备"}
-        name = str(device or getattr(self.config, "multi_lock_device", "") or "").strip()
-        if not name:
-            # ★ Q2 改：默认不锁。没选目标时不该报错，也不该去猜「AUDIO音频」。
-            return {"ok": True, "note": "没有选择锁定目标（默认不锁）", "optional": True}
-        target, candidates = defaultdev.find_render_endpoint(name)
-        if not target:
-            msg = ("系统里没有找到名为「%s」的播放设备，未锁定。当前可用：%s"
-                   % (name, "、".join(candidates) or "（一个都没枚举到）"))
-            self._lock_audit("锁定失败：%s" % msg)
-            return {"ok": False, "error": msg, "candidates": candidates}
-        current = defaultdev.current_default_render() or {}
-        original = dict(getattr(self.config, "multi_lock_original", None) or {})
-        if not original.get("id") or original.get("id") == target.get("id"):
-            original = {"id": str(current.get("id") or ""), "name": str(current.get("name") or "")}
-        if current.get("id") == target.get("id"):
-            self.config.multi_lock_device = name
-            self.config.multi_lock_original = original
-            self.config.multi_lock_active = True
-            self._lock_audit("默认播放已经在「%s」，记为锁定（原设备=%s）"
-                             % (target["name"], original.get("name") or "未知"))
-            return {"ok": True, "note": "默认播放已经在「%s」" % target["name"],
-                    "target": target, "original": original}
-        err = defaultdev.set_default_render(str(target["id"]))
-        if err:
-            msg = "锁定「%s」失败：%s" % (target["name"], err)
-            self._lock_audit(msg)
-            return {"ok": False, "error": msg, "target": target}
-        self.config.multi_lock_device = name
-        self.config.multi_lock_original = original
-        self.config.multi_lock_active = True
-        self._lock_audit("默认播放已锁到「%s」（id=%s），原设备=「%s」（id=%s）"
-                         % (target["name"], target["id"],
-                            original.get("name") or "未知", original.get("id") or "未知"))
-        self.note("系统默认播放已锁到「%s」" % target["name"])
-        return {"ok": True, "note": "已锁到「%s」" % target["name"],
-                "target": target, "original": original}
-
-    def restore_multi_default(self) -> dict[str, Any]:
-        """把系统默认播放还原成锁之前的设备。"""
-        from .audio import defaultdev
-
-        original = dict(getattr(self.config, "multi_lock_original", None) or {})
-        if not str(original.get("id") or "").strip():
-            self.config.multi_lock_active = False
-            self.config.multi_lock_original = {}
-            return {"ok": True, "note": "没有记录到原来的默认设备，无需还原"}
-        err = defaultdev.set_default_render(str(original["id"]))
-        if err:
-            msg = ("还原默认播放到「%s」失败：%s"
-                   % (original.get("name") or original.get("id"), err))
-            self._lock_audit(msg)
-            return {"ok": False, "error": msg, "original": original}
-        name = original.get("name") or original.get("id")
-        self.config.multi_lock_active = False
-        self.config.multi_lock_original = {}
-        self._lock_audit("默认播放已还原为「%s」（id=%s）" % (name, original.get("id")))
-        self.note("系统默认播放已还原为「%s」" % name)
-        return {"ok": True, "note": "已还原为「%s」" % name, "original": original}
-
-    def _lock_audit(self, text: str) -> None:
-        """写进 launcher.log 留底（锁定/还原/失败都要有据可查）。"""
-        try:
-            from .webui import _autostart_log
-
-            _autostart_log(text)
-        except Exception:
-            pass
-
     def _apply_multi_out(self) -> None:
         """按配置起停"多设备输出"。配置没变时 MultiOut 内部直接返回，不会反复开关设备。
 
@@ -6151,14 +9167,8 @@ class AudioMixingNode:
                 self.multi_passthrough = None
                 if self.multi_out.running():
                     self.multi_out.stop()
-                if getattr(self.config, "multi_lock_active", False):
-                    self.restore_multi_default()
                 return
-            spec = self.default_source_spec()
-            # 锁默认设备是**可选**的：配置为空就不锁（默认不锁）。
-            if str(getattr(self.config, "multi_lock_device", "") or "").strip() \
-                    and not getattr(self.config, "multi_lock_active", False):
-                self.lock_multi_default()
+            spec = self._desktop_source_spec()
             try:
                 default_name = self._default_render_name() or ""
             except Exception:
@@ -6186,7 +9196,7 @@ class AudioMixingNode:
                     except Exception:
                         pass
                     self.note("系统默认播放已从「%s」换走，「%s」自动转为普通输出"
-                              "（多耳机页可取消勾选）" % (old, old))
+                              "（声音总控页可取消勾选）" % (old, old))
             if passthrough:
                 self.multi_passthrough = passthrough
             if passthrough and not self._multi_passthrough_noted:
@@ -6197,7 +9207,24 @@ class AudioMixingNode:
                 if self.multi_out.running():
                     self.multi_out.stop()
                 return
-            self.multi_out.configure(spec, wanted)
+            # ★ 2.76：给麦克风音源补上真实采集 spec（采集方向/后端由引擎解析）。
+            runtime_wanted: list[dict[str, Any]] = []
+            for item in wanted:
+                it = dict(item)
+                srcs: list[dict[str, Any]] = []
+                for src in (it.get("sources") or []):
+                    s = dict(src)
+                    if str(s.get("kind") or "").lower() == "mic":
+                        dev = str(s.get("device") or s.get("name") or "").strip()
+                        if dev:
+                            try:
+                                s["_spec"] = dict(self._single_source_spec(dev))
+                            except Exception:
+                                pass
+                    srcs.append(s)
+                it["sources"] = srcs
+                runtime_wanted.append(it)
+            self.multi_out.configure(spec, runtime_wanted)
         except Exception as exc:
             self.note("多设备输出出错: %s" % exc)
 
@@ -6314,6 +9341,8 @@ class AudioMixingNode:
             # 不再只说"打不开"：说清是网络上的另一台设备、是没在送的手机，还是真被拔了。
             # 用户看到的就是这句话，含糊等于没说。
             self._note_once("音源里这些现在用不了，已跳过：%s" % self._explain_selectors(missing))
+        # ★ 2.76：广播页只剩一张「系统声音」卡（@system），这里要解析成当前默认输出回环。
+        channels = self._resolve_channel_selectors(channels)
         channel_spec: dict[str, Any] = dict(self.default_source_spec())
         if len(channels) > 1:
             channel_spec["sources"] = channels
@@ -6625,11 +9654,20 @@ class AudioMixingNode:
         if not names:
             names = [str(spec.get("device") or "@default")]
         out: list[str] = []
+        # ★ 2.52.17：解析设备名也走共享的短缓存清单，不再每个选择器重新枚举一次。
+        try:
+            devices = list(self.devices or []) + self._fresh_device_list()
+        except Exception:
+            devices = None
         for selector in names:
+            if self._is_system_sound_token(selector):
+                out.append(self._default_loopback_name() or self._default_render_name()
+                           or self._pick_live_capture() or "")
+                continue
             if selector.strip().lower() in ("", "@default", "default"):
                 out.append(self._default_loopback_name() or "")
                 continue
-            device = audio_base.find_device(selector)
+            device = audio_base.find_device(selector, devices=devices)
             out.append(device.name if device is not None else selector)
         return [n for n in out if n]
 
@@ -6680,8 +9718,20 @@ class AudioMixingNode:
             self._note_once("音源 %s 就是输出设备本身，已从混音里去掉（避免啸叫）" % "、".join(dropped))
             spec = dict(spec)
             spec.pop("sources", None)
-            kept = [str(s).strip() for s in self.config.channel_sources
-                    if str(s).strip() and str(s).strip() not in dropped]
+            dropped_keys = {self._device_name_key(name) for name in dropped}
+            kept = []
+            for raw in self.config.channel_sources:
+                name = str(raw).strip()
+                if not name:
+                    continue
+                try:
+                    resolved = (self._resolve_channel_selectors([name]) or [name])[0]
+                except Exception:
+                    resolved = name
+                if (self._device_name_key(name) in dropped_keys
+                        or self._device_name_key(resolved) in dropped_keys):
+                    continue
+                kept.append(name)
             if len(kept) > 1:
                 spec["sources"] = kept
                 spec["device"] = kept[0]
@@ -6725,15 +9775,25 @@ class AudioMixingNode:
         if self._loop is not None:
             self._loop.stop()
             self._loop = None
+        source = None
+        sink = None
         try:
             source = self._open_source(spec)
             sink = audio_base.open_sink(sink_spec)
+            loop = LocalLoop(source, sink, gain=float(self.config.channel_gain), tap=self.tap)
+            loop.start()
         except Exception as exc:
+            # ★ 2.54.27：open_sink / LocalLoop 启动失败时，已经打开的采集读取器原来
+            #   留在 hub 里（consumers>0，reap 也清不掉）；失败路径必须回收 source/sink。
+            for item in (source, sink):
+                if item is not None:
+                    try:
+                        item.stop()
+                    except Exception:
+                        pass
             self._local_note = "打不开设备: %s" % exc
             self._note_once("本机广播监听打不开设备: %s" % exc)
             return
-        loop = LocalLoop(source, sink, gain=float(self.config.channel_gain), tap=self.tap)
-        loop.start()
         self._loop = loop
         self._loop_key = key
         self.note("本机广播监听: %s -> %s" % (loop.describe()["source"], sink_spec.get("device")))
@@ -6919,6 +9979,8 @@ class AudioMixingNode:
         return signals
 
     def _source_spec_for(self, rule: dict[str, Any]) -> dict[str, Any]:
+        if rule.get("kind") == "zone_broadcast":
+            return self._zone_source_spec()
         if rule.get("kind") == "broadcast":
             # ★ 2.42.2（第 1 条）：广播只允许用「频道音源」。
             #   空清单 = 用户没选音源，返回静音源；**绝不**回落到
@@ -6926,9 +9988,10 @@ class AudioMixingNode:
             sources = self._broadcast_sources()
             if not sources:
                 return {"backend": "null", "device": "silence", "loopback": False}
+            resolved = self._resolve_channel_selectors(sources) or sources
             spec = dict(self.default_source_spec())
-            spec["sources"] = sources
-            spec["device"] = sources[0]
+            spec["sources"] = resolved
+            spec["device"] = resolved[0]
             return spec
         spec = dict(self.default_source_spec())
         selector = (rule.get("source_device") or "").strip()
@@ -6950,8 +10013,8 @@ class AudioMixingNode:
         A spec carrying several `sources` (the LAN channel) is mixed here, on the
         sending side, so the wire format and the receiver stay unchanged.
         """
-        from .audio.backends import netmic as netmic_backend  # local: this is the only
-        # place that needs it, and it must not depend on some other function's import.
+        if str(spec.get("backend")) == "zone_bus":
+            return self.zone_tx_bus.subscribe(name=str(spec.get("name") or "域发声"))
 
         # "System sound" resolves to every playback endpoint here, so it really is
         # everything this machine plays.
@@ -6965,36 +10028,42 @@ class AudioMixingNode:
         if len(sources) > 1:
             specs = [self._single_source_spec(s) for s in sources]
             if all(str(sp.get("backend")) == "netmic" for sp in specs):
-                # Phones mix here, not in the hub: their read is paced and blocking, and
-                # the hub's writer parked on it, which is what silenced multi-phone setups.
-                mics = []
+                # ★ 2.54.27：手机音源也走 CaptureHub 扇出，不能绕开它直读共享单例。
+                #   同一台手机常被多个模块同时使用（频道发送 / 本机监听 / 路由 /
+                #   声音总控）；直读同一个 NetMic 会把队列里的块分给不同消费者
+                #   （双方都隔块丢音），任意一方 stop() 还会把共享 NetMic 停掉，
+                #   其余正在播的消费者从此永久无声。hub 的每消费者独立游标正好解决。
+                usable = []
                 for sp in specs:
                     try:
-                        mics.append(audio_base.open_source(sp))
+                        audio_base.open_source(sp)
+                        usable.append(sp)
                     except Exception as exc:
                         self._note_once("混音里这台打不开，已跳过：%s（%s）" % (sp.get("device"), exc))
-                if not mics:
+                if not usable:
                     raise RuntimeError("没有可用的手机音源")
-                if len(mics) == 1:
-                    return mics[0]
-                self._note_once("多台手机混音：%s" % "、".join(m.name for m in mics))
-                return netmic_backend.NetMicMixer(mics)
+                if len(usable) == 1:
+                    return self.hub.reader(usable[0], name=str(usable[0].get("device") or ""))
+                self._note_once("多台手机混音：%s" % "、".join(str(sp.get("device") or "") for sp in usable))
+                return self.hub.mixer(usable, name="频道混音")
             return self.hub.mixer(specs, name="频道混音")
         if len(sources) == 1:
             spec = self._single_source_spec(sources[0])
-        if str(spec.get("backend")) == "netmic":
-            # Straight from the phone, without the capture hub. The hub exists to fan one
-            # hardware device out to several readers with independent cursors, and its
-            # writer thread kept parking forever on this source (blocks_read stayed 0, no
-            # error, nothing closed) - which is silence that no amount of rebuilding
-            # fixes. A NetMic already has its own queue and its own pacing, so the extra
-            # layer bought nothing and cost the audio.
-            return audio_base.open_source(spec)
-        key = (str(spec.get("backend")), str(spec.get("device")))
-        return self.hub.reader(spec, name=key[1])
+        key = (str(spec.get("backend")), str(spec.get("device")), int(spec.get("pid") or 0))
+        return self.hub.reader(spec, name=str(spec.get("device") or key[1]))
 
     def _single_source_spec(self, selector: str) -> dict[str, Any]:
         """A full spec for one selector, with the right capture direction."""
+        selector = str(selector or "").strip()
+        # ★ 2.76：广播页/声音总控里的「系统声音」标记（@system）统一解析成当前默认输出回环。
+        if self._is_system_sound_token(selector):
+            selector = (self._default_loopback_name() or self._default_render_name()
+                        or self._pick_live_capture() or "@default")
+        if selector == ZONE_EXCLUDE_SELECTOR:
+            spec = self._zone_process_loopback_spec()
+            if spec is not None:
+                return spec
+            selector = self._zone_loopback_selector() or "@default"
         selector = self._resolve_device_name(
             selector, "loopback" if self._selector_is_loopback(selector) else "capture")
         spec = audio_base.spec_for_selector(dict(self.default_source_spec()), selector)
@@ -7029,7 +10098,23 @@ class AudioMixingNode:
         engine.thread = threading.Thread(target=self._render_loop, args=(engine,), name="audiomixing-sink-%s" % route_id, daemon=True)
         self.sinks[route_id] = engine
         engine.thread.start()
-        self.note("opened sink %s on %s" % (route_id, engine.device_selector))
+        # ★ 2.52.9：把端点格式写进日志。市面上常见设备差别很大：
+        #   2 声道普通耳机、8 声道（7.1/空间音频/LE Audio）、单声道（蓝牙免提）、
+        #   44.1k/96k 端点 —— 出问题时一眼能看出走的是哪条适配路径。
+        extra = ""
+        try:
+            fmt = (engine.sink.describe() or {}).get("endpoint_format") or {}
+            ch = int(fmt.get("channels") or 0)
+            rate = int(fmt.get("sample_rate") or 0)
+            if ch > 2:
+                extra += "，%d 声道端点（空间音频/多声道）：只输出前左/前右，其余静音" % ch
+            elif ch == 1:
+                extra += "，单声道端点：左右已合并"
+            if rate and rate != SAMPLE_RATE:
+                extra += "，%dHz 已由内部重采样" % rate
+        except Exception:
+            pass
+        self.note("opened sink %s on %s%s" % (route_id, engine.device_selector, extra))
         return engine
 
     def _stop_sink(self, route_id: str) -> None:
@@ -7144,6 +10229,16 @@ class AudioMixingNode:
                         block = sum(parts[1:], parts[0])
                     pending = as_float_array(block)
                     offset = 0
+                    # ★ 2.76：域内接收混音发布到接收总线（即使本机静音/未出声也发布），
+                    #   供「声音总控」的「域（收域内声音）」音源行读取、送到任一本地输出。
+                    if (CHANNEL_ROUTE_ID in routes and self._zone_active()
+                            and getattr(self, "zone_rx_bus", None) is not None):
+                        zblock = blocks.get(CHANNEL_ROUTE_ID)
+                        if zblock is not None:
+                            try:
+                                self.zone_rx_bus.publish(as_float_array(zblock))
+                            except Exception:
+                                pass
                     if engine.mute:
                         pending = apply_gain(pending, 0.0)
                     elif engine.gain != 1.0:
@@ -7198,8 +10293,20 @@ class AudioMixingNode:
         `CHANNEL_ROUTE_ID`（且必须开着「听广播」）；点对点口不再落通配频道。
         '''
 
+        if not channel:
+            # ★ 2.75（用户第 2 条）：本机在域中（公域/私域）不支持点对点；
+            #   对端是已开启域的设备时，点对点入口也不可用（加入域的设备在点对点不可见）。
+            if self._zone_active():
+                return set()
+            if node_id:
+                try:
+                    peer = self.registry.get(node_id) or self.registry.resolve(node_id)
+                except Exception:
+                    peer = None
+                if self._zone_peer_declares_zone(peer):
+                    return set()
         if channel:
-            if not self.config.listen:
+            if not (self.config.listen or self._zone_active()):
                 return set()
             for route_id, entry in self.desired_sinks().items():
                 if route_id == CHANNEL_ROUTE_ID and '*' in (entry['rule'].get('from') or []):
@@ -7521,6 +10628,1214 @@ class AudioMixingNode:
             self.note(f'已拆开：{text}')
             return {'ok': True}
         return {'ok': False, 'reason': '没有找到这条合并记录'}
+
+    # ------------------------------------------------------------------
+    # ★ 2026-12-19 自动化（启动 / 快捷键 1-3 → 蓝牙连接 / 点对点送给它 / 点对点收听它的）
+    # ------------------------------------------------------------------
+    # ★ 2.54.34：电脑→手机自动化直传（定向单播 + 手机确认 + 回执 + 重试/超时）。
+    AUTOMATION_SHARE_RETRY_MAX = 3
+    AUTOMATION_SHARE_RETRY_GAP_S = 1.2
+    AUTOMATION_SHARE_TIMEOUT_S = 6.0
+    AUTOMATION_SHARE_KEEP_S = 120.0
+
+    def start_automation_share(self, share_id: str, target_id: str, target_name: str,
+                               host: str, audio_port: int, body: dict[str, Any],
+                               rule_name: str = '') -> None:
+        """登记一条发往手机的自动化分享并立刻发出首包（后续由 tick 重试/超时）。
+
+        保留原有点对点控制通道 `_send_ctl`：新手机按 share_id 回 `automation_share_ack`，
+        旧手机不认新字段但也不会报错（`to` 缺省时新手机仍会弹确认）。
+        """
+        now = time.monotonic()
+        sid = str(share_id or '')
+        target = str(target_name or target_id or '手机')
+        rec = {
+            'share_id': sid,
+            'target_id': str(target_id or ''),
+            'target_name': target,
+            'host': str(host or ''),
+            'audio_port': int(audio_port or 0),
+            'body': dict(body),
+            'rule_name': str(rule_name or ''),
+            'attempts': 1,
+            'sent_at': now,
+            'next_at': now + self.AUTOMATION_SHARE_RETRY_GAP_S,
+            'expires_at': now + self.AUTOMATION_SHARE_TIMEOUT_S,
+            'state': 'pending',
+            'result': '',
+            'ok': False,
+            'message': '已发送给手机「%s」，等待手机确认…' % target,
+            'done_at': 0.0,
+        }
+        with self._automation_share_lock:
+            self._automation_shares[sid] = rec
+            self._prune_automation_shares_locked()
+        try:
+            self._send_ctl(body, str(target_id or ''), str(host or ''), int(audio_port or 0))
+        except Exception:
+            with self._automation_share_lock:
+                self._automation_shares.pop(sid, None)
+            raise
+
+    def _prune_automation_shares_locked(self) -> None:
+        cutoff = time.time() - self.AUTOMATION_SHARE_KEEP_S
+        for sid in list(self._automation_shares):
+            rec = self._automation_shares[sid]
+            if rec.get('state') != 'pending' and float(rec.get('done_at') or 0.0) < cutoff:
+                self._automation_shares.pop(sid, None)
+
+    def _automation_share_tick(self) -> None:
+        """维护循环：未回执的分享短重发（最多 3 次），超时标记未送达，清理过期记录。"""
+        now = time.monotonic()
+        retries: list[tuple[dict[str, Any], str, str, int]] = []
+        with self._automation_share_lock:
+            for rec in self._automation_shares.values():
+                if rec.get('state') != 'pending':
+                    continue
+                if now >= float(rec.get('expires_at') or 0.0):
+                    rec['state'] = 'done'
+                    rec['result'] = 'timeout'
+                    rec['ok'] = False
+                    rec['done_at'] = time.time()
+                    rec['message'] = (
+                        '手机「%s」没有回执（可能是旧版本手机、手机上还没确认、或网络不通）；'
+                        '可点「复制」后发到手机粘贴导入'
+                        % (rec.get('target_name') or rec.get('target_id') or '手机'))
+                    continue
+                if (int(rec.get('attempts') or 0) < self.AUTOMATION_SHARE_RETRY_MAX
+                        and now >= float(rec.get('next_at') or 0.0)):
+                    rec['attempts'] = int(rec.get('attempts') or 0) + 1
+                    rec['next_at'] = now + self.AUTOMATION_SHARE_RETRY_GAP_S
+                    retries.append((dict(rec.get('body') or {}),
+                                    str(rec.get('target_id') or ''),
+                                    str(rec.get('host') or ''),
+                                    int(rec.get('audio_port') or 0)))
+            self._prune_automation_shares_locked()
+        for body, target_id, host, port in retries:
+            try:
+                self._send_ctl(body, target_id, host, port)
+            except Exception:
+                pass
+
+    def _handle_automation_share_ack(self, msg: dict[str, Any]) -> None:
+        """收到手机对某条自动化分享的回执（新增/更新/拒绝/冲突/错误）。"""
+        share_id = str(msg.get('share_id') or '').strip()
+        if not share_id:
+            return
+        src = str(msg.get('_from') or '')
+        host = src.split(':', 1)[0]
+        from_id = str(msg.get('from') or '').strip()
+        if not from_id and host:
+            try:
+                from_id = str(self._node_id_for_host(host) or '')
+            except Exception:
+                from_id = ''
+        raw_ok = msg.get('ok')
+        if isinstance(raw_ok, bool):
+            ok = raw_ok
+        elif isinstance(raw_ok, (int, float)):
+            ok = bool(raw_ok)
+        else:
+            ok = str(raw_ok or '').strip().lower() in ('1', 'true', 'yes', 'ok')
+        status = str(msg.get('status') or '').strip().lower()
+        message = str(msg.get('message') or '').strip()
+        text = ''
+        with self._automation_share_lock:
+            rec = self._automation_shares.get(share_id)
+            if rec is None or rec.get('state') != 'pending':
+                return   # 记录不存在/已超时/重复回执：保留首次结果
+            target_id = str(rec.get('target_id') or '')
+            if from_id and target_id and from_id != target_id:
+                return   # 只接受目标手机的回执，别台设备的乱包不改状态
+            rec['ok'] = ok
+            rec['result'] = status or ('added' if ok else 'rejected')
+            rec['state'] = 'done'
+            rec['done_at'] = time.time()
+            target = str(rec.get('target_name') or target_id or '手机')
+            rule_name = str(rec.get('rule_name') or '')
+            if ok:
+                action = '更新' if status == 'updated' else '新增'
+                rec['message'] = ('手机「%s」已接收并%s自动化「%s」'
+                                  % (target, action, rule_name or rec.get('share_id') or ''))
+            else:
+                rec['message'] = '手机「%s」未接收：%s' % (target, message or '已拒绝')
+            text = str(rec.get('message') or '')
+        if text:
+            try:
+                self.note('自动化分享：%s' % text)
+            except Exception:
+                pass
+
+    def automation_share_status(self, share_id: str) -> dict[str, Any]:
+        """查询一条自动化分享的当前状态（给面板轮询回执）。"""
+        sid = str(share_id or '').strip()
+        with self._automation_share_lock:
+            rec = self._automation_shares.get(sid)
+            if rec is None:
+                return {'ok': True, 'found': False, 'share_id': sid, 'state': 'unknown',
+                        'done': True, 'result': '', 'ok_result': False,
+                        'message': '分享记录已过期或不存在', 'target': '',
+                        'rule_name': '', 'attempts': 0}
+            return {
+                'ok': True,
+                'found': True,
+                'share_id': sid,
+                'state': str(rec.get('state') or 'pending'),
+                'done': rec.get('state') != 'pending',
+                'result': str(rec.get('result') or ''),
+                'ok_result': bool(rec.get('ok')),
+                'message': str(rec.get('message') or ''),
+                'target': str(rec.get('target_name') or ''),
+                'rule_name': str(rec.get('rule_name') or ''),
+                'attempts': int(rec.get('attempts') or 0),
+            }
+
+    def automation_runs(self) -> list[dict[str, Any]]:
+        """最近 20 条自动化执行记录（新的在前），给面板/诊断看。"""
+        with self._automation_lock:
+            items = list(self._automation_runs.values())
+        items.sort(key=lambda item: float(item.get('at_ts') or 0.0), reverse=True)
+        return [dict(x) for x in items[:20]]
+
+    def _remember_automation_run(self, result: dict[str, Any]) -> dict[str, Any]:
+        out = dict(result)
+        out['at_ts'] = time.time()
+        out['at'] = time.strftime('%H:%M:%S', time.localtime(out['at_ts']))
+        with self._automation_lock:
+            key = str(out.get('rule_id') or '') + '|' + str(out.get('trigger') or '')
+            self._automation_runs[key] = out
+            while len(self._automation_runs) > 30:
+                oldest = min(self._automation_runs,
+                             key=lambda k: float(self._automation_runs[k].get('at_ts') or 0.0))
+                self._automation_runs.pop(oldest, None)
+        return out
+
+    def _schedule_startup_automations(self) -> None:
+        rules = [r for r in automation.normalize_rules(getattr(self.config, 'automations', None) or [])
+                 if r.get('enabled') and r.get('trigger') == automation.TRIGGER_STARTUP]
+        if not rules:
+            return
+
+        def runner() -> None:
+            # 等 0.8 秒让发现/接收端就绪；蓝牙连接本身需要几秒，放后台绝不拖启动。
+            time.sleep(0.8)
+            if self._stop.is_set():
+                return
+            try:
+                self.run_automations(automation.TRIGGER_STARTUP, wait=True)
+            except Exception as exc:
+                self.note('启动自动化执行失败：%s' % exc)
+
+        threading.Thread(target=runner, name='audiomixing-automation-startup', daemon=True).start()
+
+    def automation_shortcut_states(self) -> dict[str, bool]:
+        """三个快捷键当前是「已启动」还是「已关闭」（给面板按钮高亮/提示用）。"""
+        rules = automation.normalize_rules(getattr(self.config, 'automations', None) or [])
+        out = {'shortcut1': False, 'shortcut2': False, 'shortcut3': False}
+        with self._automation_lock:
+            live_ids = {r['id'] for r in rules if r.get('enabled')}
+            for rid in list(self._automation_active):
+                if rid not in live_ids:
+                    self._automation_active.pop(rid, None)
+            for rule in rules:
+                trig = str(rule.get('trigger') or '')
+                if rule.get('enabled') and trig in out and self._automation_active.get(rule['id']):
+                    out[trig] = True
+        return out
+
+    def _set_automation_active(self, rule_id: str, active: bool) -> None:
+        if not rule_id:
+            return
+        with self._automation_lock:
+            if active:
+                self._automation_active[rule_id] = True
+            else:
+                self._automation_active.pop(rule_id, None)
+
+    def _automation_rule_active(self, rule_id: str) -> bool:
+        with self._automation_lock:
+            return bool(self._automation_active.get(rule_id))
+
+    def run_automations(self, trigger: str, *, wait: bool = True,
+                        ssid: str | None = None,
+                        requester: dict[str, Any] | None = None) -> dict[str, Any]:
+        """执行/关闭某个触发时机下所有启用的自动化规则。
+
+        ★ 2026-12-19 用户：「快捷键点击是启动。再点应当关闭」——
+        同一个快捷键（shortcut1/2/3）第一次点执行步骤；再点把步骤换成相反动作（逆序）执行，
+        即关闭这次启动的蓝牙/送给它/智连/广播/声音总控，并把按钮状态切回已关闭。
+        ★ 2.53：环境自动化（startup / wifi_connected / wifi_disconnected）是事件触发，
+          只执行一次，不做快捷键那种启动/关闭切换；WiFi 规则还要匹配 SSID。
+
+        wait=False：蓝牙连接走后台线程（HTTP 快捷键点击立刻返回，不卡界面）；
+        wait=True：全部同步执行（启动后台线程 / 单测用）。
+        返回 {"ok", "trigger", "action", "active", "count", "results", "configured"}。
+        """
+        key = automation.normalize_trigger(trigger)
+        if not key:
+            raise ValueError('未知的自动化触发时机：%s' % trigger)
+        wifi_event = key in (automation.TRIGGER_WIFI_CONNECTED,
+                             automation.TRIGGER_WIFI_DISCONNECTED)
+        ssid_norm = automation.normalize_ssid(ssid)
+        all_rules = automation.normalize_rules(getattr(self.config, 'automations', None) or [])
+        rules = []
+        for r in all_rules:
+            if not r.get('enabled') or r.get('trigger') != key:
+                continue
+            if wifi_event:
+                r_ssid = automation.normalize_ssid(r.get('wifi_ssid'))
+                if not ssid_norm or r_ssid.casefold() != ssid_norm.casefold():
+                    continue
+            rules.append(r)
+        one_shot = key in automation.ENV_TRIGGER_KEYS
+        if one_shot:
+            action = 'start'
+        else:
+            active_before = any(self._automation_rule_active(r['id']) for r in rules)
+            action = 'stop' if active_before else 'start'
+        results: list[dict[str, Any]] = []
+        work = rules if action == 'start' else list(reversed(rules))
+        for rule in work:
+            if action == 'stop':
+                run_rule = dict(rule, steps=automation.stop_steps(rule))
+            else:
+                run_rule = rule
+            if not run_rule.get('steps'):
+                # 只有主题色/语言步骤：服务端没有开关要关，面板收到 action=stop 后恢复点击前的偏好。
+                if action == 'stop':
+                    self._set_automation_active(rule['id'], False)
+                    res = {'rule_id': rule['id'], 'name': rule.get('name') or '',
+                           'trigger': key, 'kind': rule.get('kind') or '', 'action': 'stop',
+                           'steps_count': 0, 'ok': True, 'started': False, 'async': False,
+                           'note': '已关闭（已恢复启动前状态）'}
+                    results.append(self._remember_automation_run(res))
+                    continue
+                out = {'rule_id': rule['id'], 'name': rule.get('name') or '', 'trigger': key,
+                       'kind': rule.get('kind') or '', 'action': 'start', 'ok': False,
+                       'steps_count': 0, 'step_results': [],
+                       'note': '这条自动化没有步骤', 'error': '这条自动化没有步骤'}
+                results.append(self._remember_automation_run(out))
+                continue
+            if not one_shot:
+                # 先乐观切换按钮状态（异步蓝牙真正失败时 worker / 同步收尾会回滚）。
+                self._set_automation_active(rule['id'], action == 'start')
+            if not wait and automation.rule_uses_bluetooth(run_rule):
+                preview = ' → '.join(x for x in (automation.describe_step(s) for s in run_rule.get('steps') or []) if x)
+                res = {'rule_id': rule['id'], 'name': rule.get('name') or '',
+                       'trigger': key, 'kind': rule.get('kind') or '', 'action': action,
+                       'steps_count': len(run_rule.get('steps') or []),
+                       'ok': True, 'started': True, 'async': True,
+                       'note': ('正在关闭：' if action == 'stop' else '正在执行：') + preview}
+                if action == 'start':
+                    ui_preview: dict[str, Any] = {}
+                    for s in run_rule.get('steps') or []:
+                        if s.get('mode') == automation.MODE_THEME:
+                            ui_preview['theme'] = automation.normalize_theme_color(
+                                s.get('theme_color') or s.get('value'))
+                        elif s.get('mode') == automation.MODE_LANG:
+                            ui_preview['language'] = automation.normalize_language(
+                                s.get('language') or s.get('value'))
+                    if ui_preview:
+                        res['ui'] = ui_preview
+                results.append(self._remember_automation_run(res))
+
+                def worker(r: dict[str, Any] = run_rule, t: str = key, act: str = action,
+                           req_ctx: dict[str, Any] | None = requester) -> None:
+                    try:
+                        out = self._run_one_automation(r, t, action=act, requester=req_ctx)
+                    except Exception as exc:
+                        out = {'rule_id': r['id'], 'name': r.get('name') or '', 'trigger': t,
+                               'kind': r.get('kind') or '', 'action': act, 'ok': False,
+                               'error': str(exc), 'step_results': [],
+                               'note': ('关闭失败：' if act == 'stop' else '执行失败：') + str(exc)}
+                    if t not in automation.ENV_TRIGGER_KEYS:
+                        steps_done = out.get('step_results') or []
+                        any_ok = any(bool(s.get('ok')) for s in steps_done)
+                        if act == 'stop':
+                            if not out.get('ok'):
+                                self._set_automation_active(r['id'], True)
+                            else:
+                                self._set_automation_active(r['id'], False)
+                        else:
+                            self._set_automation_active(r['id'], bool(out.get('ok')) or any_ok)
+                    self._remember_automation_run(out)
+
+                threading.Thread(target=worker, name='audiomixing-automation-bt', daemon=True).start()
+                continue
+            out = self._run_one_automation(run_rule, key, action=action, requester=requester)
+            if not one_shot:
+                steps_done = out.get('step_results') or []
+                any_ok = any(bool(s.get('ok')) for s in steps_done)
+                if action == 'stop':
+                    self._set_automation_active(rule['id'], not bool(out.get('ok')))
+                else:
+                    self._set_automation_active(rule['id'], bool(out.get('ok')) or any_ok)
+            results.append(self._remember_automation_run(out))
+        states = self.automation_shortcut_states()
+        active_now = bool(states.get(key)) if not one_shot else False
+        return {'ok': bool(results) and all(bool(r.get('ok')) for r in results),
+                'trigger': key, 'wifi_ssid': ssid_norm if wifi_event else '',
+                'action': action, 'active': active_now,
+                'count': len(results), 'results': results, 'configured': len(rules)}
+
+    def automation_live_devices(self, *, need_bt: bool = True, need_p2p: bool = True,
+                                need_broadcast: bool = False,
+                                need_multi: bool = False,
+                                need_zone: bool = False) -> dict[str, Any]:
+        """当前可选的三级设备卡片（全部来自本机/Windows 真实状态）：
+
+        · bt：Windows 自带蓝牙设备列表（图1「蓝牙（手机的声音）」那些已配对设备，未连接也列出并标状态）；
+        · p2p：registry.online(include_local=False) 的在线对端；
+        · broadcast：本机真实可采的采音设备（wasapi 系统声音 / 麦克风 + 此刻正在送声音的手机 netmic）；
+        · multi：输出设备卡片（wasapi 真实输出）+ 线路音源（本机桌面混音 + 正在出声的 App）。
+        """
+        bt_devices: list[dict[str, Any]] = []
+        if need_bt:
+            try:
+                from . import bluetooth as bt
+                for dev in (bt.list_devices_cached(
+                        max_age=600.0 if bt.held_count() else 60.0) or []):
+                    if not isinstance(dev, dict):
+                        continue
+                    name = str(dev.get('name') or '').strip()
+                    if not name:
+                        continue
+                    if any(d['name'].casefold() == name.casefold() for d in bt_devices):
+                        continue
+                    link = str(dev.get('link') or '').strip() or 'off'
+                    bt_devices.append({'id': str(dev.get('id') or ''),
+                                       'name': name,
+                                       'link': link,
+                                       'connected': link == 'connected'})
+            except Exception:
+                pass
+        p2p_devices: list[dict[str, Any]] = []
+        if need_p2p:
+            # ★ 2.54.33（用户第 1 条）：电脑端写「发给手机」的自动化时，手机要连的目标
+            #   正是这台电脑本身（点对点 / 请求电脑邀请加入私域）。旧实现用
+            #   online(include_local=False) + nid == self.node_id 把本机排除了，导致
+            #   编辑器里根本选不到本机。这里把本机卡片放进 p2p 列表（self=True），
+            #   本机执行时由 _run_automation_p2p_step / _run_automation_zone 跳过自身步骤。
+            try:
+                local_host = ''
+                try:
+                    from .net.discovery import local_ip_addresses, is_lan_address
+                    for _ip in local_ip_addresses():
+                        if _ip.startswith('127.') or _ip.startswith('169.254.'):
+                            continue
+                        if is_lan_address(_ip):
+                            local_host = str(_ip)
+                            break
+                except Exception:
+                    local_host = ''
+                p2p_devices.append({'node_id': str(self.node_id),
+                                    'name': str(self.name or self.node_id),
+                                    'host': local_host,
+                                    'self': True})
+            except Exception:
+                pass
+            try:
+                for peer in self.registry.online(include_local=False):
+                    nid = str(getattr(peer, 'node_id', '') or '').strip()
+                    if not nid or nid == self.node_id:
+                        continue
+                    p2p_devices.append({'node_id': nid,
+                                        'name': str(getattr(peer, 'name', '') or nid),
+                                        'host': str(getattr(peer, 'host', '') or '')})
+            except Exception:
+                pass
+        broadcast_devices: list[dict[str, Any]] = []
+        if need_broadcast:
+            seen_src: set[str] = set()
+
+            def _add_src(name: Any, kind: str, tag: str) -> None:
+                nm = str(name or '').strip()
+                if not nm or nm.casefold() in seen_src:
+                    return
+                seen_src.add(nm.casefold())
+                broadcast_devices.append({'name': nm, 'kind': kind, 'label': tag})
+
+            try:
+                for item in self.source_list():
+                    if str(item.get('backend') or '') != 'wasapi':
+                        continue
+                    cls = str(item.get('kind_class') or '')
+                    if cls == 'system':
+                        _add_src(item.get('name'), 'system', '系统声音')
+                    elif cls == 'mic':
+                        _add_src(item.get('name'), 'mic', '麦克风')
+            except Exception:
+                pass
+            try:
+                from .audio.backends import netmic as _netmic
+                for mic in _netmic.active():
+                    nm = str(getattr(mic, 'name', '') or '').strip()
+                    if nm:
+                        _add_src(nm, 'phone', '手机正在送声音')
+            except Exception:
+                pass
+        multi: dict[str, list[dict[str, Any]]] = {'outputs': [], 'sources': []}
+        if need_multi:
+            seen_out: set[str] = set()
+            try:
+                for item in self.sink_list():
+                    if str(item.get('backend') or '') != 'wasapi':
+                        continue
+                    if str(item.get('kind_class') or '') != 'output':
+                        continue
+                    nm = str(item.get('name') or '').strip()
+                    if nm and nm.casefold() not in seen_out:
+                        seen_out.add(nm.casefold())
+                        multi['outputs'].append({'name': nm})
+            except Exception:
+                pass
+            sources = [{'kind': 'desktop', 'pid': 0, 'name': '本机桌面混音'}]
+            try:
+                from .audio import apps as _apps
+                data = _apps.list_audio_apps() or {}
+                for app in (data.get('apps') or [])[:16]:
+                    if not isinstance(app, dict):
+                        continue
+                    try:
+                        pid = int(app.get('pid') or 0)
+                    except (TypeError, ValueError):
+                        pid = 0
+                    name = str(app.get('name') or app.get('exe') or '').strip()
+                    if pid > 0 and name:
+                        sources.append({'kind': 'app', 'pid': pid, 'name': name[:80]})
+            except Exception:
+                pass
+            multi['sources'] = sources
+        zone_devices: list[dict[str, Any]] = []
+        if need_zone:
+            try:
+                for peer in self.registry.online(include_local=False):
+                    try:
+                        if not bool(getattr(peer, 'zone_server', False)):
+                            continue
+                        if not bool(getattr(peer, 'zone_on', False)) or self._zone_peer_mode(peer) != 'private':
+                            continue
+                    except Exception:
+                        continue
+                    nid = str(getattr(peer, 'node_id', '') or '').strip()
+                    if not nid or nid == self.node_id:
+                        continue
+                    zone_devices.append({'node_id': nid,
+                                         'name': str(getattr(peer, 'name', '') or nid),
+                                         'host': str(getattr(peer, 'host', '') or '')})
+            except Exception:
+                pass
+        return {'bt': bt_devices, 'p2p': p2p_devices,
+                'broadcast': broadcast_devices, 'multi': multi, 'zones': zone_devices}
+
+    def validate_automation_targets(self, raw_rules: Any) -> list[dict[str, Any]]:
+        """保存前校验：设备卡片必须是真实存在的（蓝牙=Windows 蓝牙列表；点对点=在线对端；
+        广播采音=本机真实采集设备；声音总控线路=本机真实输出设备；私域=在线私域服务端）。"""
+        rules = automation.normalize_rules(raw_rules, strict=True)
+        need_bt = any(step.get('mode') == automation.MODE_BT
+                      for r in rules for step in r.get('steps') or [])
+        need_p2p = any(step.get('mode') == automation.MODE_P2P
+                       or (step.get('mode') == automation.MODE_ZONE
+                           and step.get('op') in ('zone_invite', 'zone_request_join'))
+                       for r in rules for step in r.get('steps') or [])
+        need_broadcast = any(step.get('mode') == automation.MODE_BROADCAST
+                             and step.get('op') == 'broadcast_on'
+                             for r in rules for step in r.get('steps') or [])
+        need_multi = any(step.get('mode') == automation.MODE_MULTI
+                         and step.get('op') == 'multi_on'
+                         for r in rules for step in r.get('steps') or [])
+        need_zone = any(step.get('mode') == automation.MODE_ZONE
+                        and step.get('op') == 'zone_join'
+                        for r in rules for step in r.get('steps') or [])
+        live = self.automation_live_devices(need_bt=need_bt, need_p2p=need_p2p,
+                                            need_broadcast=need_broadcast, need_multi=need_multi,
+                                            need_zone=need_zone)
+        bt_by_name = {d['name'].casefold(): d for d in live['bt']}
+        p2p_by_id = {d['node_id']: d for d in live['p2p']}
+        p2p_by_name = {d['name'].casefold(): d for d in live['p2p']}
+        zone_by_id = {d['node_id']: d for d in live.get('zones', [])}
+        zone_by_name = {d['name'].casefold(): d for d in live.get('zones', [])}
+        bc_by_name = {d['name'].casefold(): d for d in live.get('broadcast', [])}
+        out_by_name = {d['name'].casefold(): d for d in live.get('multi', {}).get('outputs', [])}
+        for rule in rules:
+            for step in rule['steps']:
+                if step['mode'] == automation.MODE_BT:
+                    name = str(step.get('device_name') or step.get('device') or '').strip()
+                    dev = bt_by_name.get(name.casefold())
+                    if dev is None:
+                        raise ValueError('蓝牙设备「%s」不在 Windows 蓝牙设备列表里，不能创建这条自动化' % name)
+                    step['device'] = dev['name']
+                    step['device_name'] = dev['name']
+                elif step['mode'] == automation.MODE_P2P:
+                    key = str(step.get('device') or step.get('device_name') or '').strip()
+                    dev = p2p_by_id.get(key) or p2p_by_name.get(key.casefold())
+                    if dev is None:
+                        raise ValueError('点对点设备「%s」当前不在线，不能创建这条自动化' % key)
+                    step['device'] = dev['node_id']
+                    step['device_name'] = dev['name']
+                elif step['mode'] == automation.MODE_ZONE and step.get('op') == 'zone_join':
+                    key = str(step.get('device') or step.get('device_name') or '').strip()
+                    dev = zone_by_id.get(key) or zone_by_name.get(key.casefold())
+                    if dev is None:
+                        raise ValueError('私域服务端「%s」当前不在线或没有开启私域（需在线且打开域并开启私域服务端），不能创建这条自动化' % key)
+                    step['device'] = dev['node_id']
+                    step['device_name'] = dev['name']
+                elif step['mode'] == automation.MODE_ZONE and step.get('op') == 'zone_invite':
+                    key = str(step.get('device') or step.get('device_name') or '').strip()
+                    dev = p2p_by_id.get(key) or p2p_by_name.get(key.casefold())
+                    if dev is None:
+                        raise ValueError('邀请目标「%s」当前不在线，不能创建这条自动化' % key)
+                    if dev.get('self') or str(dev.get('node_id') or '') == str(self.node_id):
+                        raise ValueError('不能邀请本机自己加入私域')
+                    step['device'] = dev['node_id']
+                    step['device_name'] = dev['name']
+                elif step['mode'] == automation.MODE_ZONE and step.get('op') == 'zone_request_join':
+                    key = str(step.get('device') or step.get('device_name') or '').strip()
+                    dev = p2p_by_id.get(key) or p2p_by_name.get(key.casefold())
+                    if dev is None:
+                        raise ValueError('目标电脑「%s」当前不在线，不能创建这条自动化' % key)
+                    step['device'] = dev['node_id']
+                    step['device_name'] = dev['name']
+                elif step['mode'] == automation.MODE_BROADCAST and step.get('op') == 'broadcast_on':
+                    canon: list[str] = []
+                    for raw_name in step.get('capture_devices') or []:
+                        name = str(raw_name or '').strip()
+                        dev = bc_by_name.get(name.casefold())
+                        if dev is None:
+                            raise ValueError('广播采音设备「%s」当前不可用，不能创建这条自动化' % name)
+                        if dev['name'] not in canon:
+                            canon.append(dev['name'])
+                    step['capture_devices'] = canon
+                elif step['mode'] == automation.MODE_MULTI and step.get('op') == 'multi_on':
+                    for line in step.get('lines') or []:
+                        name = str(line.get('device') or line.get('device_name') or '').strip()
+                        dev = out_by_name.get(name.casefold())
+                        if dev is None:
+                            raise ValueError('声音总控输出设备「%s」当前不存在，不能创建这条自动化' % name)
+                        line['device'] = dev['name']
+                        line['device_name'] = dev['name']
+        return rules
+
+    def _run_one_automation(self, rule: dict[str, Any], trigger: str = '',
+                            action: str = 'start',
+                            requester: dict[str, Any] | None = None) -> dict[str, Any]:
+        steps = [s for s in (rule.get('steps') or []) if isinstance(s, dict)]
+        res: dict[str, Any] = {
+            'rule_id': rule.get('id') or '', 'name': rule.get('name') or '',
+            'trigger': trigger or rule.get('trigger') or '',
+            'wifi_ssid': str(rule.get('wifi_ssid') or ''),
+            'kind': rule.get('kind') or '', 'action': action,
+            'ok': False, 'note': '', 'error': '', 'steps_count': len(steps),
+            'step_results': [],
+        }
+        if not steps:
+            res['note'] = '这条自动化没有步骤'
+            return res
+        step_results: list[dict[str, Any]] = []
+        for step in steps:
+            try:
+                one = self._run_automation_step(step, requester=requester)
+            except Exception as exc:
+                one = {'mode': step.get('mode') or '', 'op': step.get('op') or '',
+                       'device': step.get('device') or '',
+                       'device_name': step.get('device_name') or '',
+                       'ok': False, 'error': str(exc), 'note': str(exc)}
+            step_results.append(one)
+        res['step_results'] = step_results
+        ok = all(bool(s.get('ok')) for s in step_results)
+        res['ok'] = ok
+        ui: dict[str, Any] = {}
+        for s in step_results:
+            if isinstance(s.get('ui'), dict):
+                ui.update(s['ui'])
+        if ui:
+            res['ui'] = ui
+        notes = [str(s.get('note') or s.get('error') or '') for s in step_results]
+        default_note = ('关闭成功' if action == 'stop' else '执行成功') if ok else (
+            '关闭失败' if action == 'stop' else '执行失败')
+        res['note'] = '；'.join([n for n in notes if n]) or default_note
+        errs = [str(s.get('error') or '') for s in step_results if not s.get('ok')]
+        res['error'] = '；'.join([e for e in errs if e])
+        summary = automation.describe_rule(dict(rule, trigger=res['trigger']))
+        if action == 'stop':
+            self.note('自动化关闭%s：%s' % ('成功' if ok else '部分失败', summary))
+        else:
+            self.note('自动化执行%s：%s' % ('成功' if ok else '部分失败', summary))
+        return res
+
+    def _run_automation_step(self, step: dict[str, Any],
+                             requester: dict[str, Any] | None = None) -> dict[str, Any]:
+        mode = str(step.get('mode') or '')
+        op = str(step.get('op') or '')
+        device = str(step.get('device') or '').strip()
+        device_name = str(step.get('device_name') or '').strip() or device
+        out: dict[str, Any] = {'mode': mode, 'op': op, 'device': device,
+                               'device_name': device_name, 'ok': False, 'note': '', 'error': ''}
+        if mode == automation.MODE_BT:
+            return self._run_automation_bt(op, device, device_name, out)
+        if mode == automation.MODE_P2P:
+            return self._run_automation_p2p_step(op, device, device_name, out)
+        if mode == automation.MODE_BROADCAST:
+            caps = [str(x).strip() for x in (step.get('capture_devices') or []) if str(x).strip()]
+            return self._run_automation_broadcast(op, caps, out)
+        if mode == automation.MODE_MULTI:
+            return self._run_automation_multi(step, out)
+        if mode == automation.MODE_ZONE:
+            return self._run_automation_zone(op, device, device_name, out, requester=requester)
+        if mode == automation.MODE_THEME:
+            # ★ 2026-12-19：主题色/语言是浏览器界面偏好；引擎返回要切换的值，面板收到结果后
+            #   调 AMKIT.setAccent / setLang 生效（启动自动化也由面板加载时应用）。
+            color = automation.normalize_theme_color(step.get('theme_color') or step.get('value'))
+            out.update({'ok': True, 'note': '已切换主题色：%s' % automation.THEME_COLOR_LABELS.get(color, color),
+                        'ui': {'theme': color}, 'theme_color': color})
+            return out
+        if mode == automation.MODE_LANG:
+            lang = automation.normalize_language(step.get('language') or step.get('value'))
+            out.update({'ok': True, 'note': '已切换语言：%s' % automation.LANGUAGE_LABELS.get(lang, lang),
+                        'ui': {'language': lang}, 'language': lang})
+            return out
+        out['error'] = '未知的模式卡片：%s' % mode
+        out['note'] = out['error']
+        return out
+
+    def _run_automation_bt(self, op: str, device: str, device_name: str,
+                           out: dict[str, Any]) -> dict[str, Any]:
+        # ★ 2026-12-19 用户：「保存了打开某台蓝牙设备的快捷键，但是在蓝牙链路中它没有反应，
+        #   估计你是没有衔接好」—— 旧实现直接调 `connect_by_name()`（一次性 connect），
+        #   没走面板「打开/关闭/重启」用的常驻链路（`always_on/always_off` + `config.bt_always`），
+        #   所以蓝牙页看不到“打开”状态、常驻接收端也没挂上。这里与 `AudioMixingApi.bluetooth_always`
+        #   完全同一套流程：写/清 `config.bt_always` -> always_on / always_off / 先关再开（重启）。
+        try:
+            from . import bluetooth as bt
+        except Exception as exc:
+            out.update({'ok': False, 'note': str(exc), 'error': str(exc)})
+            return out
+        wanted = (device_name or device).strip()
+        if op not in ('bt_connect', 'bt_disconnect', 'bt_restart'):
+            out['error'] = '不支持的蓝牙动作：%s' % op
+            out['note'] = out['error']
+            return out
+        try:
+            devices = list(bt.list_devices_cached(
+                max_age=600.0 if bt.held_count() else 60.0) or [])
+            err_read = ''
+        except Exception as exc:
+            devices = []
+            err_read = str(exc)
+        found = None
+        wl = wanted.casefold()
+        for dev in devices:
+            if not isinstance(dev, dict):
+                continue
+            name = str(dev.get('name') or '').strip()
+            did = str(dev.get('id') or '')
+            ids = [str(x) for x in (dev.get('ids') or []) if str(x or '').strip()]
+            if did and did not in ids:
+                ids.append(did)
+            if wanted and (wanted == did or wanted in ids or wl == name.casefold()
+                           or (name and (wl in name.casefold() or name.casefold() in wl))):
+                found = (dev, name or wanted, did or (ids[0] if ids else ''))
+                break
+        if found is None or not found[2]:
+            msg = err_read or ('蓝牙设备「%s」不在 Windows 蓝牙设备列表里，无法执行「%s」'
+                               % (wanted, automation.OP_LABELS.get(op, op)))
+            out.update({'ok': False, 'note': msg, 'error': msg})
+            return out
+        _dev, shown, did = found
+        # 与面板「打开/关闭/重启」同一份常开名单（config.bt_always，最多 8 个）。
+        ids_now = [str(x).strip() for x in (getattr(self.config, 'bt_always', None) or [])
+                   if str(x).strip()]
+        if op in ('bt_connect', 'bt_restart'):
+            if did not in ids_now:
+                ids_now.append(did)
+        else:
+            ids_now = [x for x in ids_now if x != did]
+        self.config.bt_always = ids_now[:8]
+        try:
+            self.config.save()
+        except Exception as exc:
+            msg = '保存蓝牙常开名单失败：%s' % exc
+            out.update({'ok': False, 'note': msg, 'error': msg})
+            return out
+        if op == 'bt_connect':
+            try:
+                self.bt_runtime_reset(did, guard_s=BT_RESTART_GUARD_S)
+            except Exception:
+                pass
+            try:
+                r = dict(bt.always_on(did) or {})
+            except Exception as exc:
+                r = {'ok': False, 'state': 'error', 'error': str(exc)}
+            ok = bool(r.get('ok')) and not str(r.get('state') or '').startswith('always:error:')
+            err = str(r.get('error') or '')
+            if ok:
+                conn_err = r.get('connect', {}).get('error') if isinstance(r.get('connect'), dict) else ''
+                note = '已打开蓝牙「%s」：电脑长期放行，并已尝试连接一次' % shown
+                if conn_err:
+                    note += '（这次没连上：%s）' % conn_err
+            else:
+                note = str(r.get('note') or err or ('打开常驻接收端没成功（%s）' % (r.get('state') or '未知原因')))
+            out.update({'ok': ok, 'note': note, 'error': '' if ok else note,
+                        'state': str(r.get('state') or ''), 'device_id': did})
+            return out
+        if op == 'bt_disconnect':
+            try:
+                self.bt_runtime_reset(did)
+            except Exception:
+                pass
+            try:
+                r = dict(bt.always_off(did) or {})
+            except Exception as exc:
+                r = {'ok': False, 'error': str(exc)}
+            # 与面板一致：关闭动作返回成功（结果里保留 always_off 的 state / error 说明）。
+            note = '已关闭蓝牙「%s」：已断开，并停止常驻接收端' % shown
+            if r.get('error'):
+                note += '（%s）' % r.get('error')
+            out.update({'ok': True, 'note': note, 'state': str(r.get('state') or 'off'),
+                        'device_id': did})
+            return out
+        # bt_restart：先真正停掉旧助手并等它退出，再按「打开」重新挂一个（名单保留）。
+        try:
+            self.bt_runtime_reset(did, guard_s=BT_RESTART_GUARD_S)
+        except Exception:
+            pass
+        try:
+            stopped = dict(bt.always_off(did) or {})
+        except Exception as exc:
+            stopped = {'ok': False, 'error': str(exc)}
+        if not stopped.get('ok', False):
+            msg = str(stopped.get('error') or '旧蓝牙连接尚未退出，无法重启')
+            out.update({'ok': False, 'note': msg, 'error': msg,
+                        'state': str(stopped.get('state') or 'busy')})
+            return out
+        try:
+            bt.wait_link_released(did)
+        except Exception:
+            pass
+        try:
+            r = dict(bt.always_on(did) or {})
+        except Exception as exc:
+            r = {'ok': False, 'state': 'error', 'error': str(exc)}
+        ok = bool(r.get('ok')) and not str(r.get('state') or '').startswith('always:error:')
+        if ok:
+            note = '已重启蓝牙「%s」：旧连接已断开，接收端重新挂上' % shown
+        else:
+            note = str(r.get('note') or r.get('error') or
+                       ('重启后没能挂上常驻接收端：%s' % (r.get('state') or '未知原因')))
+        out.update({'ok': ok, 'note': note, 'error': '' if ok else note,
+                    'state': str(r.get('state') or ''), 'device_id': did, 'restarted': True})
+        return out
+
+    def _run_automation_route(self, send: bool, peer_token: str, shown: str, on: bool) -> dict[str, Any]:
+        token = peer_token
+        target_names = {str(x).strip().casefold() for x in (token, shown) if str(x).strip()}
+
+        def is_self(tokens: list[str]) -> bool:
+            return any(is_self_token(t, self.node_id, self.name) for t in tokens)
+
+        def has_target(tokens: list[str]) -> bool:
+            return any(str(t).strip().casefold() in target_names for t in tokens)
+
+        def matches(rule: dict[str, Any]) -> bool:
+            frm = [str(t) for t in (rule.get('from') or [])]
+            to = [str(t) for t in (rule.get('to') or [])]
+            return (is_self(frm) and has_target(to)) if send else (has_target(frm) and is_self(to))
+
+        existing = [r for r in self.routes if matches(r)]
+        direction = '送给它' if send else '听它'
+        if on:
+            channel_switched = False
+            if bool(getattr(self.config, 'broadcast', False)) or bool(getattr(self.config, 'listen', False)):
+                self.config.broadcast = False
+                self.config.listen = False
+                channel_switched = True
+            if existing:
+                if any(bool(r.get('mute')) for r in existing):
+                    updated = [dict(r, mute=False) if matches(r) else r for r in self.routes]
+                    self.set_routes(updated, persist=True)
+                elif channel_switched:
+                    try:
+                        self.config.save()
+                    except Exception:
+                        pass
+                    self.apply_routes()
+                return {'ok': True, 'created': False, 'already': True,
+                        'route_id': str(existing[0].get('id') or ''),
+                        'note': '点对点·%s「%s」已经开着（保持开启）%s' % (
+                            direction, shown,
+                            '；已切到点对点模式' if channel_switched else '')}
+            new_rule = {
+                'id': 'auto-task-%s' % uuid.uuid4().hex[:8],
+                'from': ['self'] if send else [token],
+                'to': [token] if send else ['self'],
+                'gain': 1.0, 'mute': False, 'codec': self.config.codec,
+                'source_device': '', 'sink_device': '',
+                'label': '自动化 · %s（%s）' % (direction, shown),
+                'origin': self.node_id,
+            }
+            self.set_routes(list(self.local_routes()) + [new_rule], persist=True)
+            return {'ok': True, 'created': True, 'already': False,
+                    'route_id': new_rule['id'],
+                    'note': '点对点·%s「%s」已打开%s' % (
+                        direction, shown,
+                        '；已切到点对点模式' if channel_switched else '')}
+        if not existing:
+            return {'ok': True, 'removed': False, 'already': True,
+                    'note': '点对点·%s「%s」本来就是关的' % (direction, shown)}
+        ids = [str(r.get('id') or '') for r in existing]
+        remaining = [r for r in self.routes if not matches(r)]
+        self.set_routes(remaining, persist=True, drop=ids)
+        return {'ok': True, 'removed': True, 'removed_ids': ids,
+                'note': '点对点·%s「%s」已关闭' % (direction, shown)}
+
+    def _run_automation_p2p_step(self, op: str, device: str, device_name: str,
+                                 out: dict[str, Any]) -> dict[str, Any]:
+        # ★ 2.54.33：设备卡片允许选「本机」（给发到手机的自动化用）；电脑本地执行到
+        #   目标=本机的点对点步骤时跳过并记原因，不能对自己建路由/报在线错误。
+        if (is_self_token(str(device or ''), self.node_id, self.name)
+                or is_self_token(str(device_name or ''), self.node_id, self.name)):
+            out.update({'ok': True, 'skipped': True,
+                        'note': '本机自身步骤已跳过（供发到手机执行）'})
+            return out
+        peer = None
+        try:
+            peer = self.registry.resolve(device) or self.registry.get(device)
+            if peer is None and device_name:
+                peer = self.registry.resolve(device_name) or self.registry.get(device_name)
+        except Exception:
+            peer = None
+        token = str(getattr(peer, 'node_id', '') or '') if peer is not None else (device or device_name)
+        shown = str(getattr(peer, 'name', '') or '') if peer is not None else (device_name or device)
+        is_on = op.endswith('_on')
+        if is_on:
+            online = False
+            try:
+                online = any(str(getattr(p, 'node_id', '') or '') == token
+                             for p in self.registry.online(include_local=False))
+            except Exception:
+                online = False
+            if not online:
+                msg = '点对点设备「%s」当前不在线，无法执行「%s」' % (
+                    shown or token, automation.OP_LABELS.get(op, op))
+                out.update({'ok': False, 'note': msg, 'error': msg})
+                return out
+        try:
+            if op in ('p2p_send_on', 'p2p_send_off'):
+                r = self._run_automation_route(True, token, shown, op == 'p2p_send_on')
+            elif op in ('p2p_listen_on', 'p2p_listen_off'):
+                r = self._run_automation_route(False, token, shown, op == 'p2p_listen_on')
+            elif op in ('p2p_smart_on', 'p2p_smart_off'):
+                if op == 'p2p_smart_on' and (bool(getattr(self.config, 'broadcast', False))
+                                             or bool(getattr(self.config, 'listen', False))):
+                    # 智连只服务点对点：打开智连前先把频道切回「未工作」。
+                    self.config.broadcast = False
+                    self.config.listen = False
+                    try:
+                        self.config.save()
+                    except Exception:
+                        pass
+                    self.apply_routes()
+                r = self.set_smart_link(token, shown, on=(op == 'p2p_smart_on'))
+                r = {'ok': bool(r.get('ok', True)),
+                     'note': '点对点·%s「%s」' % (
+                         '打开智连' if op == 'p2p_smart_on' else '关闭智连', shown)}
+            else:
+                r = {'ok': False, 'error': '不支持的点对点动作：%s' % op,
+                     'note': '不支持的点对点动作：%s' % op}
+        except Exception as exc:
+            r = {'ok': False, 'error': str(exc), 'note': str(exc)}
+        out.update(r)
+        out['target_token'] = token
+        out['device'] = token
+        out['device_name'] = shown or token
+        if not out.get('ok') and not out.get('error'):
+            out['error'] = str(out.get('note') or '点对点操作失败')
+        return out
+
+    def _run_automation_zone(self, op: str, device: str, device_name: str,
+                             out: dict[str, Any],
+                             requester: dict[str, Any] | None = None) -> dict[str, Any]:
+        """★ 2.53/2.54.33 域二级卡片：
+        公域打开/关闭、私域加入/退出/开关服务端、本机出声/激活、邀请指定设备、
+        手机侧「请求电脑邀请加入私域」。
+        """
+        try:
+            if op == 'zone_public_on':
+                if self._zone_in_domain():
+                    if self._zone_mode() == 'private':
+                        if self._zone_is_server():
+                            st = self.zone_set_server(False)
+                            note = '已退出私域服务端，回到公域'
+                        else:
+                            st = self.zone_leave()
+                            note = '已退出私域，回到公域'
+                    else:
+                        st = self.zone_status()
+                        note = '已在公域中'
+                else:
+                    st = self.zone_set_on(True)
+                    note = '已打开域（公域）'
+                out.update({'ok': True, 'note': note, 'zone': st})
+                return out
+            if op == 'zone_public_off':
+                st = self.zone_set_on(False)
+                out.update({'ok': True, 'note': '已关闭域（对局域网完全隐身）', 'zone': st})
+                return out
+            if op == 'zone_output_on' or op == 'zone_output_off':
+                if not self._zone_in_domain():
+                    msg = '域未打开，不能切换域角色（请先打开/加入域）'
+                    out.update({'ok': False, 'error': msg, 'note': msg})
+                    return out
+                st = self.zone_set_role(2 if op == 'zone_output_on' else 1)
+                out.update({'ok': True,
+                            'note': ('本机域角色已设为「出声」' if op == 'zone_output_on'
+                                     else '本机域角色已切回「激活」'),
+                            'zone': st})
+                return out
+            if op == 'zone_server_on':
+                st = self.zone_set_server(True)
+                out.update({'ok': True, 'note': '已开启本机私域服务端（专用端口 %s）' % st.get('port'),
+                            'zone': st})
+                return out
+            if op == 'zone_server_off':
+                st = self.zone_set_server(False)
+                out.update({'ok': True, 'note': '已关闭本机私域服务端（回到公域）', 'zone': st})
+                return out
+            if op == 'zone_leave':
+                if self._zone_is_server():
+                    st = self.zone_set_server(False)
+                    out.update({'ok': True, 'note': '已退出私域（关闭服务端，回到公域）', 'zone': st})
+                elif self._zone_joined():
+                    st = self.zone_leave()
+                    out.update({'ok': True, 'note': '已退出私域，回到公域', 'zone': st})
+                else:
+                    out.update({'ok': True, 'note': '本机本来就不在私域（公域不受影响）',
+                                'zone': self.zone_status()})
+                return out
+            if op == 'zone_request_join':
+                # ★ 2.54.33：这是给手机端执行的步骤（手机连接 WiFi → 请求电脑邀请加入私域）。
+                #   电脑本地触发同一条规则时跳过自身步骤，不报错。
+                out.update({'ok': True, 'skipped': True,
+                            'note': '本机不执行「请求加入私域」（此步供发到手机后触发电脑邀请）'})
+                return out
+            if op == 'zone_invite':
+                key = (device or device_name or '').strip()
+                req = requester if isinstance(requester, dict) else None
+                if req:
+                    keys = {str(req.get('node_id') or '').strip().casefold(),
+                            str(req.get('name') or '').strip().casefold(),
+                            str(req.get('host') or '').strip().casefold()}
+                    keys.discard('')
+                    mine = {str(device or '').strip().casefold(),
+                            str(device_name or '').strip().casefold()}
+                    mine.discard('')
+                    if not (keys & mine):
+                        out.update({'ok': True, 'skipped': True,
+                                    'note': '本次请求来自其他设备，与规则邀请目标不一致，已跳过'})
+                        return out
+                peer = None
+                if key:
+                    try:
+                        peer = self.registry.get(key) or self.registry.resolve(key)
+                    except Exception:
+                        peer = None
+                if peer is None and device_name:
+                    try:
+                        peer = self.registry.resolve(device_name) or self.registry.get(device_name)
+                    except Exception:
+                        peer = None
+                nid = str(getattr(peer, 'node_id', '') or '').strip() if peer is not None else key
+                if not nid:
+                    msg = '邀请目标「%s」不在线' % (device_name or key or '?')
+                    out.update({'ok': False, 'error': msg, 'note': msg})
+                    return out
+                if is_self_token(nid, self.node_id, self.name) or nid == self.node_id:
+                    out.update({'ok': True, 'skipped': True,
+                                'note': '不能邀请本机自己，已跳过'})
+                    return out
+                # 「邀请加入私域」默认要求本机是私域服务端；若当前还不是，先自动开启服务端。
+                if not self._zone_is_server():
+                    self.zone_set_server(True)
+                st = self.zone_invite(nid)
+                pname = str(getattr(peer, 'name', '') or device_name or nid) if peer is not None else (device_name or nid)
+                out.update({'ok': True,
+                            'note': '已邀请「%s」加入本机私域（等待对方同意/白名单自动同意）' % pname,
+                            'zone': st})
+                return out
+            if op == 'zone_join':
+                key = (device or device_name or '').strip()
+                peer = None
+                if key:
+                    try:
+                        peer = self.registry.get(key) or self.registry.resolve(key)
+                    except Exception:
+                        peer = None
+                if peer is None and device_name:
+                    try:
+                        peer = self.registry.resolve(device_name) or self.registry.get(device_name)
+                    except Exception:
+                        peer = None
+                if peer is None:
+                    msg = '找不到私域服务端「%s」' % (device_name or key or '?')
+                    out.update({'ok': False, 'error': msg, 'note': msg})
+                    return out
+                nid = str(getattr(peer, 'node_id', '') or '').strip()
+                pname = str(getattr(peer, 'name', '') or nid)
+                if nid == self.node_id or is_self_token(nid, self.node_id, self.name):
+                    out.update({'ok': True, 'skipped': True,
+                                'note': '本机自身步骤已跳过（供发到手机执行）'})
+                    return out
+                if not (bool(getattr(peer, 'zone_on', False))
+                        and bool(getattr(peer, 'zone_server', False))
+                        and self._zone_peer_mode(peer) == 'private'):
+                    msg = '「%s」当前没有开启私域服务端，无法加入' % pname
+                    out.update({'ok': False, 'error': msg, 'note': msg})
+                    return out
+                # 已在同一私域 → 幂等；在其他私域/本机是服务端 → 先退出再切过去。
+                if self._zone_joined() and str(self.config.zone_master or '') == nid:
+                    out.update({'ok': True, 'note': '已经在「%s」的私域里' % pname,
+                                'zone': self.zone_status()})
+                    return out
+                try:
+                    if self._zone_is_server():
+                        self.zone_set_server(False)
+                    elif self._zone_joined():
+                        self.zone_leave()
+                except Exception:
+                    pass
+                # ★ 2.54：私域具体端口由服务端协商下发（zone_apply_resp / zone_port 控制消息）。
+                st = self.zone_join(nid, host=str(getattr(peer, 'host', '') or ''),
+                                    name=pname)
+                out.update({'ok': True, 'device': nid, 'device_name': pname,
+                            'note': '已加入「%s」的私域（等待服务端协商专用端口）' % pname,
+                            'zone': st})
+                return out
+            msg = '不支持的域动作：%s' % (op or '（空）')
+            out.update({'ok': False, 'error': msg, 'note': msg})
+            return out
+        except Exception as exc:
+            msg = '域动作失败：%s' % exc
+            out.update({'ok': False, 'error': msg, 'note': msg})
+            return out
+
+    def _run_automation_broadcast(self, op: str, capture_devices: list[str],
+                                  out: dict[str, Any]) -> dict[str, Any]:
+        before = (bool(getattr(self.config, 'broadcast', False)),
+                  bool(getattr(self.config, 'listen', False)))
+        cs_before = [str(s).strip() for s in (getattr(self.config, 'channel_sources', None) or [])
+                     if str(s).strip()]
+        caps = [str(x).strip() for x in (capture_devices or []) if str(x).strip()]
+        cs_changed = False
+        if op == 'broadcast_on':
+            if caps:
+                self.config.channel_sources = list(caps)
+                try:
+                    self.config.broadcast_excluded = [
+                        s for s in (getattr(self.config, 'broadcast_excluded', None) or [])
+                        if s not in caps]
+                except Exception:
+                    pass
+                cs_changed = cs_before != caps
+                label = '已打开广播（采音：%s）' % '、'.join(caps)
+            else:
+                # 兼容旧规则：没带采音设备时沿用当前配置里的频道音源；一个都没有则拒绝。
+                if not cs_before:
+                    msg = '没有预先选择采音设备，不能打开广播'
+                    out.update({'ok': False, 'note': msg, 'error': msg})
+                    return out
+                label = '已打开广播（采音：%s）' % '、'.join(cs_before)
+            self.config.broadcast = True
+            self.config.listen = False
+        elif op == 'broadcast_off':
+            self.config.broadcast = False
+            label = '已关闭广播'
+        elif op == 'broadcast_listen_on':
+            self.config.listen = True
+            self.config.broadcast = False
+            label = '已打开听广播'
+        elif op == 'broadcast_listen_off':
+            self.config.listen = False
+            label = '已关闭听广播'
+        else:
+            msg = '不支持的广播动作：%s' % op
+            out.update({'ok': False, 'note': msg, 'error': msg})
+            return out
+        after = (bool(getattr(self.config, 'broadcast', False)),
+                 bool(getattr(self.config, 'listen', False)))
+        if after != before or cs_changed:
+            try:
+                self.config.save()
+            except Exception:
+                pass
+            self.apply_routes()
+        out.update({'ok': True, 'note': label + ('' if (after != before or cs_changed) else '（本来就是该状态）')})
+        return out
+
+    def _run_automation_multi(self, step: dict[str, Any], out: dict[str, Any]) -> dict[str, Any]:
+        """声音总控二级卡片：按预先设置的「音频链接线路」打开/关闭多路输出。"""
+        op = str(step.get('op') or '')
+        if op == 'multi_off':
+            try:
+                self.set_multi_out([])
+            except Exception as exc:
+                msg = '关闭声音总控失败：%s' % exc
+                out.update({'ok': False, 'note': msg, 'error': msg})
+                return out
+            out.update({'ok': True, 'note': '已关闭声音总控'})
+            return out
+        if op != 'multi_on':
+            msg = '不支持的声音总控动作：%s' % op
+            out.update({'ok': False, 'note': msg, 'error': msg})
+            return out
+        lines = [l for l in (step.get('lines') or []) if isinstance(l, dict)]
+        items: list[dict[str, Any]] = []
+        by_dev: dict[str, dict[str, Any]] = {}
+        for line in lines:
+            dev = str(line.get('device') or line.get('device_name') or '').strip()
+            if not dev:
+                continue
+            item = by_dev.get(dev)
+            if item is None:
+                item = {'device': dev, 'gain': 1.0, 'delay_ms': 0.0, 'sources': []}
+                by_dev[dev] = item
+                items.append(item)
+            kind = str(line.get('source_kind') or 'desktop').strip().lower()
+            if kind == 'app':
+                try:
+                    pid = int(line.get('pid') or 0)
+                except (TypeError, ValueError):
+                    pid = 0
+                if pid > 0:
+                    src = {'kind': 'app', 'pid': pid,
+                           'name': str(line.get('source_name') or '')[:80]}
+                    if src not in item['sources']:
+                        item['sources'].append(src)
+            else:
+                src = {'kind': 'desktop'}
+                if src not in item['sources']:
+                    item['sources'].append(src)
+        if not items:
+            msg = '没有预先设置音频链接线路，不能打开声音总控'
+            out.update({'ok': False, 'note': msg, 'error': msg})
+            return out
+        try:
+            self.set_multi_out(items)
+        except Exception as exc:
+            msg = '打开声音总控失败：%s' % exc
+            out.update({'ok': False, 'note': msg, 'error': msg})
+            return out
+        enabled = False
+        try:
+            st = self.multi_out.stats() or {}
+            enabled = bool(st.get('enabled')) or bool(st.get('devices'))
+        except Exception:
+            enabled = True
+        if not enabled:
+            msg = '声音总控没有成功打开（输出设备可能已断开）'
+            out.update({'ok': False, 'note': msg, 'error': msg})
+            return out
+        out.update({'ok': True, 'note': '已打开声音总控：' + '、'.join(by_dev.keys())})
+        return out
 
     def status(self) -> dict[str, Any]:
         recv = self.receiver.stats()

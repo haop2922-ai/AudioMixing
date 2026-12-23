@@ -17,6 +17,7 @@ from typing import Any
 from array import array
 
 from .format import CHANNELS, SAMPLE_RATE, as_float_array
+from .rtprio import boost_current_thread
 
 
 # 作者：haop2922（HWHHYN）
@@ -89,11 +90,20 @@ class LocalLoop(threading.Thread):
         self.started_at = time.time()
 
     def run(self) -> None:
+        # ★ 2.54.20：本机循环/域发声总线（_ZoneSink）的 10ms 搬运线程，高负载下优先调度。
+        boost_current_thread("Audio")
         try:
             self.source.start()
             self.sink.start()
         except Exception as exc:  # a device that will not open must not kill the node
             self.error = "%s: %s" % (type(exc).__name__, exc)
+            # ★ 2.54.24：source.start() 成功而 sink.start() 失败时原来只 return，
+            #   已打开的采集源没被关掉（设备句柄泄漏、下次重建可能抢不到设备）。
+            for closer in (self.sink.stop, self.source.stop):
+                try:
+                    closer()
+                except Exception:
+                    pass
             return
         self.ready = True
         try:
@@ -117,6 +127,8 @@ class LocalLoop(threading.Thread):
                     self.error = "采集端已关闭"
                     break
                 if not block:
+                    # ★ 2.54.26：空块（如已 stop 的源 / 到 EOF 的文件源）不能忙等占满 CPU。
+                    time.sleep(0.002)
                     continue
                 if self.gain != 1.0 or self.gain_target != 1.0:
                     target = self.gain_target

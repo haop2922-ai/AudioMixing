@@ -212,11 +212,11 @@ def main() -> int:
     show("圆心三格备好", str(cells.get("wifi")) == "88" and str(cells.get("bt")) == "已连接"
          and str(cells.get("vol")) == "50%",
          "wifi=%s 蓝牙=%s 声音=%s" % (cells.get("wifi"), cells.get("bt"), cells.get("vol")))
-    # 轮换：依次是 Wi-Fi（蓝）→ 蓝牙（紫）→ 声音（绿）。
+    # 轮换：依次是 Wi-Fi（--acc）→ 蓝牙（--acc2）→ 声音（--ok）；颜色走主题 CSS 变量，随主题同步变化。
     show("圆心轮换换值换色",
-         str(snap1.get("core")) == "88" and snap1.get("coreColor") == "#38bdf8"
-         and str(snap2.get("core")) == "已连接" and snap2.get("coreColor") == "#a78bfa"
-         and str(snap3.get("core")) == "50%" and snap3.get("coreColor") == "#34d399",
+         str(snap1.get("core")) == "88" and snap1.get("coreColor") == "var(--acc)"
+         and str(snap2.get("core")) == "已连接" and snap2.get("coreColor") == "var(--acc2)"
+         and str(snap3.get("core")) == "50%" and snap3.get("coreColor") == "var(--ok)",
          "依次 [%s %s] [%s %s] [%s %s]" % (snap1.get("core"), snap1.get("coreColor"),
                                           snap2.get("core"), snap2.get("coreColor"),
                                           snap3.get("core"), snap3.get("coreColor")))

@@ -26,6 +26,7 @@ import socket
 import threading
 import time
 import zlib
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
@@ -35,6 +36,7 @@ except ImportError:  # pragma: no cover - numpy is bundled, but stay safe
     _np = None
 
 from .. import proto
+from ..audio.rtprio import boost_current_thread
 from ..proto import (
     CHANNELS,
     CODEC_OPUS,
@@ -48,9 +50,17 @@ from ..proto import (
     now_ns,
 )
 
-JITTER_MIN_MS = 20.0
-JITTER_MAX_MS = 150.0
-JITTER_START_MS = 40.0
+# ★ 2026-12-22（2.54.16）：下限从 20ms 提到 40ms。
+#   20ms 一包的 Opus 流，半包余量只有 20ms：目标被自适应收到底后，Wi-Fi/调度
+#   抖动只要再晚几毫秒就会在包间隙里欠载（真机现场 0.66% 块欠载 + 偶发保持采样），
+#   听感就是"极小的失音"；同时重采样为了把深度硬拽回 20ms 又持续变调（"变音"）。
+#   40ms 下限保证一个完整包周期 + 余量，正常链路靠死区不再触发重采样。
+JITTER_MIN_MS = 40.0
+# ★ 2.49（学习 SonoBus 的 Auto 抖动缓冲）：Wi-Fi 的空口竞争/DTIM 攒包会让包晚到
+#   100ms 以上，150ms 的上限在真机上会被顶满仍然卡。上限放到 300ms ——
+#   它只是"允许涨到哪"，干净链路上目标仍停在 40~50ms，延迟不会无缘无故变大。
+JITTER_MAX_MS = 300.0
+JITTER_START_MS = 50.0
 # Latency trimming: above `target + slack`, the oldest frames are skipped until
 # the delay is back where it belongs. A read only ever consumes one block, so
 # without this a single burst of arrivals leaves the stream permanently deep.
@@ -61,6 +71,28 @@ JITTER_START_MS = 40.0
 #   slack 收紧到 15ms、单次步长 10ms：阈值降到 35ms，实际深度会跟着目标收敛，
 #   同时仍留 15ms 余量吸收 Wi-Fi 抖动（不会为了对齐显示而制造欠载/爆音）。
 JITTER_TRIM_SLACK_MS = 15.0
+# ★ 2.52.4：漂移校正不再"整帧丢/补"，改成**连续变速重采样**（线性插值）。
+#   真机现场（2.52.3）：稳态每秒丢 100~260 帧，等于每 10ms 在块边界切一刀，
+#   听感就是用户说的"连续不间断的小变音"（100Hz 的周期性相位跳变）。
+#   人耳对 ±0.2% 的连续变调几乎无感，对这种跳变却很敏感 —— 所以把深度误差
+#   折算成采样率偏差，波形连续、没有台阶（NectarLink / SonoBus 都是这条路）。
+# ★ 2026-12-22（2.54.16）：重采样只做"真正的长期时钟漂移"校正，不再追着每个包的
+#   锯齿深度跑。20ms 一包的 Opus 流，缓冲深度天然在 target..target+20ms 之间摆动，
+#   平滑均值约等于 target+10ms；旧代码拿它去和 target 比，即使链路完全干净也常驻
+#   +0.15~0.2% 的采样率偏差 = 持续轻微变调。现在中性深度取 target+10ms、死区 15ms、
+#   最大比例降到 ±0.1%（约 1.7 音分），只有深度长期偏离才动，且几乎听不出来。
+JITTER_RESAMPLE_MAX = 0.001        # 过深时最多 ±0.1%（约 1.7 音分）
+# ★ 2.54.21：深度不足（低于目标）允许更快回填到 0.5%（约 8.6 音分，补满即停）。
+#   现场（PC 接收 K90 Opus 流）：target 自适应涨到 250ms，但实际深度只有 40~70ms，
+#   因为旧实现只有 ±0.1% 的慢速重采样，补满 200ms 要 200 秒，期间欠载一直发生、
+#   target 越涨越高，听感就是反复"一顿一顿"。现在亏空越大回填越快，深度能真正追上目标。
+JITTER_FILL_MAX = 0.005
+JITTER_DRIFT_DEADBAND_MS = 15.0    # 误差死区；20ms 一包的锯齿深度不触发重采样
+JITTER_DEPTH_NEUTRAL_MS = 10.0     # 包间隔一半：target..target+20ms 锯齿的均值偏移
+JITTER_EMERGENCY_TRIM_MS = 150.0   # 积压超过这么多才硬丢（换设备/对端重启）
+# ★ 2026-12-22（2.54.16）：自适应收缩从 5 秒拉长到 15 秒，避免偶发抖动一过就把
+#   刚学会的安全余量又砍掉，形成"收到底 → 一抖又欠载"的循环（真机 3~7 秒一次）。
+JITTER_SHRINK_AFTER_S = 15.0
 # ★ 2.46.23：单次最多校正 1ms。以前一次丢 10ms —— 两台机器的晶振差几十 ppm 时，
 #   这种"整块丢"在听感上就是一次极轻的"咔"。Snapcast 的做法是丢/补单个样本
 #   （48kHz 下 0.02ms），这里退一步用 1ms 上限：收敛仍然够快（100ms 积压约 1 秒），
@@ -202,6 +234,13 @@ class JitterBuffer:
         self._last_late = 0
         self._last_overflow = 0
         self._last_written = 0
+        self._last_held_gaps = 0
+        # ★ 2.50.1：重同步次数。用户现场（Opus 手机流、目标 25ms）出现
+        #   「晚到 2% + 重同步 19 次/93 秒」——重同步本身不体现在 late/underrun 里，
+        #   自适应控制器看不见它，目标就永远停在 25ms 直到下一次跳。现在把它当加深信号。
+        self._last_resyncs = 0
+        # 静音/短缺口保持（held_gaps）对听感同样是"缺缓冲"证据，必须让自适应看见。
+        self._last_held_gaps = 0
         # ★ 2026-11-04（Q1）：自适应不能再用"这一秒只要出现过一次欠载就涨"。
         #   用户现场的 5982 秒里欠载 2945 次 ≈ 0.5%/块，但按"每秒 > 0"判，
         #   几乎每秒都涨 5ms，目标被钉死在 150ms 上限 —— 欠载并没有因此消失。
@@ -220,6 +259,13 @@ class JitterBuffer:
             self._last_frame = _np.zeros(self.channels, dtype=_np.float32)
         else:  # pragma: no cover
             self._last_frame = [0.0] * self.channels
+        # ★ 2.50：这一块是否发生了"拼接"（丢帧压延迟/重锚）。播放端在拼接处做 2ms
+        #   交叉淡化，把硬切产生的"咔"抹掉；连续拼接时那层"电音/发毛"也随之消失。
+        self._spliced = False
+        self._have_last = False
+        # ★ 2.52.4：连续变速重采样用的读指针小数部分，以及深度的滑动平均。
+        self._frac = 0.0
+        self._depth_ema = None
 
     # -- write side --------------------------------------------------------
     def write(
@@ -230,10 +276,11 @@ class JitterBuffer:
         discontinuity: bool = False,
         seq: int | None = None,
         count_late: bool = True,
+        clock_ready: bool = True,
     ) -> None:
         """Queue samples (thread-safe wrapper; see `_write`)."""
         with self._lock:
-            self._write(samples, ts_ns, offset_ns, discontinuity, seq, count_late)
+            self._write(samples, ts_ns, offset_ns, discontinuity, seq, count_late, clock_ready)
 
     def _write(
         self,
@@ -243,6 +290,7 @@ class JitterBuffer:
         discontinuity: bool = False,
         seq: int | None = None,
         count_late: bool = True,
+        clock_ready: bool = True,
     ) -> None:
         """Queue `samples` (interleaved float32) captured at remote clock `ts_ns`.
 
@@ -260,9 +308,17 @@ class JitterBuffer:
         if n <= 0:
             return
         target_ns = self.target_frames * 1_000_000_000 // SAMPLE_RATE
-        capture_local_ns = int(ts_ns - offset_ns)
-        desired = capture_local_ns + target_ns
         now = now_ns()
+        if clock_ready:
+            capture_local_ns = int(ts_ns - offset_ns)
+        else:
+            # ★ 2.52.1（真机现场：时钟=未同步、重同步 7013 次/86 秒、目标被顶到 300ms）：
+            #   时钟没锁定时 ts_ns 根本不在本机时间轴上（手机墙钟可能差几百毫秒到几秒）。
+            #   拿它算 desired，每个包都会被判成"要往前跳"→ 每包重同步一次，
+            #   听感就是持续细小的杂音。这时退回"按到达时间起播"，
+            #   抖动缓冲仍然按样本数匀速播放，只是不再用对端时间戳定锚。
+            capture_local_ns = now
+        desired = capture_local_ns + target_ns
         self.last_packet_ns = now
         _jdbg(
             "write n=%d depth=%.0f primed=%s play_at-now=%.1fms" % (n, self.depth_ms(), self._primed, (self._play_at - now) / 1e6)
@@ -270,19 +326,35 @@ class JitterBuffer:
         if not self._have_timeline:
             self._have_timeline = True
             self._play_at = max(desired, now - target_ns)
+        elif not clock_ready:
+            # ★ 2.52.1：时钟未同步时不拿时间戳调整播放头 —— 否则每个包都会触发
+            #   `drift_ns > 200ms` 的重同步（真机 7013 次/86 秒，听起来像持续杂音）。
+            pass
         elif not self._primed:
-            # Pre-roll: keep the anchor tied to the newest packet so that the
-            # queued depth at the moment playback starts is exactly the target.
-            self._play_at = desired
+            # ★ 2.54.16：预滚阶段**不再**让播放头跟着每个新包后移。
+            #   旧代码每次 write 都 `_play_at = desired`（最新包采集时刻 + target），
+            #   于是缓冲越攒越满、起点越推越晚：等预滚条件满足时实际深度已是约 2×target，
+            #   多等的几十毫秒全被读侧当成 underrun（启动即触发加深/自动音质误切）。
+            #   播放头保持在首包推导出的时刻（或预滚期间按已排队样本正常推进），
+            #   预滚一满即可起播，实际深度正好是 target 附近。
+            pass
         else:
             drift_ns = desired - self._play_at
             # Forward jumps mean the peer restarted (or its clock was corrected) and
             # a different anchor is now correct. Backward jumps only mean this packet
             # is stale, so they are ignored unless the peer explicitly says so.
-            if discontinuity and drift_ns > 20_000_000:
+            #
+            # ★ 2.52.3（真机现场：2.52.2 完全没声音、缓冲 399ms 满、下溢 98.7%、
+            #   重同步 638 次）：**稳态下 drift 本来就约等于 target** —— 播放头在
+            #   now，包的时间戳换算出来是 now - 网络延迟 + target。原来阈值写死
+            #   200ms，一旦自适应把目标涨到 250ms，每个包都满足 `drift > 200ms`，
+            #   播放头被反复拽到 now + target，读侧永远等不到"到期"的样本：
+            #   缓冲满、几乎全下溢、一点声音都没有。阈值必须相对目标来定，
+            #   只有"比正常预滚再多 200ms"才是真的对端重启/时钟校准。
+            if discontinuity and drift_ns > target_ns + 20_000_000:
                 self._play_at = desired
                 self.resyncs += 1
-            elif drift_ns > 200_000_000:
+            elif drift_ns > target_ns + 200_000_000:
                 self._play_at = desired
                 self.resyncs += 1
         if count_late and self._primed and desired + int(n * 1_000_000_000 / SAMPLE_RATE) < now:
@@ -365,6 +437,7 @@ class JitterBuffer:
             self.dropped_overflow = 0
             self._last_late = 0
             self._last_overflow = 0
+            self._last_held_gaps = self.held_gaps
         if not self._have_timeline:
             self.underruns += 1
             return out
@@ -372,65 +445,119 @@ class JitterBuffer:
         if self._play_at > now + target_ns + 5_000_000 or self._play_at < now - target_ns - 100_000_000:
             self._play_at = now - target_ns
             self.resyncs += 1
-        # ★ 2.46.23：漂移校正改成"单样本"级别。
-        #   缓冲比目标深：稳态时每块只丢 1 帧（0.02ms，听不出来），积压明显时
-        #   每次最多丢 1ms —— 而不是以前一次丢 10ms（听感上是一声"咔"）。
-        #   缓冲比目标浅：每块补 1 帧（重复上一帧），抵消"对方钟比我们慢"的漂移。
-        #   只在能完整取满一块时补：take < frames 本身就是网络缺口，走下面的保持/静音。
-        slack = _ms_to_frames(JITTER_TRIM_SLACK_MS)
-        excess = self._count - self.target_frames
-        if excess > slack:
-            drop = 1 if excess <= slack + _ms_to_frames(JITTER_TRIM_STEP_MS) else _ms_to_frames(JITTER_TRIM_STEP_MS)
-            drop = max(1, min(drop, excess - slack))
+            self._spliced = True
+        # ★ 2.52.4：误差用 EMA 平滑后再算比例，避免 20ms 一包的到达节奏
+        #   把 ratio 抖成"颤音"。死区 8ms 以内的误差不动，交给抖动缓冲吸收。
+        depth = float(self._count)
+        if self._depth_ema is None:
+            self._depth_ema = depth
+        else:
+            self._depth_ema += (depth - self._depth_ema) * 0.02
+        # 20ms 一包时深度天然在 target..target+20ms 之间呈锯齿；用锯齿中点作为
+        # 中性深度，否则链路完全干净也会被误判成"比目标深 10ms"而持续变调。
+        neutral = self.target_frames + _ms_to_frames(JITTER_DEPTH_NEUTRAL_MS)
+        err = self._depth_ema - neutral
+        dead = _ms_to_frames(JITTER_DRIFT_DEADBAND_MS)
+        if err > dead:
+            adj = min(JITTER_RESAMPLE_MAX, (err - dead) / (SAMPLE_RATE * 8.0))
+        elif err < -dead:
+            # ★ 2.54.21：深度不足时允许更快的回填（最大 -JITTER_FILL_MAX），
+            #   否则 target 涨了实际缓冲永远补不上来（现场 target 250ms / 实际 40ms）。
+            adj = max(-JITTER_FILL_MAX, (err + dead) / (SAMPLE_RATE * 8.0))
+        else:
+            adj = 0.0
+        ratio = 1.0 + adj
+        # 应急：积压太久（切了输出设备、对端时钟大幅跳变）才整段丢，并交叉淡化。
+        if self._count > self.target_frames + _ms_to_frames(JITTER_EMERGENCY_TRIM_MS):
+            drop = self._count - (self.target_frames + _ms_to_frames(50.0))
             self._head = (self._head + drop) % self.capacity
             self._count -= drop
             self.trimmed += drop
+            self._spliced = True
+            self._frac = 0.0
+            self._depth_ema = float(self._count)
         # Everything in the ring that is due by the time this block finishes playing,
         # capped at one block. Taking the deficit into account here is what makes the
         # loop self-correcting: a short fall behind is made up on the next block
         # instead of accumulating until the ring overflows.
         horizon = now + frames * step_ns
-        take = 0
+        due_out = 0
         if self._count > 0:
             due_ns = horizon - self._play_at
             if due_ns > 0:
-                take = min(frames, self._count, int(due_ns // step_ns) + 1)
-        dup = 1 if (self._primed and take >= frames
-                    and self._count < self.target_frames - slack) else 0
-        consume = take - dup
-        if consume > 0:
+                due_out = min(frames, int(due_ns // step_ns) + 1)
+        produced = 0
+        if due_out > 0 and self._count >= 1:
+            src = None
             if _np is not None:
-                first = min(consume, self.capacity - self._head)
-                out[dup : dup + first] = self._buf[self._head : self._head + first]
-                if first < consume:
-                    out[dup + first : dup + consume] = self._buf[: consume - first]
+                need = int(due_out * ratio) + 3
+                avail = min(need, self._count)
+                if avail >= 2:
+                    n1 = min(avail, self.capacity - self._head)
+                    if n1 >= avail:
+                        src = self._buf[self._head : self._head + avail]
+                    else:
+                        src = _np.concatenate((self._buf[self._head : self.capacity],
+                                               self._buf[: avail - n1]))
             else:  # pragma: no cover
-                for i in range(consume):
-                    src = ((self._head + i) % self.capacity) * self.channels
-                    out[(dup + i) * self.channels : (dup + i + 1) * self.channels] = self._buf[src : src + self.channels]
-            self._head = (self._head + consume) % self.capacity
-            self._count -= consume
-            self.samples_played += consume
-        if dup:
-            # 重复上一块的最后一帧：只多 1/48000 秒，不改变听感，但把缓冲救回来 1 帧。
-            out[:dup] = self._last_frame
-            self.drift_dup += dup
-        if take < frames and now - self.last_packet_ns < JITTER_IDLE_NS:
+                avail = min(int(due_out * ratio) + 2, self._count)
+                src = []
+                for i in range(avail):
+                    base = ((self._head + i) % self.capacity) * self.channels
+                    src.extend(self._buf[base : base + self.channels])
+            if avail >= 2:
+                n_out = max(0, min(due_out, int((avail - 2 - self._frac) / ratio) + 1))
+                if n_out > 0:
+                    if _np is not None:
+                        pos = self._frac + ratio * _np.arange(n_out, dtype=_np.float64)
+                        idx = pos.astype(_np.int64)
+                        frac = (pos - idx).astype(_np.float32)[:, None]
+                        out[:n_out] = src[idx] * (1.0 - frac) + src[idx + 1] * frac
+                    else:  # pragma: no cover
+                        pos = self._frac
+                        for i in range(n_out):
+                            j = int(pos)
+                            t = pos - j
+                            for c in range(self.channels):
+                                out[i * self.channels + c] = (
+                                    src[j * self.channels + c] * (1.0 - t)
+                                    + src[(j + 1) * self.channels + c] * t)
+                            pos += ratio
+                    nxt = self._frac + n_out * ratio
+                    used = min(int(nxt), avail - 1)
+                    self._frac = nxt - used
+                    self._head = (self._head + used) % self.capacity
+                    self._count -= used
+                    self.samples_played += n_out
+                    produced = n_out
+        if produced < frames and now - self.last_packet_ns < JITTER_IDLE_NS:
             # ★ 2026-10-19：小缺口保持最后一个采样（不补静音）——见文件上面 JITTER_HOLD_MS 那段。
             #   只有"这一包真的到了、只是晚了几毫秒"（last_packet_ns 在 idle 窗口内）才这么做；
-            #   真断流（take==0 或者缺口很大）仍然保持静音，那时本来就没有内容。
-            hold = frames - take
-            if take > 0 and hold <= _ms_to_frames(JITTER_HOLD_MS):
-                out[take:] = out[take - 1]
+            #   真断流（produced==0 或者缺口很大）仍然保持静音，那时本来就没有内容。
+            hold = frames - produced
+            if produced == 0 and self._play_at > now:
+                # ★ 2.54.16：播放头还没到起点（预滚等待），这不是"缺数据"，不能计欠载。
+                pass
+            elif produced > 0 and hold <= _ms_to_frames(JITTER_HOLD_MS):
+                out[produced:] = out[produced - 1]
                 self.held_gaps += 1
             else:
                 self.underruns += 1
+        # ★ 2.50：拼接处 2ms 交叉淡化。丢帧压延迟/重锚会让波形从任意值跳到新值，
+        #   每一次都是一声"咔"；连续发生时听感就是"电音/发毛"。这里从上一块输出的
+        #   最后一帧线性过渡到本块，只抹掉台阶，不改变时长与音量。
+        if self._spliced and self._have_last and _np is not None:
+            fade = min(_ms_to_frames(2.0), frames)
+            k = _np.linspace(0.0, 1.0, fade, dtype=_np.float32)[:, None]
+            out[:fade] = self._last_frame * (1.0 - k) + out[:fade] * k
+        self._spliced = False
         if _np is not None:
             self._last_frame = out[frames - 1].copy()
         else:  # pragma: no cover
             base = (frames - 1) * self.channels
             self._last_frame = list(out[base : base + self.channels])
-        self._play_at = max(self._play_at + consume * step_ns, now - target_ns)
+        self._have_last = True
+        self._play_at = max(self._play_at + produced * step_ns, now - target_ns)
         self.max_depth_ms = max(self.max_depth_ms, self.depth_ms())
         # 自适应按"块"算比率：欠载次数 / 本秒读块数，和晚到包的比率同一量纲。
         self._reads += 1
@@ -438,16 +565,17 @@ class JitterBuffer:
         if DEBUG_JITTER and (self.samples_played // (frames * 20) != self._dbg_last_bucket):
             self._dbg_last_bucket = self.samples_played // (frames * 20)
             _jdbg(
-                "read t=%.2fs played=%d depth=%.0f play_at-now=%.1fms take=%d/%d count=%d target=%.0f"
+                "read t=%.2fs played=%d depth=%.0f play_at-now=%.1fms take=%d/%d count=%d target=%.0f ratio=%.4f"
                 % (
                     (now - self.started_ns) / 1e9,
                     self.samples_played,
                     self.depth_ms(),
                     (self._play_at - now) / 1e6,
-                    take,
+                    produced,
                     frames,
                     self._count,
                     _frames_to_ms(self.target_frames),
+                    ratio,
                 )
             )
         return out
@@ -512,38 +640,72 @@ class JitterBuffer:
         self._last_written = self.samples_written
         reads = self._reads - self._last_reads
         self._last_reads = self._reads
+        # ★ 2.50.1：重同步 = 播放头被强行拽回（跳了一段）。它不涨 late/underrun，
+        #   但听感上每次都是一次可闻的断点；出现一次就该把目标加深，别让它反复发生。
+        resyncs = self.resyncs - self._last_resyncs
+        self._last_resyncs = self.resyncs
+        # ★ 2.54.16：短缺口保持（held_gaps）也是"缓冲见底"的证据；以前只有 underruns
+        #   计入，导致 0.1~0.5% 的 occasional 缺口永远不触发加深（用户听到极小失音）。
+        held = self.held_gaps - getattr(self, "_last_held_gaps", 0)
+        self._last_held_gaps = self.held_gaps
         # 每秒写了多少"包"：按标准 10ms 包长折算。迟到的分子也是"包数"，
         # 两者同单位，比例才有意义。样本不足一包时按 0 处理，避免除零。
         packets = written / float(PCM_FRAMES_PER_PACKET)
         late_ratio = (late / packets) if packets >= 1.0 else 0.0
         # 欠载率：模糊的单次欠载很常见（用户现场 0.5%/块），不该把目标一路推到上限。
         underrun_ratio = (underruns / float(reads)) if reads >= 1 else 0.0
+        step_ms = 0.0
         if overflow > 0:
             # 溢出说明缓冲已经太深/播放端停顿，再涨目标只会更糟；不涨。
-            grow_needed = False
+            step_ms = 0.0
+        elif written < SAMPLE_RATE * 0.5:
+            # ★ 2.52.3（真机现场：刚开 App 手机还没放声音，目标 40ms 一路涨到 250ms，
+            #   随后播放头被 `_write` 的重同步锁死，整条流没声）：这一秒写进来的
+            #   "音频时长"不到半秒，说明手机在静音门控里（每 100ms 只发一个 20ms
+            #   静音包），读侧的大量欠载是**真的静音**，不是缓冲不够。
+            #   拿它当"链路缺缓冲"的证据会把目标越推越深，所以不涨。
+            step_ms = 0.0
         else:
-            # 涨：真的缺缓冲才涨。欠载 > 2% 或晚到 > 10% 才算"缺"；
-            # 更严重的（欠载 > 5% / 晚到 > 25%）一次涨 10ms，否则 5ms。
-            grow_needed = underrun_ratio > 0.02 or late_ratio > 0.10
-        if grow_needed and target_ms < self.jitter_max_ms:
-            step_ms = 10.0 if (underrun_ratio > 0.05 or late_ratio > 0.25) else 5.0
+            # ★ 2.54.16：放宽触发——任何一次下溢 / 短缺口 / 重同步 / 明显晚到都代表
+            #   听感上已经有"失音"；以前要求欠载率 > 2%/秒，真机 0.1~0.7%/秒永远
+            #   达不到，目标死守 20ms 下限，每几秒就漏一次。
+            #   小信号只涨 5ms（够吸收抖动、不把目标推到上限），严重/重同步才涨 10~20ms。
+            if underrun_ratio > 0.05 or late_ratio > 0.25:
+                step_ms = 20.0
+            elif resyncs >= 2:
+                step_ms = 20.0
+            elif resyncs >= 1:
+                step_ms = 10.0
+            elif underruns >= 2 or held >= 2:
+                step_ms = 10.0
+            elif underruns >= 1 or held >= 1:
+                step_ms = 5.0
+            elif late_ratio > 0.10:
+                step_ms = 5.0
+        if step_ms > 0.0 and target_ms < self.jitter_max_ms:
             grow = min(_ms_to_frames(step_ms),
                        _ms_to_frames(self.jitter_max_ms) - self.target_frames)
             if grow > 0:
                 self.target_frames += grow
-                # A deeper target means the playhead starts later, so hand the extra
-                # depth over immediately instead of waiting for it to accumulate.
-                self._play_at += grow * (1_000_000_000 // SAMPLE_RATE)
+                # ★ 2.52.5：**绝不在这里挪播放头**。
+                #   旧代码把 `_play_at` 也往前推 `grow`，等于"加深缓冲"的瞬间
+                #   往声音里插进 5~20ms 的静音/空档 —— 而触发加深的正是欠载，
+                #   于是在最不该断的时候又断一下。真机听感是每 3~7 秒一次"瑕疵"，
+                #   时间点和目标增长完全对得上。目标加深只需要让重采样比例
+                #   慢慢把深度拉上去，播放头保持连续。
             self._clean_s = 0
             return
-        # 收要慢：连续 5 秒完全没有欠载/晚到/溢出才允许收缩，且每秒只收 2%。
-        # 这样偶发抖动不会触发收缩，收缩后也不会立刻反弹 → 不会在 25~150 之间震荡。
-        if underruns == 0 and late == 0 and overflow == 0:
+        # 收要慢：连续 15 秒完全没有欠载/短缺口/晚到/溢出才允许收缩，每秒收 5ms。
+        # ★ 2.54.16：5 秒太短，偶发网络抖动一过就把安全余量砍掉，形成
+        #   "收到底 → 一抖又欠载"；下限本身已提到 40ms，收缩只用于回落到档位下限。
+        if underruns == 0 and held == 0 and late == 0 and overflow == 0 and resyncs == 0:
             self._clean_s += 1
         else:
             self._clean_s = 0
-        if self._clean_s >= 5 and target_ms > self.jitter_min_ms:
-            self.target_frames = max(_ms_to_frames(self.jitter_min_ms), int(self.target_frames * 0.98))
+        min_frames = _ms_to_frames(self.jitter_min_ms)
+        if self._clean_s >= int(JITTER_SHRINK_AFTER_S) and self.target_frames > min_frames:
+            self.target_frames = max(min_frames,
+                                     self.target_frames - _ms_to_frames(5.0))
 
     def stats(self) -> dict[str, Any]:
         age_s = max(0.0, (now_ns() - float(self.last_packet_ns or 0.0)) / 1e9)
@@ -668,6 +830,17 @@ class StreamInfo:
     lost: int = 0
     # ★ 2026-11-04（审计 A3）：重复包（同一 seq 又来一遍）单独计数，且不再写进缓冲。
     duplicates: int = 0
+    # ★ 2.48：最近 128 个 seq。手机 2.48 起会"发新包前把上一包再发一次"抗丢包；
+    #   如果这一份比下一包晚到（网络轻微乱序），只比 last_seq 是认不出重复的，
+    #   会被当成"旧包"写进抖动缓冲尾部 → 20ms 音频倒序。用一个小窗口去重。
+    recent_seqs: "deque[int]" = field(default_factory=lambda: deque(maxlen=128))
+
+    def seen(self, seq: int) -> bool:
+        """这个 seq 在最近 128 个包里出现过吗？出现即重复包（晚到也能认）。"""
+        if seq in self.recent_seqs:
+            return True
+        self.recent_seqs.append(seq)
+        return False
     route_id: str = ""
     # ★ 2.42.2（第 2 条）：这条流是从广播端口（True）还是点对点端口（False）进来的。
     #   两口的准入互相独立，路由挂载也据此只走对应那一条。
@@ -710,6 +883,12 @@ class Receiver:
         # ★ 2.42.2（第 2 条）：广播与点对点各占一个 socket、各自准入。
         self.broadcast_port = int(broadcast_port or 0)
         self._broadcast_sock: socket.socket | None = None
+        # ★ 2.54：私域专用端口（由私域服务端协商，用户可手动指定）。只在私域期间打开，
+        #   和广播口一样按 channel 路径走 accept_channel 准入；退出私域立即关闭。
+        self._zone_sock: socket.socket | None = None
+        self.zone_port = 0
+        self.zone_bind_error = ""
+        self._zone_sock_lock = threading.RLock()
         self.accept_channel = accept_channel
         self.broadcast_packets_received = 0
         self.broadcast_packets_denied = 0
@@ -741,6 +920,8 @@ class Receiver:
         self.broadcast_bind_error = ""
         self.mix_peak = 0.0
         self.mix_rms = 0.0
+        # ★ 2.72：多路混音自动限幅器当前增益（快压慢放；单路且不超 0dBFS 时恒为 1.0）。
+        self._mix_agc = 1.0
         self.control_messages: list[dict[str, Any]] = []
         self._owners: dict[int, str] = {}
         # ★ 2026-11-03 用户（图3）：路由行「数据量 9.2 MB，速率 0 KB/s」。
@@ -751,6 +932,8 @@ class Receiver:
     # 作者：haop2922（HWHHYN）
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
+        # ★ 2.54.27：stop() 置了 _stop；同一对象再次 start 必须清掉，否则收包线程立刻退出。
+        self._stop.clear()
         self._sock = self._open_socket(self.port)
         # ★ 2.42.2（第 2 条）：广播端口独立绑定。绑不上只影响广播，点对点照旧。
         self.broadcast_bind_error = ""
@@ -801,9 +984,44 @@ class Receiver:
         sock.settimeout(0.5)
         return sock
 
+    def set_zone_port(self, port: int) -> dict[str, Any]:
+        """★ 2.54：打开/关闭/切换私域专用端口（0=关闭）。返回 {ok, port, error}。
+
+        私域要「真正私人化」：成员设备全部把音频收发切到这个由服务端协商的端口，
+        不在公域/广播口上出现，非成员既收不到也听不到。
+        """
+        try:
+            want = int(port or 0)
+        except (TypeError, ValueError):
+            want = 0
+        with self._zone_sock_lock:
+            old = self._zone_sock
+            self._zone_sock = None
+            self.zone_port = 0
+            self.zone_bind_error = ""
+            if old is not None:
+                try:
+                    old.close()
+                except OSError:
+                    pass
+            if want <= 0:
+                return {"ok": True, "port": 0, "error": ""}
+            if want == self.port or want == self.broadcast_port:
+                self.zone_bind_error = (
+                    "私域端口 %d 与点对点/广播端口冲突，请换一个端口" % want)
+                return {"ok": False, "port": 0, "error": self.zone_bind_error}
+            try:
+                sock = self._open_socket(want)
+            except OSError as exc:
+                self.zone_bind_error = "私域端口 %d 绑定失败：%s" % (want, exc)
+                return {"ok": False, "port": 0, "error": self.zone_bind_error}
+            self._zone_sock = sock
+            self.zone_port = want
+            return {"ok": True, "port": want, "error": ""}
+
     def stop(self) -> None:
         self._stop.set()
-        for attr in ("_sock", "_broadcast_sock"):
+        for attr in ("_sock", "_broadcast_sock", "_zone_sock"):
             sock = getattr(self, attr, None)
             if sock is not None:
                 try:
@@ -817,8 +1035,12 @@ class Receiver:
 
     # -- receive -----------------------------------------------------------
     def _recv_loop(self) -> None:
+        # ★ 2.54.20：接收线程按普通优先级跑时，高负载下 UDP 包会积压后成串处理；
+        #   登记 MMCSS 音频任务，保证每 10ms 的收包/解包/写抖动缓冲能按时完成。
+        boost_current_thread("Audio")
         while not self._stop.is_set():
-            socks = [s for s in (self._sock, self._broadcast_sock) if s is not None]
+            socks = [s for s in (self._sock, self._broadcast_sock, self._zone_sock)
+                     if s is not None]
             if not socks:
                 return
             try:
@@ -831,7 +1053,7 @@ class Receiver:
                 self._housekeeping()
                 continue
             for sock in ready:
-                channel = sock is self._broadcast_sock
+                channel = sock is self._broadcast_sock or sock is self._zone_sock
                 try:
                     data, addr = sock.recvfrom(65535)
                 except socket.timeout:
@@ -1020,14 +1242,14 @@ class Receiver:
         with self._lock:
             info.packets += 1
             info.bytes += len(pkt.payload)
-            if info.last_seq is not None:
+            # ★ 2.48：最近 128 个 seq 去重。冗余包即使比下一包晚到也能认出来，
+            #   不会再被当成"旧包"写进缓冲尾部（那会让 20ms 音频倒序）。
+            if info.seen(pkt.seq):
+                info.duplicates += 1
+                duplicate = True
+            elif info.last_seq is not None:
                 delta = (pkt.seq - info.last_seq) & 0xFFFF
-                if delta == 0:
-                    # ★ 2026-11-04（审计 A3）：同一 seq 的重复包。原来照样写进抖动缓冲，
-                    #   于是这 10ms 音频被播第二遍、缓冲深度也凭空涨 10ms。
-                    info.duplicates += 1
-                    duplicate = True
-                elif delta > 0x8000:
+                if delta > 0x8000:
                     # ★ 2026-11-04（审计 A3）：乱序旧包。音频照收（晚到也能用），
                     #   **但不许把 last_seq 退回去** —— 原来无条件覆盖，下一个正常包
                     #   就会被算成"丢了几十个"，诊断页的丢包数据此虚高。
@@ -1047,7 +1269,7 @@ class Receiver:
         # 只补短缺口：大缺口多半是发送端重启/长时间断流，补出来的是几帧旧声音，反而更糟。
         if 0 < gap <= MAX_CONCEAL_PACKETS and pkt.codec == CODEC_OPUS and pkt.payload:
             try:
-                self._conceal_gap(decoder, buf, pkt, gap, offset)
+                self._conceal_gap(decoder, buf, pkt, gap, offset, cs.ready)
             except Exception as exc:
                 if DEBUG_JITTER:
                     _jdbg("conceal failed: %s" % exc)
@@ -1057,9 +1279,10 @@ class Receiver:
         if samples is None or len(samples) == 0:
             return
         buf.write(samples, pkt.ts_ns, offset, bool(pkt.flags & FLAG_DISCONTINUITY),
-                  pkt.seq, count_late=cs.ready)
+                  pkt.seq, count_late=cs.ready, clock_ready=cs.ready)
 
-    def _conceal_gap(self, decoder, buf, pkt, gap: int, offset: float) -> None:
+    def _conceal_gap(self, decoder, buf, pkt, gap: int, offset: float,
+                     clock_ready: bool = True) -> None:
         """★ 2.46.23：把丢掉的 1~MAX_CONCEAL_PACKETS 包用 FEC/PLC 补回缓冲。
 
         * 只丢一包：用**下一包**里的 in-band FEC 恢复那一帧（最接近原声）；
@@ -1079,7 +1302,7 @@ class Receiver:
                 n = (len(recovered) // CHANNELS) if recovered else 0
                 if n > 0:
                     buf.write(recovered, int(pkt.ts_ns) - n * step_ns, offset,
-                              False, None, count_late=False)
+                              False, None, count_late=False, clock_ready=clock_ready)
                     return
         # PLC 兜底（FEC 恢复失败 / 连丢多包）：从最早的那一包开始排到真包之前。
         blocks = max(1, min(int(gap), MAX_CONCEAL_PACKETS))
@@ -1090,7 +1313,7 @@ class Receiver:
             if n <= 0:
                 return
             buf.write(plc, int(pkt.ts_ns) - lead_ns + i * n * step_ns, offset,
-                      False, None, count_late=False)
+                      False, None, count_late=False, clock_ready=clock_ready)
 
     # ★ 2026-11-04（Q1）：时钟同步样本被记在「地址」名下，而音频流按「node_id」找它。
     #   用户现场的 `clocks` 就是两条：node_id 那条 samples=0，IP 那条 samples=8752、
@@ -1262,6 +1485,18 @@ class Receiver:
             #   （`from=["*"]`，一个播放端混多台）才把 vol 乘在流上，避免平方衰减。
             gain = getattr(buf, "source_gain", 1.0)
             gain = 1.0 if gain is None else float(gain)
+            # ★ 2.54.1：域卡片音量 —— 引擎按「流属于哪台设备」回调一个本地混音增益（0~2）。
+            #   在混音时乘，改完下一块立即生效，不需要重建流/等对端重发。
+            extra_fn = getattr(self, "channel_stream_gain", None)
+            if callable(extra_fn):
+                try:
+                    _info = self.streams.get(_ssrc)
+                    _owner = str(getattr(_info, "node_id", "") or self._owners.get(_ssrc) or "")
+                    extra = float(extra_fn(_owner))
+                    if extra >= 0.0:
+                        gain *= extra
+                except Exception:
+                    pass
             if gain != 1.0:
                 block = block * gain
             # One read feeds every route this stream belongs to; a copy is needed
@@ -1273,11 +1508,38 @@ class Receiver:
                     out[route] = block.copy() if len(targets) > 1 else block
                 else:
                     acc += block
-        for acc in out.values():
-            _np.clip(acc, -1.0, 1.0, out=acc)
         if out:
-            self.mix_peak = float(max(_np.max(_np.abs(a)) for a in out.values()))
-            self.mix_rms = float(max(_np.sqrt(_np.mean(a * a)) for a in out.values()))
+            # ★ 2.72（用户第 4 条）：多设备同时出声时，多路样本相加会超过 0dBFS。
+            #   旧的 `np.clip(-1,1)` 硬削顶在 3~4 路时失真急剧加重（听感发毛/刺耳、路数越多越差）。
+            #   现在：浮点求和 → 块级自动限幅（瞬时快压、缓慢释放、跨块连续）→ 残余极端峰值 tanh 软限幅。
+            #   单路且峰值 ≤ 0.98 时增益恒为 1.0，完全透明，不影响原有听感。
+            peak = 0.0
+            for acc in out.values():
+                if getattr(acc, "size", 0):
+                    pk = float(_np.max(_np.abs(acc)))
+                    if pk > peak:
+                        peak = pk
+            target = (0.98 / peak) if peak > 0.98 else 1.0
+            if target < self._mix_agc:
+                self._mix_agc = max(target, self._mix_agc * 0.5)
+            elif self._mix_agc < target:
+                self._mix_agc = min(target, self._mix_agc + 0.03)
+            g = float(self._mix_agc)
+            if g < 0.999999:
+                for acc in out.values():
+                    acc *= g
+            for acc in out.values():
+                if not getattr(acc, "size", 0):
+                    continue
+                over = _np.abs(acc) > 0.95
+                if bool(over.any()):
+                    a = _np.abs(acc[over])
+                    acc[over] = _np.sign(acc[over]) * (0.95 + 0.05 * _np.tanh((a - 0.95) / 0.05))
+                _np.clip(acc, -1.0, 1.0, out=acc)
+            self.mix_peak = float(max(float(_np.max(_np.abs(a))) if getattr(a, "size", 0) else 0.0
+                                      for a in out.values()))
+            self.mix_rms = float(max(float(_np.sqrt(_np.mean(a * a))) if getattr(a, "size", 0) else 0.0
+                                     for a in out.values()))
         return out
 
     def active_stream_count(self) -> int:
@@ -1364,6 +1626,10 @@ class Receiver:
             # ★ 2.46.15：广播口到底有没有绑上；失败原因也一并给面板/诊断。
             "broadcast_ready": self._broadcast_sock is not None,
             "broadcast_bind_error": self.broadcast_bind_error,
+            # ★ 2.54：私域专用端口（0=当前不在私域）。
+            "zone_port": self.zone_port,
+            "zone_ready": self._zone_sock is not None,
+            "zone_bind_error": self.zone_bind_error,
             "packets_received": self.packets_received,
             "packets_rejected": self.packets_rejected,
             "packets_denied": self.packets_denied,
@@ -1448,6 +1714,8 @@ class SenderSession:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._sock: socket.socket | None = None
+        self.opus_bitrate = int(opus_bitrate) if opus_bitrate else None
+        self.opus_complexity = int(opus_complexity) if opus_complexity is not None else None
         self._encoder = make_encoder(codec, bitrate=opus_bitrate, complexity=opus_complexity)
         self.packets_sent = 0
         self.bytes_sent = 0
@@ -1469,16 +1737,66 @@ class SenderSession:
     def supported(self) -> bool:
         return self._encoder is not None
 
+    def set_audio_quality(self, bitrate: int | None = None,
+                          complexity: int | None = None) -> bool:
+        """★ 2.54.13：不断流地更新 Opus 码率/复杂度（自动音质在 均衡↔高音质 间切换时用）。
+
+        这两档的帧长与编码格式相同，只有 opus_bitrate/opus_complexity 不同。以前
+        reconcile 发现 quality_preset 变了就把整条会话连同采集源重建：UDP 序号重置、
+        采集重开、手机端重新预缓冲 → 每次切档都出现 0.5~3 秒无声（用户现场 3~15 秒一次）。
+        这里只原地替换编码器（同一线程、同一 ssrc/seq 连续发包），对端完全无感。
+        """
+        new_b = int(bitrate) if bitrate else None
+        new_c = int(complexity) if complexity is not None else None
+        if new_b == self.opus_bitrate and new_c == self.opus_complexity:
+            return False
+        if self.codec != CODEC_OPUS:
+            self.opus_bitrate = new_b
+            self.opus_complexity = new_c
+            return False
+        enc = make_encoder(self.codec, bitrate=new_b, complexity=new_c)
+        if enc is None:
+            return False
+        self._encoder = enc
+        self.opus_bitrate = new_b
+        self.opus_complexity = new_c
+        return True
+
     def start(self) -> None:
         if self._encoder is None:
             raise RuntimeError("codec %s is not available on this machine" % CODEC_NAMES.get(self.codec, self.codec))
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
-        self._sock.connect((self.host, self.port))
-        self.source.start()
-        self.started_ns = time.monotonic_ns()
-        self._thread = threading.Thread(target=self._run, name="audiomixing-tx-%08x" % self.ssrc, daemon=True)
-        self._thread.start()
+        # ★ 2.54.27：stop() 置了 _stop；同一对象再次 start 必须清掉，否则发送线程立刻退出。
+        self._stop.clear()
+        # ★ 2.54.24：connect / source.start / thread.start 任一步失败都要回滚，
+        #   否则 UDP socket（或已启动的采集源）留在对象上泄漏。
+        sock = None
+        source_started = False
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+            sock.connect((self.host, self.port))
+            self._sock = sock
+            self.source.start()
+            source_started = True
+            self.started_ns = time.monotonic_ns()
+            self._thread = threading.Thread(target=self._run,
+                                            name="audiomixing-tx-%08x" % self.ssrc, daemon=True)
+            self._thread.start()
+        except Exception:
+            if self._thread is not None:
+                self._thread = None
+            if source_started:
+                try:
+                    self.source.stop()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            self._sock = None
+            raise
 
     def stop(self) -> None:
         self._stop.set()
@@ -1503,7 +1821,13 @@ class SenderSession:
         generator can produce an hour of audio in a second, which would flood the
         socket and the receiver's jitter buffer. Pacing here means every source is
         remote-controllable and the link always carries real-time audio.
+
+        ★ 2.54.20：发送线程登记 MMCSS 音频任务；包时间戳改用【计划发送时刻】而不是
+        `now_ns()`。高负载下线程被饿醒后补发时，旧写法会让一串包带着几乎相同的
+        时间戳到达，接收端时间线被压缩（听感发毛/电音）；按计划节拍打时间戳则保持
+        原来的 10ms 间隔。
         """
+        boost_current_thread("Audio")
         pending = array.array("f")
         step_ns = 1_000_000_000 * self.frames_per_packet // SAMPLE_RATE
         next_deadline = time.monotonic_ns()
@@ -1529,7 +1853,8 @@ class SenderSession:
                 now = time.monotonic_ns()
                 if next_deadline > now:
                     time.sleep((next_deadline - now) / 1e9)
-                self._send_chunk(chunk)
+                scheduled_ts = next_deadline
+                self._send_chunk(chunk, ts_ns=scheduled_ts)
                 self.frames_sent += self.frames_per_packet
                 next_deadline += step_ns
                 if next_deadline < time.monotonic_ns() - 200_000_000:
@@ -1541,7 +1866,7 @@ class SenderSession:
             frames = len(pending) // CHANNELS
             self._send_chunk(pending[: frames * CHANNELS])
 
-    def _send_chunk(self, chunk) -> None:
+    def _send_chunk(self, chunk, ts_ns: int | None = None) -> None:
         """Send one audio packet.
 
         ★ samples 字段填的是【本包帧数】，不是累计帧偏移 ★
@@ -1564,7 +1889,7 @@ class SenderSession:
         # 「送」电平仍按"这条链路最终会听到的大小"显示：样本不在发送端缩放，
         # 但电平平移了接收端要乘的那个共享增益（与原来 0.3×2.0=0.6 的口径一致）。
         self.peak = max(min(1.0, _chunk_peak(level_source) * self.gain), self.peak * 0.85)
-        ts = now_ns()
+        ts = int(ts_ns) if ts_ns is not None else now_ns()
         seq = self.sequence & 0xFFFF
         frames_here = len(chunk) // CHANNELS
         pkt = Packet(

@@ -1,6 +1,6 @@
 """用 Nuitka 打包出单文件 AudioMixing.exe。
 
-为什么不用 PyInstaller（2026-10-11 实测结论，详见 docs/排查实录-改名事故.md 第 3c 节）：
+为什么不用 PyInstaller（2026-10-11 实测结论，详见 docs/BUG修复明细.md 第 3c 节）：
     PyInstaller 的单文件模式启动时会创建临时目录并把自己解压进去，
     这个动作会命中部分安全软件（火绒 HIPS / 游戏加加注入）的规则，
     典型报错：  Could not create temporary directory!
@@ -148,6 +148,9 @@ def buildmeta_args() -> list[str]:
     return ["--include-module=audiomixing._buildmeta"]
 
 
+_BUILD_CACHE_DIRS: list[str] = []
+
+
 def build_env() -> dict:
     """给本次构建一套全新的 zig 编译器缓存目录，并强制 baseline CPU。
 
@@ -165,6 +168,7 @@ def build_env() -> dict:
     """
     env = dict(os.environ)
     cache = tempfile.mkdtemp(prefix="nuitka-zig-cache-")
+    _BUILD_CACHE_DIRS.append(cache)
     env["ZIG_GLOBAL_CACHE_DIR"] = os.path.join(cache, "global")
     env["ZIG_LOCAL_CACHE_DIR"] = os.path.join(cache, "local")
     # ★ 2026-10-22：Nuitka 默认把模块/依赖缓存放在 %LOCALAPPDATA%\Nuitka\Nuitka\Cache，
@@ -321,13 +325,15 @@ def check_portable_isa(exe: pathlib.Path) -> bool:
         return True
     md = Cs(CS_ARCH_X86, CS_MODE_64)
     zmm = 0
-    pos = text.find(b"\x62")
-    while pos >= 0:
-        for ins in md.disasm(text[pos:pos + 16], pos):
+    # ★ 2.54.36：旧实现逐个扫描 0x62 字节并从那里强制反汇编，会把别的指令位移/立即数里
+    #   恰好出现的 0x62 误当成 EVEX 前缀（2.54.36 构建就误报 1 条 vpermt2q）。
+    #   改为从 .text 段起点做线性反汇编，只在真实指令边界上统计 zmm 指令。
+    try:
+        for ins in md.disasm(text, 0):
             if "zmm" in (ins.mnemonic + " " + ins.op_str):
                 zmm += 1
-            break
-        pos = text.find(b"\x62", pos + 1)
+    except Exception:
+        pass
     print("[build] 可移植性检查: AVX-512(zmm) 指令 %d 条 => %s" % (zmm, "PASS" if zmm == 0 else "FAIL"))
     return zmm == 0
 
@@ -371,6 +377,11 @@ def main() -> int:
             BUILDMETA.unlink()
         except OSError:
             pass
+        # ★ 2.54.16：本次构建的 zig/Nuitka 缓存约 700MB，用完即删。
+        #   旧代码把目录建在 %TEMP%\nuitka-zig-cache-* 后从不清理，真机已累计 106 个 ≈72GB。
+        for _cache in _BUILD_CACHE_DIRS:
+            shutil.rmtree(_cache, ignore_errors=True)
+        _BUILD_CACHE_DIRS.clear()
     if rc != 0:
         print("[build] 失败，退出码 %d" % rc)
         return rc

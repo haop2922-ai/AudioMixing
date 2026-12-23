@@ -134,9 +134,13 @@ def _monitor_window_title(text: str) -> bool:
       旧代码用 FindWindowW 精确匹配「Audio Mixing 监控」——用户一切到「控制台」
       或「诊断」，标题就变了，精确匹配立刻失配，再双击就又开一个新窗。
       改成前缀匹配，并排除普通浏览器标签页的标题后缀。
+
+    ★ 2.49.2（用户「每次打开软件都弹监控窗没出现」）：品牌在 2.47.5 已改成
+      「乐桥AUDIO MIXING」，但这里只认旧前缀「Audio Mixing」，于是真正的面板窗
+      永远识别不出来 —— 启动器等 10 秒后弹框。现在新旧两个前缀都认。
     """
     t = str(text or "").strip()
-    if not t.startswith("Audio Mixing"):
+    if not t.startswith(("乐桥AUDIO MIXING", "Audio Mixing")):
         return False
     # ★ 只排除普通浏览器标签页的尾巴；不要再排 " - 个人" / " - 工作"
     #   —— Edge 应用模式带配置名时标题就长这样，排掉会把真窗口漏掉。
@@ -504,7 +508,7 @@ def _running_status(timeout: float = 2.5, port: int | None = None):
     return data
 
 
-def _message_box(text: str, title: str = "Audio Mixing") -> None:
+def _message_box(text: str, title: str = "乐桥AUDIO MIXING") -> None:
     """程序没有控制台，又必须如实告诉用户 —— 用系统弹窗。"""
     if sys.platform != "win32":
         return
@@ -737,9 +741,27 @@ def open_monitor(address: str, page: str = "monitor") -> None:
     _open_monitor_unlocked(address, page)
 
 
+def _panel_url(address: str, page: str = "") -> str:
+    """把旧的页面名映射到新控制台里的对应页面。
+
+    ★ 2026-12-19 用户：「这个老的监控界面还是会被激活」—— 老独立监控页 `/monitor`
+    不再作为任何入口；托盘/启动器里的 "monitor" 改开新控制台的监控页（/?pane=monitor），
+    空 page 开控制台首页，其余页面名（diagnose/ver/auto/qr/...）同样进新壳。
+    纯函数，便于单测。
+    """
+    base = str(address or "").rstrip("/")
+    name = str(page or "").strip().lstrip("/")
+    if not name:
+        return base + "/"
+    if name in ("monitor", "diagnose", "ver", "auto", "qr",
+                "status", "devices", "cast", "multi"):
+        return base + "/?pane=" + name
+    return base + "/" + name
+
+
 def _open_monitor_unlocked(address: str, page: str = "monitor") -> None:
-    """真正去拉起监控窗；调用方必须已经拿到 `_MONITOR_LOCK_NAME`。"""
-    url = address.rstrip("/") + ("/" + page.lstrip("/") if page else "/")
+    """真正去拉起面板窗；调用方必须已经拿到 `_MONITOR_LOCK_NAME`。"""
+    url = _panel_url(address, page)
     edge = _find_edge()
     if edge:
         try:
@@ -760,10 +782,23 @@ def _open_monitor_unlocked(address: str, page: str = "monitor") -> None:
             if _wait_for_monitor_window(10.0):
                 _log("监控窗已出现")
                 return
-            _log("Edge 应用模式没有出现可识别窗口；不再退回浏览器")
+            # ★ 2.49.2：标题识别修好后仍可能遇到"Edge 进程起来了、标题还没就绪"。
+            #   只要面板进程在，就按"已打开"处理：既不弹框，也不再多开一个窗口。
+            if _monitor_process_exists():
+                _log("Edge 面板进程已在，按已打开处理（标题可能还没就绪）")
+                return
+            _log("Edge 应用模式没有出现窗口；回退默认浏览器")
+            try:
+                import webbrowser
+
+                if webbrowser.open(url):
+                    _log("已用默认浏览器打开监控页")
+                    return
+            except Exception as exc:
+                _log("默认浏览器也打不开: %s" % exc)
             _message_box("服务已经启动，但监控窗没有自动出现。\n\n"
                          "请手动打开：\n%s\n\n"
-                         "如果任务栏里已经有「Audio Mixing」，点它即可。" % url)
+                         "如果任务栏里已经有「乐桥AUDIO MIXING」，点它即可。" % url)
             return
         except Exception as exc:
             _log("应用模式失败: %s" % exc)
@@ -811,7 +846,6 @@ def run_service() -> int:
     try:
         from audiomixing.config import Config
         from audiomixing.engine import AudioMixingNode
-        from audiomixing.net import discovery as disc
         from audiomixing.webui import WebUI
 
         cfg = Config.load()
@@ -866,19 +900,22 @@ def run_service() -> int:
             raise OSError("网页端口 %d 已被别的程序占用（实际只能绑到 %d）。"
                           "请关掉占用该端口的程序，或把端口改回空闲的再启动。"
                           % (wanted_port, port))
+        # ★ 2.52.7（绿天鹅现场：面板老弹「刷新失败: Failed to fetch」、点按钮多次无效）：
+        #   本机窗口必须走 **127.0.0.1**。
+        #   以前这里取"第一个私有网卡"当地址 —— 那台机器上第一个是 Radmin VPN 的
+        #   172.18.34.232。后果有两个：
+        #   ① 虚拟网卡一抖，窗口的 origin 就没了，所有 fetch 直接失败（红条）；
+        #   ② 页面按"非本机"处理，写操作要填「局域网写操作令牌」，点按钮等于没点。
+        #   局域网地址只该在页面里展示给别的设备看（/api/status 会算），
+        #   绝不能拿来当本机窗口的地址。
         address = "http://127.0.0.1:%d" % port
-        try:
-            for item in disc.lan_report()["interfaces"]:
-                if item["kind"] == "private":
-                    address = "http://%s:%d" % (item["address"], port)
-                    break
-        except Exception as exc:
-            _log("取局域网地址失败: %s" % exc)
         _log("服务已启动 %s" % address)
         # ★ Q1（2026-11-16）：自检/沙箱进程不弹面板 —— 否则每跑一次验证就在
         #   用户桌面上多留一个指向临时端口的窗口。
         if panel_allowed(dict(os.environ)):
-            open_monitor(address)
+            # ★ 2026-12-18 用户：「打开软件第一界面还是老版监控视角」——
+            #   启动就进控制台（新界面），监控已经在控制台里，不再先弹独立监控页。
+            open_monitor(address, page="")
         else:
             _log("自检/沙箱进程：跳过自动打开面板窗")
 
@@ -925,8 +962,8 @@ def run_service() -> int:
         # 这时不该报错，而应该打开那个实例的监控窗然后安静退出。
         existing = _existing_node_address()
         if existing:
-            _log("已经有节点在 %s 上运行，改为打开它的监控窗" % existing)
-            open_monitor(existing)
+            _log("已经有节点在 %s 上运行，改为打开它的控制台" % existing)
+            open_monitor(existing, page="")
             return 0
         _log("启动失败\n" + detail)
         _show_failure(detail)
@@ -1006,8 +1043,8 @@ def _main(argv: list[str] | None = None) -> int:
                 _log("服务在跑（v%s），监控窗已存在，提到最前面" % running_version)
                 _raise_window(handle)
             else:
-                _log("服务在跑（v%s），打开监控窗" % running_version)
-                open_monitor("http://127.0.0.1:%d" % web_port)
+                _log("服务在跑（v%s），打开控制台" % running_version)
+                open_monitor("http://127.0.0.1:%d" % web_port, page="")
             return 0
         # 读不到状态：端口上确实有东西在应答，但认不出是哪一版。
         # 这时绝不乱杀（杀错别人的程序更糟），沿用旧行为把面板打开。
@@ -1016,8 +1053,8 @@ def _main(argv: list[str] | None = None) -> int:
             _log("服务在跑（读不到版本），提窗")
             _raise_window(handle)
         else:
-            _log("服务在跑（读不到版本），打开监控窗")
-            open_monitor("http://127.0.0.1:%d" % web_port)
+            _log("服务在跑（读不到版本），打开控制台")
+            open_monitor("http://127.0.0.1:%d" % web_port, page="")
         return 0
 
     if not has_lock:

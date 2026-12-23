@@ -10,12 +10,16 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Log;
 
 import java.io.File;
@@ -66,6 +70,149 @@ public class MixService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private String lastText = "";
     private boolean foreground;
+    /**
+     * ★ 2026-12-15（用户反馈「切后台/锁屏就停」）：前台服务只保证"进程不被随手杀"，
+     * <b>不阻止 CPU 休眠</b>。息屏后 AudioRecord / AudioTrack / socket 线程会被挂起，
+     * 听感就是"一黑屏就不动了"。这里在服务存活期间拿一个 PARTIAL_WAKE_LOCK：
+     * 不亮屏、只保 CPU 与音频线程，耗电可控，是音频类 App 的标准做法。
+     */
+    private PowerManager.WakeLock wakeLock;
+
+    /**
+     * ★ 2.70：后台保活静音音轨（ColorOS/realme 实测）。
+     *
+     * <p>仅靠前台服务 + WakeLock，ColorOS 的 OplusHansManager 仍会在切后台 6 秒后冻结进程
+     * （日志 `freeze uid ... scene: LcdOn`）并切断网络，表现为"一把软件切到后台，其他设备就
+     * 检测不到它"。实测进程里有活跃的音频播放/采集时，系统会判 `importance=audioFocus` 豁免冻结
+     * （真实收/发声音时本来就不会被冻；这里补的是空闲时）。
+     *
+     * <p>所以服务存活期间持续写一段全零 PCM 到一个 USAGE_MEDIA 的 AudioTrack：不发声、不抢音频焦点、
+     * 不建 MediaSession（锁屏媒体控制不显示），只让系统认为本进程有活跃音频而保持信标与网络。
+     */
+    private volatile AudioTrack keepAliveTrack;
+    private volatile boolean keepAliveOn;
+    private volatile Thread keepAliveThread;
+    // ★ 2.87：每次启动一代保活线程；stop 时把代数 +1，旧线程即使没在 join 超时内退出，
+    //   看到代数变了也会立刻停手，不会因为紧接着又 start（keepAliveOn 又被置 true）
+    //   而和新线程同时写两条保活音轨、互相把 keepAliveTrack 清成 null。
+    private volatile int keepAliveGen;
+
+    private void startKeepAliveAudio() {
+        if (keepAliveThread != null) {
+            return;
+        }
+        keepAliveOn = true;
+        final int gen = ++keepAliveGen;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                AudioTrack track = null;
+                try {
+                    int minBuf = AudioTrack.getMinBufferSize(Proto.SAMPLE_RATE,
+                            AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBuf <= 0) {
+                        minBuf = 1920 * 4;
+                    }
+                    AudioFormat fmt = new AudioFormat.Builder()
+                            .setSampleRate(Proto.SAMPLE_RATE)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build();
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build();
+                    track = new AudioTrack.Builder()
+                            .setAudioAttributes(attrs)
+                            .setAudioFormat(fmt)
+                            .setBufferSizeInBytes(Math.max(minBuf, 1920 * 4))
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .build();
+                    if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                        Log.w(TAG, "后台保活音轨初始化失败（后台仍可能被 ROM 冻结）");
+                        return;
+                    }
+                    keepAliveTrack = track;
+                    track.play();
+                    byte[] zeros = new byte[1920];   // 10ms 立体声全零
+                    try {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+                    } catch (Throwable ignored) {
+                    }
+                    while (keepAliveOn && keepAliveGen == gen) {
+                        int w = track.write(zeros, 0, zeros.length);
+                        if (w < 0) {
+                            break;
+                        }
+                        try {
+                            Thread.sleep(20L);
+                        } catch (InterruptedException e) {
+                            break;
+                        }
+                    }
+                } catch (Throwable t2) {
+                    Log.w(TAG, "后台保活音轨启动失败（后台仍可能被 ROM 冻结）", t2);
+                } finally {
+                    // ★ 2.87：只清自己那条轨道的引用，避免旧线程把新线程刚建好的 keepAliveTrack 清掉。
+                    if (keepAliveTrack == track) {
+                        keepAliveTrack = null;
+                    }
+                    if (track != null) {
+                        try {
+                            track.pause();
+                        } catch (Throwable ignored) {
+                        }
+                        try {
+                            track.flush();
+                        } catch (Throwable ignored) {
+                        }
+                        try {
+                            track.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (keepAliveThread == Thread.currentThread()) {
+                        keepAliveThread = null;
+                    }
+                }
+            }
+        }, "am-keepalive-audio");
+        t.setDaemon(true);
+        keepAliveThread = t;
+        t.start();
+    }
+
+    private void stopKeepAliveAudio() {
+        keepAliveOn = false;
+        keepAliveGen++;
+        Thread t = keepAliveThread;
+        keepAliveThread = null;
+        if (t != null) {
+            t.interrupt();
+            try {
+                t.join(300);
+            } catch (InterruptedException ignored) {
+            }
+        }
+        AudioTrack tr = keepAliveTrack;
+        if (tr != null) {
+            try {
+                tr.pause();
+            } catch (Throwable ignored) {
+            }
+            try {
+                tr.flush();
+            } catch (Throwable ignored) {
+            }
+            try {
+                tr.release();
+            } catch (Throwable ignored) {
+            }
+            if (keepAliveTrack == tr) {
+                keepAliveTrack = null;
+            }
+        }
+    }
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -173,6 +320,7 @@ public class MixService extends Service {
         String action = (intent == null) ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
             engine.stop();
+            stopKeepAliveAudio();
             // 必须先摘掉前台身份再去掉通知：只 stopSelf() 的话，
             // 部分 ROM 上那条"正在运行"会一直挂在通知栏里，用户以为还没停。
             try {
@@ -218,6 +366,7 @@ public class MixService extends Service {
         if (engine != null) {
             engine.stop();
         }
+        stopKeepAliveAudio();
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable t) {
@@ -237,7 +386,44 @@ public class MixService extends Service {
         if (engine != null) {
             engine.stop();       // 服务没了就没有"后台常驻"的意义了，释放采集、端口与投屏授权
         }
+        stopKeepAliveAudio();
+        releaseWakeLock();
         super.onDestroy();
+    }
+
+    /** 服务存活期间保住 CPU：息屏/切后台时音频线程仍然能被调度。 */
+    private void acquireWakeLock() {
+        if (wakeLock != null) {
+            return;
+        }
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return;
+            }
+            PowerManager.WakeLock l = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK, "audiomixing:transfer");
+            l.setReferenceCounted(false);
+            l.acquire();
+            wakeLock = l;
+            Log.i(TAG, "已持有 PARTIAL_WAKE_LOCK：后台/息屏继续调度音频线程");
+        } catch (Throwable t) {
+            Log.w(TAG, "拿不到 WakeLock（后台可能被系统挂起）", t);
+        }
+    }
+
+    private void releaseWakeLock() {
+        PowerManager.WakeLock l = wakeLock;
+        wakeLock = null;
+        if (l == null) {
+            return;
+        }
+        try {
+            if (l.isHeld()) {
+                l.release();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -279,6 +465,7 @@ public class MixService extends Service {
                 Log.w(TAG, "收尾时停止引擎失败", t);
             }
         }
+        stopKeepAliveAudio();
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable t) {
@@ -428,6 +615,8 @@ public class MixService extends Service {
     }
 
     private void goForeground(boolean wantProjection) {
+        acquireWakeLock();
+        startKeepAliveAudio();
         String text = buildText();
         lastText = text;
         Notification n = build(text);

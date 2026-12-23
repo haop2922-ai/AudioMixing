@@ -18,6 +18,13 @@
   'use strict';
 
   var LKEY = 'am-lang', MKEY = 'am-mode', AKEY = 'am-accent';
+  /* ★ 2026-12-18（用户）：「主题色增加到完全自由选择增加渐变色」。
+     除了绿/蓝/紫/橙四个预设，还允许任选两个颜色做渐变；
+     BKEY 记住"中性底色用哪套预设"，C1/C2/GKEY 记住自定义色与是否渐变。 */
+  var BKEY = 'am-base', C1KEY = 'am-c1', C2KEY = 'am-c2', GKEY = 'am-grad';
+  /* ★ 2026-12-19 用户：「主题色要支持流动灯效（可关闭），速度颜色可调节那种」——
+     开关 / 速度（秒/圈，2–20，越小越快）/ 两盏流动灯的起始颜色。默认开启。 */
+  var FLKEY = 'am-flow', FSPKEY = 'am-flow-speed', FC1KEY = 'am-flow-c1', FC2KEY = 'am-flow-c2';
   var LANGS = ['zh', 'en', 'ja', 'ko'];
   var LNAME = { zh: '中文', en: 'English', ja: '日本語', ko: '한국어' };
   var ACCENTS = ['green', 'blue', 'purple', 'orange'];
@@ -150,16 +157,68 @@
   if (['light', 'dark', 'auto'].indexOf(modePref) < 0) modePref = 'auto';   // 默认跟随系统亮暗
   var accent = read(AKEY);
   if (ACCENTS.indexOf(accent) < 0) accent = 'blue';   // 默认沿用原来的蓝色，老用户不会觉得"换了个软件"
-  /* 允许用网址临时预览：?lang=en&mode=light&accent=purple（不写入记忆，刷新即回到设置里的选择） */
+  /* ★ 2026-12-18：中性底色用哪套预设（base）+ 自定义两色（custom1/custom2）+ 是否渐变。 */
+  var base = read(BKEY);
+  if (ACCENTS.indexOf(base) < 0) base = accent;
+  var custom1 = normHex(read(C1KEY));
+  var custom2 = normHex(read(C2KEY));
+  var gradPref = read(GKEY);
+  var gradient = gradPref === '' ? true : gradPref === '1';
+  var custom = !!(custom1 || custom2);
+  var flowOn = read(FLKEY) !== '0';
+  var flowSpeed = Number(read(FSPKEY));
+  if (!(flowSpeed >= 2 && flowSpeed <= 20)) flowSpeed = 8;
+  var flowC1 = normHex(read(FC1KEY)), flowC2 = normHex(read(FC2KEY));
+  /* 允许用网址临时预览：?lang=en&mode=light&accent=purple
+     或完全自定义：?c1=%23ff0066&c2=%23ffcc00&grad=1（不写入记忆）；
+     流动灯效：?flow=0/1&fspeed=8&fc1=%23ff0066&fc2=%23ffcc00 */
   try {
     var q = new URLSearchParams(location.search);
     var ql = q.get('lang'), qm = q.get('mode'), qa = q.get('accent');
+    var qc1 = normHex(q.get('c1')), qc2 = normHex(q.get('c2')), qg = q.get('grad');
+    var qfl = q.get('flow'), qfs = Number(q.get('fspeed'));
+    var qf1 = normHex(q.get('fc1')), qf2 = normHex(q.get('fc2'));
     if (LANGS.indexOf(ql) >= 0) lang = ql;
     if (['light', 'dark', 'auto'].indexOf(qm) >= 0) modePref = qm;
-    if (ACCENTS.indexOf(qa) >= 0) accent = qa;
+    if (ACCENTS.indexOf(qa) >= 0) { accent = qa; base = qa; custom = false; }
+    if (qc1) { custom1 = qc1; custom = true; }
+    if (qc2) { custom2 = qc2; custom = true; }
+    if (qg === '0' || qg === '1') gradient = qg === '1';
+    if (qfl === '0' || qfl === '1') flowOn = qfl === '1';
+    if (qfs >= 2 && qfs <= 20) flowSpeed = qfs;
+    if (qf1) flowC1 = qf1;
+    if (qf2) flowC2 = qf2;
   } catch (e) {}
 
   function mode() { return modePref === 'auto' ? sysMode() : modePref; }
+
+  /* ------------------------------------------------------------------ 颜色工具
+     预设色是手写的；自定义色只有两个十六进制值，其余派生色（rgba 三元组、
+     亮色上的深字、暗色上的浅字、背景光晕）都在这里算出来。 */
+  function normHex(v) {
+    v = String(v || '').trim();
+    return /^#[0-9a-fA-F]{6}$/.test(v) ? v.toLowerCase() : '';
+  }
+  function hexRgb(h) {
+    h = normHex(h) || '#38bdf8';
+    return [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  }
+  function rgbCsv(rgb) { return rgb[0] + ',' + rgb[1] + ',' + rgb[2]; }
+  function mixHex(a, b, t) {
+    var x = hexRgb(a), y = hexRgb(b), out = '#';
+    for (var i = 0; i < 3; i++) {
+      var v = Math.round(x[i] + (y[i] - x[i]) * t);
+      out += ('0' + Math.max(0, Math.min(255, v)).toString(16)).slice(-2);
+    }
+    return out;
+  }
+  function luminance(rgb) {
+    var f = rgb.map(function (v) {
+      v /= 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
+  }
 
   /* ------------------------------------------------------------------ 主题落地 */
   var styleEl = null, baseEl = null;
@@ -185,26 +244,86 @@
       '.kitsw[data-sw="purple"] i{background:#a78bfa}',
       '.kitsw[data-sw="orange"] i{background:#fb923c}',
       '.kitsw.on{border-color:var(--acc);box-shadow:0 0 0 3px rgba(var(--acc-rgb),.18)}',
+      /* ★ 2026-12-18：完全自由选色 + 渐变 */
+      '.kitcolor{width:34px;height:26px;padding:2px;border:1px solid var(--line);border-radius:8px;',
+      '  background:rgba(var(--surf-rgb),.04);cursor:pointer}',
+      '.kitcolor:disabled{opacity:.45;cursor:default}',
+      '.kitlbl{font-size:12px;color:var(--dim);display:inline-flex;align-items:center;gap:4px;white-space:nowrap}',
+      '.kitpv{width:46px;height:24px;border-radius:8px;border:1px solid var(--line);flex:0 0 auto;box-sizing:border-box;line-height:1;',
+      '  background:linear-gradient(140deg,var(--acc),var(--acc2));cursor:pointer;position:relative;',
+      '  padding:0;transition:border-color .16s ease,box-shadow .16s ease}',
+      '.kitpv:hover,.kitpv.on{border-color:var(--acc);box-shadow:0 0 0 3px rgba(var(--acc-rgb),.18)}',
+      '.kitpv:focus-visible{outline:2px solid var(--acc);outline-offset:2px}',
+      '.kitpv:after{content:"✎";position:absolute;inset:0;display:grid;place-items:center;',
+      '  font-size:12px;line-height:1;color:rgba(255,255,255,.92);text-shadow:0 1px 2px rgba(0,0,0,.55)}',
       '.kitdet>summary{cursor:pointer;color:var(--dim);font-size:12.5px;list-style:none}',
       '.kitdet>summary::-webkit-details-marker{display:none}',
       '.kitdet>summary:before{content:"▸ ";color:var(--dim)}',
-      '.kitdet[open]>summary:before{content:"▾ "}'
+      '.kitdet[open]>summary:before{content:"▾ "}',
+      /* ★ 2026-12-19：流动灯效（可关闭，速度/颜色可调）——固定在最底层的三团柔光，
+         不挡鼠标、不影响文字；亮色下降低透明度。 */
+      '.kitrange{width:92px;accent-color:var(--acc);cursor:pointer}',
+      '.kitval{font-size:11.5px;color:var(--dim);min-width:28px}',
+      'body{isolation:isolate}',
+      '#am-flow-bg{position:fixed;inset:0;z-index:-1;pointer-events:none;overflow:hidden;display:none}',
+      'html.am-flow #am-flow-bg{display:block}',
+      '#am-flow-bg i{position:absolute;display:block;border-radius:50%;filter:blur(88px);opacity:.32;',
+      '  will-change:transform;transform:translate3d(0,0,0)}',
+      '#am-flow-bg i:nth-child(1){width:58vmax;height:58vmax;left:-18vmax;top:-22vmax;',
+      '  background:radial-gradient(circle,var(--flow1,#38bdf8),transparent 68%);',
+      '  animation:amFlowA var(--flow-dur,8s) ease-in-out infinite alternate}',
+      '#am-flow-bg i:nth-child(2){width:52vmax;height:52vmax;right:-16vmax;bottom:-20vmax;',
+      '  background:radial-gradient(circle,var(--flow2,#6366f1),transparent 68%);',
+      '  animation:amFlowB var(--flow-dur,8s) ease-in-out infinite alternate}',
+      '#am-flow-bg i:nth-child(3){width:42vmax;height:42vmax;left:34vmax;top:24vmax;',
+      '  background:radial-gradient(circle,var(--flow3,#a78bfa),transparent 70%);opacity:.22;',
+      '  animation:amFlowC var(--flow-dur,8s) ease-in-out infinite alternate}',
+      'html[data-mode="light"] #am-flow-bg i{opacity:.2;filter:blur(96px)}',
+      'html[data-mode="light"] #am-flow-bg i:nth-child(3){opacity:.15}',
+      '@keyframes amFlowA{0%{transform:translate3d(0,0,0) scale(1)}',
+      '  50%{transform:translate3d(30vw,14vh,0) scale(1.12)}',
+      '  100%{transform:translate3d(10vw,32vh,0) scale(.94)}}',
+      '@keyframes amFlowB{0%{transform:translate3d(0,0,0) scale(.95)}',
+      '  50%{transform:translate3d(-26vw,18vh,0) scale(1.15)}',
+      '  100%{transform:translate3d(-8vw,-16vh,0) scale(1)}}',
+      '@keyframes amFlowC{0%{transform:translate3d(0,0,0) scale(1.05)}',
+      '  50%{transform:translate3d(18vw,-22vh,0) scale(.9)}',
+      '  100%{transform:translate3d(-16vw,-10vh,0) scale(1.12)}}',
+      '@keyframes amFlowShift{0%{background-position:0% 50%}100%{background-position:200% 50%}}',
+      'html.am-flow button.primary,html.am-flow .kitpv{',
+      '  background-image:linear-gradient(110deg,var(--flow1),var(--flow2),var(--flow3),var(--flow1));',
+      '  background-size:220% 100%;animation:amFlowShift var(--flow-dur,8s) linear infinite}',
+      '@media (prefers-reduced-motion:reduce){#am-flow-bg i,html.am-flow button.primary,html.am-flow .kitpv{animation:none}}'
     ].join('\n');
     (document.head || document.documentElement).appendChild(baseEl);
   }
-  function themeVars(p) {
+  function accentPair(p) {
+    var c1 = custom ? (custom1 || p.acc) : p.acc;
+    var c2 = custom ? (custom2 || c1) : p.acc2;
+    if (!gradient) c2 = c1;
+    return [c1, c2];
+  }
+  function themeVars(p, c1, c2) {
     var m = mode();
+    var acc = c1 || p.acc, acc2 = c2 || p.acc2;
+    /* 自定义色的派生值：深/浅字、实心按钮上的字、两层背景光晕。
+       预设色沿用原手写值，保证老主题一个像素都不变。 */
+    var accFg = custom ? mixHex(acc, m === 'light' ? '#000000' : '#ffffff', m === 'light' ? 0.22 : 0.34) : p.accFg;
+    var onAcc = custom ? (luminance(hexRgb(acc)) > 0.6 ? '#07101a' : '#ffffff') : p.onAcc;
+    var glow1 = custom ? mixHex(acc, p.bg, 0.82) : p.glow1;
+    var glow2 = custom ? mixHex(acc2, p.bg, 0.82) : p.glow2;
     return [
-      '--bg:' + p.bg, '--bg2:' + p.bg2, '--card:' + p.card, '--card2:' + p.card2,
+      '--bg:' + p.bg, '--bg2:' + p.bg2, '--bg-rgb:' + rgbCsv(hexRgb(p.bg)),
+      '--card:' + p.card, '--card2:' + p.card2,
       '--line:' + p.line, '--line2:' + p.line2,
       '--fg:' + p.fg, '--fg2:' + p.fg2, '--dim:' + p.dim, '--dim2:' + p.dim2,
-      '--acc:' + p.acc, '--acc2:' + p.acc2, '--accent:' + p.acc,
-      '--acc-rgb:' + p.accRgb, '--acc2-rgb:' + p.acc2Rgb,
-      '--acc-fg:' + p.accFg, '--on-acc:' + p.onAcc,
+      '--acc:' + acc, '--acc2:' + acc2, '--accent:' + acc,
+      '--acc-rgb:' + rgbCsv(hexRgb(acc)), '--acc2-rgb:' + rgbCsv(hexRgb(acc2)),
+      '--acc-fg:' + accFg, '--on-acc:' + onAcc,
       '--ok:' + p.ok, '--ok-rgb:' + p.okRgb, '--ok-fg:' + p.okFg,
       '--warn:' + p.warn, '--warn-rgb:' + p.warnRgb, '--warn-fg:' + p.warnFg,
       '--err:' + p.err, '--err-rgb:' + p.errRgb, '--err-fg:' + p.errFg,
-      '--glow1:' + p.glow1, '--glow2:' + p.glow2, '--pop:' + p.pop, '--overlay:' + p.overlay,
+      '--glow1:' + glow1, '--glow2:' + glow2, '--pop:' + p.pop, '--overlay:' + p.overlay,
       /* 少量"带底色的小块"：黄/绿提示条、红按钮上的字。亮色下不能沿用暗色的深底。 */
       '--warn-bg:' + (m === 'light' ? '#fff8e8' : '#1a1405'),
       '--warn-line:' + (m === 'light' ? '#efd39b' : '#5c4a12'),
@@ -218,6 +337,48 @@
       '--shadow-rgb:0,0,0'
     ].join(';');
   }
+  var flowLayer = null;
+  function ensureFlowLayer() {
+    if (flowLayer || !document.body) return;
+    flowLayer = document.getElementById('am-flow-bg');
+    if (!flowLayer) {
+      flowLayer = document.createElement('div');
+      flowLayer.id = 'am-flow-bg';
+      flowLayer.setAttribute('aria-hidden', 'true');
+      flowLayer.innerHTML = '<i></i><i></i><i></i>';
+      document.body.insertBefore(flowLayer, document.body.firstChild);
+    }
+  }
+  function flowPair(p) {
+    var pair = accentPair(p);
+    return [flowC1 || pair[0], flowC2 || pair[1]];
+  }
+  /* ★ 2.73：灯效色若仍停在「另一套预设色」的旧值（切主题时残留），会让按钮/流动光
+     与当前主题色不一致；这里统一视为未自定义，回落到当前主题强调色。 */
+  function isPresetFlowPair(a, b) {
+    for (var mm in P) {
+      if (!Object.prototype.hasOwnProperty.call(P, mm)) continue;
+      for (var kk in P[mm]) {
+        if (!Object.prototype.hasOwnProperty.call(P[mm], kk)) continue;
+        var q = P[mm][kk];
+        if (q && q.acc === a && q.acc2 === b) return true;
+      }
+    }
+    return false;
+  }
+  function sanitizeFlowForTheme(pair) {
+    if (!flowC1 || !flowC2) return;
+    var f1 = String(flowC1).toLowerCase(), f2 = String(flowC2).toLowerCase();
+    if (!isPresetFlowPair(f1, f2)) return;
+    var cur0 = String(pair[0] || '').toLowerCase(), cur1 = String(pair[1] || '').toLowerCase();
+    if (f1 === cur0 && f2 === cur1) return;
+    flowC1 = '';
+    flowC2 = '';
+    try {
+      localStorage.removeItem(FC1KEY);
+      localStorage.removeItem(FC2KEY);
+    } catch (e) {}
+  }
   function applyTheme() {
     baseCss();
     if (!styleEl) {
@@ -225,12 +386,30 @@
       styleEl.id = 'am-kit-style';
       (document.head || document.documentElement).appendChild(styleEl);
     }
+    ensureFlowLayer();
     var m = mode();
-    styleEl.textContent = 'html:root{' + themeVars(P[m][accent]) + '}';
+    var p = P[m][base] || P[m].blue;
+    var pair = accentPair(p);
+    sanitizeFlowForTheme(pair);
+    var fp = flowPair(p);
+    styleEl.textContent = 'html:root{' + themeVars(p, pair[0], pair[1]) +
+      ';--flow1:' + fp[0] + ';--flow2:' + fp[1] +
+      ';--flow3:' + mixHex(fp[0], fp[1], 0.5) +
+      ';--flow-dur:' + flowSpeed + 's}';
     document.documentElement.setAttribute('data-mode', m);
-    document.documentElement.setAttribute('data-accent', accent);
+    document.documentElement.setAttribute('data-accent', base);
+    document.documentElement.setAttribute('data-accent-custom', custom ? '1' : '0');
+    document.documentElement.classList.toggle('am-flow', !!flowOn);
+    document.documentElement.setAttribute('data-flow', flowOn ? '1' : '0');
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', P[m][accent].bg);
+    if (meta) meta.setAttribute('content', p.bg);
+    /* ★ 2.52.18：主题一变就通知页面（控制台把它同步给服务端，再随信标给手机跟随）。 */
+    try {
+      window.dispatchEvent(new CustomEvent('amkit:theme', {
+        detail: { appearance: m, base: base, custom: custom,
+                  flow: !!flowOn, flowSpeed: flowSpeed }
+      }));
+    } catch (e) {}
   }
 
   /* ------------------------------------------------------------------ 语言：字典 */
@@ -392,21 +571,114 @@
       r2.appendChild(btn(lab(it[1]), modePref === it[0], function () { setMode(it[0]); }));
     });
     host.appendChild(r2);
-    /* 强调色 */
+    /* 预设强调色 */
     var r3 = row(lab('主题色'));
     var names = { green: '绿', blue: '蓝', purple: '紫', orange: '橙' };
     ACCENTS.forEach(function (name) {
       var sw = document.createElement('button');
       sw.type = 'button';
-      sw.className = 'kitsw' + (name === accent ? ' on' : '');
+      sw.className = 'kitsw' + (!custom && name === base ? ' on' : '');
       sw.setAttribute('data-sw', name);
       sw.title = lab(names[name]);
       sw.setAttribute('aria-label', lab(names[name]));
       sw.appendChild(document.createElement('i'));
-      sw.addEventListener('click', function () { setAccent(name); });
+      sw.addEventListener('click', function () { setPreset(name); });
       r3.appendChild(sw);
     });
+    /* ★ 2.54.17（用户第 8 条）：「主题色更改按键存在重复」——原来自定义预览按钮
+       （铅笔大色块）和原生主色取色器都是当前颜色，两个橙色圆/方块并排。
+       去掉重复的自定义预览按钮；主色取色器本身就是自定义入口。 */
+    var now = accentPair(P[mode()][base] || P[mode()].blue);
+    var inp1 = document.createElement('input');
+    inp1.type = 'color';
+    inp1.className = 'kitcolor';
+    inp1.value = now[0];
+    inp1.title = lab('自定义主色');
+    inp1.setAttribute('aria-label', lab('自定义主色'));
+    var inp2 = document.createElement('input');
+    inp2.type = 'color';
+    inp2.className = 'kitcolor';
+    inp2.value = gradient ? now[1] : now[0];
+    inp2.title = lab('渐变副色');
+    inp2.setAttribute('aria-label', lab('渐变副色'));
+    inp2.disabled = !gradient;
+    if (!gradient) inp2.style.display = 'none';
+    var glab = document.createElement('label');
+    glab.className = 'kitlbl';
+    var gchk = document.createElement('input');
+    gchk.type = 'checkbox';
+    gchk.checked = gradient;
+    glab.appendChild(gchk);
+    glab.appendChild(document.createTextNode(' ' + lab('渐变')));
+    function pick(quiet) {
+      var g = gchk.checked;
+      setColors(inp1.value, g ? inp2.value : inp1.value, g, quiet);
+    }
+    /* input 事件连续触发：只改主题、不重建面板（否则原生取色器会被打断）；
+       change 落下后再重建，让预设按钮的选中态与输入框同步。 */
+    inp1.addEventListener('input', function () { pick(true); });
+    inp1.addEventListener('change', function () { pick(false); });
+    inp2.addEventListener('input', function () { pick(true); });
+    inp2.addEventListener('change', function () { pick(false); });
+    gchk.addEventListener('change', function () {
+      inp2.disabled = !gchk.checked;
+      inp2.style.display = gchk.checked ? '' : 'none';
+      pick(false);
+    });
+    r3.appendChild(inp1);
+    r3.appendChild(inp2);
+    r3.appendChild(glab);
     host.appendChild(r3);
+    /* ★ 2026-12-19 用户：「主题色要支持流动灯效（可关闭），速度颜色可调节那种」 */
+    var r4 = row(lab('流动灯效'));
+    var flab = document.createElement('label');
+    flab.className = 'kitlbl';
+    var fchk = document.createElement('input');
+    fchk.type = 'checkbox';
+    fchk.checked = !!flowOn;
+    fchk.addEventListener('change', function () { setFlow({ on: fchk.checked }); });
+    flab.appendChild(fchk);
+    flab.appendChild(document.createTextNode(' ' + lab('开启')));
+    r4.appendChild(flab);
+    var frng = document.createElement('input');
+    frng.type = 'range';
+    frng.className = 'kitrange';
+    frng.min = '2';
+    frng.max = '20';
+    frng.step = '1';
+    frng.value = String(flowSpeed);
+    frng.title = lab('流动速度（秒/圈，越小越快）');
+    frng.setAttribute('aria-label', lab('流动速度'));
+    var fsp = document.createElement('span');
+    fsp.className = 'kitval mono';
+    fsp.textContent = flowSpeed + 's';
+    frng.addEventListener('input', function () {
+      fsp.textContent = frng.value + 's';
+      setFlow({ speed: Number(frng.value) }, true);
+    });
+    frng.addEventListener('change', function () { renderPrefs(); });
+    r4.appendChild(frng);
+    r4.appendChild(fsp);
+    var fpNow = flowPair(P[mode()][base] || P[mode()].blue);
+    var fin1 = document.createElement('input');
+    fin1.type = 'color';
+    fin1.className = 'kitcolor';
+    fin1.value = fpNow[0];
+    fin1.title = lab('灯效主色');
+    fin1.setAttribute('aria-label', lab('灯效主色'));
+    var fin2 = document.createElement('input');
+    fin2.type = 'color';
+    fin2.className = 'kitcolor';
+    fin2.value = fpNow[1];
+    fin2.title = lab('灯效副色');
+    fin2.setAttribute('aria-label', lab('灯效副色'));
+    fin1.addEventListener('input', function () { setFlow({ c1: fin1.value }, true); });
+    fin1.addEventListener('change', function () { setFlow({ c1: fin1.value }, false); });
+    fin2.addEventListener('input', function () { setFlow({ c2: fin2.value }, true); });
+    fin2.addEventListener('change', function () { setFlow({ c2: fin2.value }, false); });
+    r4.appendChild(fin1);
+    r4.appendChild(fin2);
+    host.appendChild(r4);
   }
   var mounts = [];
   function renderPrefs() {
@@ -433,20 +705,75 @@
     applyTheme();
     renderPrefs();
   }
-  function setAccent(name) {
+  function setPreset(name) {
     if (ACCENTS.indexOf(name) < 0) return;
-    accent = name;
+    accent = base = name;
+    custom = false;
+    custom1 = '';
+    custom2 = '';
+    gradient = true;
     save(AKEY, name);
+    save(BKEY, name);
+    try {
+      localStorage.removeItem(C1KEY);
+      localStorage.removeItem(C2KEY);
+      localStorage.removeItem(GKEY);
+    } catch (e) {}
     applyTheme();
     renderPrefs();
+  }
+  function setColors(c1, c2, grad, quiet) {
+    c1 = normHex(c1);
+    c2 = normHex(c2);
+    if (!c1) return;
+    custom = true;
+    custom1 = c1;
+    gradient = !!grad;
+    custom2 = gradient ? (c2 || c1) : c1;
+    save(C1KEY, custom1);
+    save(C2KEY, custom2);
+    save(GKEY, gradient ? '1' : '0');
+    save(BKEY, base);
+    applyTheme();
+    if (!quiet) renderPrefs();
+  }
+  function setAccent(name) { setPreset(name); }
+  function setFlow(opts, quiet) {
+    opts = opts || {};
+    if ('on' in opts) {
+      flowOn = !!opts.on;
+      save(FLKEY, flowOn ? '1' : '0');
+    }
+    if ('speed' in opts) {
+      var sp = Number(opts.speed);
+      if (sp >= 2 && sp <= 20) { flowSpeed = sp; save(FSPKEY, String(sp)); }
+    }
+    if ('c1' in opts) {
+      var a = normHex(opts.c1);
+      if (a) { flowC1 = a; save(FC1KEY, a); }
+    }
+    if ('c2' in opts) {
+      var b = normHex(opts.c2);
+      if (b) { flowC2 = b; save(FC2KEY, b); }
+    }
+    applyTheme();
+    if (!quiet) renderPrefs();
   }
 
   var KIT = {
     lang: function () { return lang; },
     mode: function () { return mode(); },
     modePref: function () { return modePref; },
-    accent: function () { return accent; },
-    setLang: setLang, setMode: setMode, setAccent: setAccent,
+    accent: function () { return base; },
+    colors: function () {
+      var pair = accentPair(P[mode()][base] || P[mode()].blue);
+      var fp = flowPair(P[mode()][base] || P[mode()].blue);
+      return { appearance: mode(), base: base, custom: custom,
+               c1: pair[0], c2: pair[1], gradient: gradient,
+               flow: !!flowOn, flowSpeed: flowSpeed, flowC1: fp[0], flowC2: fp[1] };
+    },
+    setLang: setLang, setMode: setMode, setAccent: setAccent, setColors: setColors,
+    setFlow: setFlow,
     tr: tr,
     /* 给页面脚本用：把某个 CSS 变量读成实际颜色（canvas / SVG 需要真颜色值时） */
     color: function (name) {
@@ -466,6 +793,11 @@
   /* ------------------------------------------------------------------ 启动 */
   applyTheme();
   document.documentElement.lang = lang === 'zh' ? 'zh-CN' : lang;
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', ensureFlowLayer);
+  } else {
+    ensureFlowLayer();
+  }
   function start() {
     titleZh = document.title;
     var list = document.querySelectorAll('[data-kit-prefs]');

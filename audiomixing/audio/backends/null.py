@@ -30,6 +30,8 @@ class NullSource:
         self.frames_emitted = 0
 
     def start(self) -> None:
+        # ★ 2.54.26：停过的对象再次 start 必须复活（与 NetMic/VirtualReader 同一约定）。
+        self._stop.clear()
         self._next_ns = time.monotonic_ns()
 
     def read(self) -> array:
@@ -79,6 +81,7 @@ class NullSink:
         self.silent_frames = 0
 
     def start(self) -> None:
+        self._stop.clear()
         self._start_ns = time.monotonic_ns()
 
     def write(self, samples) -> int:

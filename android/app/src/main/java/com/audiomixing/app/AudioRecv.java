@@ -3,6 +3,7 @@ package com.audiomixing.app;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -55,10 +56,34 @@ public final class AudioRecv {
 
     /** 一帧的字节数（480 帧 × 2 声道 × 2 字节）。 */
     public static final int FRAME_BYTES = Proto.FRAME_SAMPLES * Proto.CHANNELS * 2;
-    /** 抖动缓冲默认目标：45 毫秒。缓冲是"上限"不是"开播门槛"：开播只等 20ms 音频或 10ms 墙钟。 */
-    public static final int DEFAULT_TARGET_MS = 45;
+    /** 抖动缓冲档位基准：90 毫秒。缓冲是"上限"不是"开播门槛"：开播只等 30ms 音频或 15ms 墙钟。 */
+    public static final int DEFAULT_TARGET_MS = 90;
     public static final int MIN_TARGET_MS = 30;
-    public static final int MAX_TARGET_MS = 120;
+    /** ★ 2.49：Wi-Fi 上允许自动加深到 250ms（32 槽 = 320ms 容量，仍留得下丢弃阈值）。 */
+    public static final int MAX_TARGET_MS = 250;
+    /**
+     * ★ 2.49（学习 SonoBus 的 Auto 抖动缓冲）：目标不是写死的，按"实际有没有卡"自动加深。
+     * <ul>
+     *   <li>出现缺口（该到的包没到）→ 一次 +20ms；一秒内缺口 ≥3 次 → +40ms；</li>
+     *   <li>没有缺口但到达抖动持续偏大 → 按 抖动×3 + 30ms 补足（只加不减）；</li>
+     *   <li>连续 8 秒既没缺口、抖动也小 → 每 2 秒收 5ms，最终回到档位基准。</li>
+     * </ul>
+     * 快速加深、缓慢回收，和电脑端 JitterBuffer._adapt 的口径一致，避免来回震荡。
+     */
+    private static final int AUTO_GROW_MS = 20;
+    private static final int AUTO_GROW_FAST_MS = 40;
+    /**
+     * ★ 2.49.3（用户「2.39 连续间断性音质下降，不如上一版」）：收回 2.39 的激进收敛。
+     *
+     * <p>2.39 把下限压到「档位基准 - 40ms」并每秒收 10ms，真机上形成震荡：
+     * 目标降到 50ms → Wi-Fi 一抖产生缺口 → 加深并垫一段静音 → 干净 3 秒又降回去，
+     * 听感就是"每隔几秒音质掉一下"。现在：
+     *   · 下限回到档位基准（不再低于它）；
+     *   · 干净 5 秒后每秒收 5ms（比 2.38 快，但不会在临界点来回跳）。
+     */
+    private static final int AUTO_SHRINK_MS = 5;
+    private static final long AUTO_SHRINK_AFTER_MS = 5000L;
+    private static final long AUTO_TICK_MS = 1000L;
     /** 环形缓冲槽数，必须是 2 的幂（取模只花一次与运算）：32 槽 = 320 毫秒。 */
     private static final int SLOTS = 32;
     private static final int MASK = SLOTS - 1;
@@ -78,6 +103,8 @@ public final class AudioRecv {
     private static final int GAP_RESET_MS = 200;
     /** 收包缓冲区：一包 28 + 1920 = 1948 字节，4096 留足余量。 */
     private static final int RECV_BUF = 4096;
+    /** ★ 2.50：丢帧/缺口处的交叉淡化长度（96 帧 = 2ms @48k）。 */
+    private static final int SPLICE_FADE_FRAMES = 96;
     private static final float PEAK_DECAY = 0.82f;
     /** PONG 包的 ssrc：固定一个，对端的日志/诊断里好认。 */
     private static final int PONG_SSRC = 0x506F6E67;   // "Pong"
@@ -131,7 +158,13 @@ public final class AudioRecv {
         public int streamCount;
         /** 当前缓冲深度（毫秒，取最大的那条流）。 */
         public int bufferedMs;
+        /** 当前**有效**抖动目标（档位基准 + 自动加深）。 */
         public int targetMs;
+        /** ★ 2.49：档位给的基准目标，以及自动加深了多少（诊断用来区分"谁把目标调深了"）。 */
+        public int baseTargetMs;
+        public int autoGrowMs;
+        /** ★ 2.49：各流里最大的到达抖动（毫秒，RFC3550 EWMA）。 */
+        public float jitterMs;
         /** 混音输出峰值 0~1（不受本机音量滑杆影响）。 */
         public float peak;
         public List<StreamStats> streams = Collections.emptyList();
@@ -214,6 +247,9 @@ public final class AudioRecv {
         public int bufferedMs;
         public float peak;
         public long ageMs;
+        /** ★ 2.49：这一路的到达抖动（毫秒），以及自动加深判定用的缺口数。 */
+        public float jitterMs;
+        public long gaps;
         /** ★ 2.31.13：用 in-band FEC 补回来的包数 / 用 PLC 补出来的包数。 */
         public long fec;
         public long plc;
@@ -271,6 +307,12 @@ public final class AudioRecv {
      * 一条的放行/拒收不会影响另一条。点对点接收器永远不开这个开关。
      */
     private volatile boolean channelMode;
+    /** ★ 2026-12-20「私域」：出声档优先把声音送到本机扬声器（即使插着耳机）。 */
+    private volatile boolean preferSpeaker;
+
+    public void setPreferSpeaker(boolean on) {
+        preferSpeaker = on;
+    }
 
     /**
      * ★ 2.42.3（第 1 条）：旧版本发送方的兼容判据。
@@ -284,6 +326,32 @@ public final class AudioRecv {
      */
     public interface LegacyChannelJudge {
         boolean allow(String host);
+    }
+
+    /**
+     * ★ 2.60：频道模式的来源准入（私域只收同私域成员；不在私域时不收私域广播）。
+     * 只对广播口（{@link #channelMode}）生效，点对点仍走 {@link #allowed} 名单。
+     */
+    public interface HostJudge {
+        boolean allow(String host);
+    }
+
+    private volatile HostJudge hostJudge;
+
+    public void setHostJudge(HostJudge judge) {
+        hostJudge = judge;
+    }
+
+    private boolean channelHostAllowed(String host) {
+        HostJudge j = hostJudge;
+        if (j == null) {
+            return true;
+        }
+        try {
+            return j.allow(host);
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private volatile LegacyChannelJudge legacyChannelJudge;
@@ -323,13 +391,36 @@ public final class AudioRecv {
     private volatile boolean trackPlaying;
     private WifiManager.WifiLock wifiLock;
 
+    /** 有效抖动目标（档位基准 + 自动加深），播放/丢弃都用它。 */
     private volatile int targetMs = DEFAULT_TARGET_MS;
+    /** 档位给的基准目标（Engine 按音质档位设置）；自动加深只在这个值之上加。 */
+    private volatile int baseTargetMs = DEFAULT_TARGET_MS;
+    /** 自动加深了多少毫秒（0 = 还停在档位基准）。 */
+    private volatile int autoGrowMs;
+    /**
+     * ★ 2.49：还需要"垫"几个 10ms 块的静音。
+     *
+     * <p>手机端是 FIFO 环形缓冲：只把 targetMs 调大并不会让缓冲变深（播放头还是每 10ms
+     * 取一帧）。要让自动加深真正生效，必须在加深的瞬间暂停消费几块 —— 收包线程继续收，
+     * 播放头原地等，缓冲深度就真的增加了。SonoBus 的 Auto 抖动缓冲同样会在加深时
+     * 出现一次短暂顿挫（它的用户手册原文就写了"You might hear some glitches"）。
+     */
+    private volatile int padTicks;
+    /** ★ 2.50：上一块混音输出的最后一帧（-1..1），拼接时用它做交叉淡化起点。 */
+    private final float[] lastMixFrame = new float[Proto.CHANNELS];
+    private boolean haveLastMix;
+    private boolean fadeInAfterPad;
+    /** Engine 线程会把它清零（换档位），所以用 volatile。 */
+    private volatile long lastAutoTickMs;
+    private long autoCleanSinceMs;
     // ★ 2026-11-04（B 第一阶段）：本机 originId（device_id 哈希），用于丢"绕回来的自回声"。
     private volatile int selfOriginId = 0;
     private volatile long echoDropped;
     private volatile long hopDropped;
     private volatile float gain = 1f;
     private volatile float peak;
+    /** ★ 2.72：多路混音自动限幅器的当前增益（只有混音线程读写）。 */
+    private float mixAgc = 1f;
     private volatile String lastError = "";
 
     // received,lost,late,dup,bad,filtered,controls,recoveries,
@@ -418,8 +509,16 @@ public final class AudioRecv {
                 this.port = port;
             }
             running = true;
-            rxThread = new Thread(this::rxLoop, "am-audio-rx");
-            mixThread = new Thread(this::mixLoop, "am-audio-mix");
+            // ★ 2026-12-15：实时音频线程用音频优先级，避免后台/息屏时被普通调度拖住。
+            rxThread = new Thread(() -> {
+                // ★ 2.72：域内多路 Opus 解码在收包线程里做，提到音频紧急优先级，别被后台限流拖住。
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+                rxLoop();
+            }, "am-audio-rx");
+            mixThread = new Thread(() -> {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+                mixLoop();
+            }, "am-audio-mix");
             rxThread.setDaemon(true);
             mixThread.setDaemon(true);
             rxThread.start();
@@ -547,9 +646,14 @@ public final class AudioRecv {
         return gain;
     }
 
-    /** 抖动缓冲目标毫秒数（30~120）。 */
+    /** 当前**有效**的抖动目标毫秒数（档位基准 + 自动加深）。 */
     public int targetBufferMs() {
         return targetMs;
+    }
+
+    /** 档位基准（不含自动加深），给诊断区分"是档位设的"还是"链路逼出来的"。 */
+    public int baseTargetBufferMs() {
+        return baseTargetMs;
     }
 
     /** ★ 2026-11-04（B 第一阶段）：本机 originId；和电脑端 Receiver 的 self_origin_id 同义。 */
@@ -557,8 +661,21 @@ public final class AudioRecv {
         this.selfOriginId = originId;
     }
 
+    /**
+     * 档位切换时设置基准目标。
+     *
+     * <p>★ 2.49：只有基准真的变了才清掉自动加深。Engine 每次收到信标都会按档位调一次，
+     * 如果每次都清零，链路刚学会"需要更深"就会被下一条信标打回原形，自动加深永远长不起来。
+     */
     public void setTargetBufferMs(int ms) {
-        targetMs = Math.max(MIN_TARGET_MS, Math.min(MAX_TARGET_MS, ms));
+        int next = Math.max(MIN_TARGET_MS, Math.min(MAX_TARGET_MS, ms));
+        if (next != baseTargetMs) {
+            baseTargetMs = next;
+            autoGrowMs = 0;
+            padTicks = 0;
+        }
+        targetMs = Math.max(MIN_TARGET_MS, Math.min(MAX_TARGET_MS, baseTargetMs + autoGrowMs));
+        lastAutoTickMs = 0;   // 下一趟混音立刻重新评估
     }
 
     public int port() {
@@ -641,11 +758,14 @@ public final class AudioRecv {
         st.lastSamplesNote = lastSamplesNote;
         st.trackErrors = trackErrors;
         st.targetMs = targetMs;
+        st.baseTargetMs = baseTargetMs;
+        st.autoGrowMs = autoGrowMs;
         st.peak = peak;
         long now = SystemClock.elapsedRealtime();
         List<StreamStats> list = new ArrayList<>(streams.size());
         int maxBuf = 0;
         long streamLost = 0;
+        float maxJitter = 0f;
         for (Stream s : streams) {
             StreamStats ss = new StreamStats();
             ss.ssrc = s.ssrc;
@@ -655,16 +775,22 @@ public final class AudioRecv {
             ss.bufferedMs = s.depthMs();
             ss.peak = s.peak;
             ss.ageMs = now - s.lastPacketMs;
+            ss.jitterMs = s.jitterMs;
+            ss.gaps = s.gapTicks;
             ss.fec = s.fecRecovered;
             ss.plc = s.plcFilled;
             if (ss.bufferedMs > maxBuf) {
                 maxBuf = ss.bufferedMs;
+            }
+            if (ss.jitterMs > maxJitter) {
+                maxJitter = ss.jitterMs;
             }
             streamLost += s.lost;
             list.add(ss);
         }
         st.streamCount = list.size();
         st.bufferedMs = maxBuf;
+        st.jitterMs = maxJitter;
         st.streams = list;
         // 顶部这行原来只报 counters[1]，而真正的"播放时跳过了多少帧"记在每条流里
         // （丢包/补静音/压延迟都算），于是出现过"上面写丢 0、下面写丢 5908"的怪相。
@@ -887,6 +1013,10 @@ public final class AudioRecv {
             bump(5);   // 用户没勾「收听」它（点对点口）；广播口走 channelMode，不看这份名单
             return;
         }
+        if (channelMode && !channelHostAllowed(host)) {
+            bump(5);   // ★ 2.60：不在同一私域 / 本机未进私域却收到私域广播 → 拒收
+            return;
+        }
         if (pkt.codec == Proto.CODEC_OPUS) {
             // ★ 2.31.1（#3）：Opus 包先解码，再按 480 帧切块进抖动缓冲。
             Integer busyOpus = acceptStreamFor(host, pkt.ssrc);
@@ -897,10 +1027,12 @@ public final class AudioRecv {
                 return;
             }
             bump(0);
+            // ★ 2.49：先如实记下"对面用的是 Opus"，再去解码。解码失败（例如解码器
+            //   初始化失败）时诊断报告仍然应该显示 codec=3，而不是停在上一包的编码上。
+            lastCodecSeen = "codec=3（Opus，已解码）";
             Stream opusStream = streamFor(host, pkt.ssrc);
             opusStream.storeOpus(pkt.payload, plen0, pkt.samples,
                     (pkt.flags & Proto.FLAG_SILENCE) != 0, pkt.seq);
-            lastCodecSeen = "codec=3（Opus，已解码）";
             return;
         }
         lastCodecSeen = "codec=2（PCM 16位）";
@@ -1218,7 +1350,7 @@ public final class AudioRecv {
             }
         }
         Stream s = new Stream(key, host, ssrc);
-        s.gain = gainFor(host);      // 用户给这台设过的增益，新流也要带上
+        s.gain = effGain(host);      // 点对点增益 × 域同步音量 × 本机音量，新流也要带上
         streams.add(s);
         ssrcSeen++;
         Log.i(TAG, "新音频流：" + key);
@@ -1230,11 +1362,41 @@ public final class AudioRecv {
     private void mixLoop() {
         // 复用同一个混音缓冲：每 10ms 一趟的循环里绝不分配大对象，否则 GC 一停顿就是爆音。
         byte[] mix = new byte[FRAME_BYTES];
+        // ★ 2.72：多路混音先在 32 位浮点里相加（不再逐路硬削顶），最后统一软限幅。
+        float[] mixF = new float[Proto.FRAME_SAMPLES * Proto.CHANNELS];
         int idleTicks = 0;
+        long lastRouteMs = 0L;
+        // ★ 2.49（"还是卡"的真根因之一）：原来每趟循环固定"睡 10ms、播 10ms"。
+        //   线程调度、write 阻塞、GC 都会让一趟超过 10ms，于是每秒实际只播 90~98 块：
+        //   AudioTrack 里的余量被一点点吃光，每隔几百毫秒就欠载一次（听感是周期性"卡一下"）。
+        //   现在按**墙钟排程**：到期才播一块，播完把排程推进 10ms；
+        //   线程被挂起很久（息屏/后台）时不补放过期音频，直接对齐到现在。
+        long nextDueMs = SystemClock.elapsedRealtime();
         while (running) {
             try {
+                long now = SystemClock.elapsedRealtime();
+                autoAdapt(now);
+                if (now < nextDueMs) {
+                    // 5ms 粒度足够准，又不会因为 sleep(1) 把 CPU 占满。
+                    sleepQuiet(Math.min(5L, nextDueMs - now));
+                    continue;
+                }
+                if (now - nextDueMs > 100) {
+                    // 落后超过 100ms：这段时间的声音已经过期，补播只会让人声越走越远。
+                    nextDueMs = now;
+                }
                 Arrays.fill(mix, (byte) 0);
-                boolean produced = mixOnce(mix);
+                boolean produced = mixOnce(mix, mixF);
+                // ★ 2.75：无线调试采音一开始，系统会把所有媒体改道 remote_submix；
+                //   本应用的播放音轨要尽快钉在真实输出上（否则最初 1 秒会被采回去形成回声）。
+                long routeEveryMs = ElevatedAdb.isCapturing() ? 200L : 3000L;
+                if (now - lastRouteMs >= routeEveryMs) {
+                    lastRouteMs = now;
+                    AudioTrack routed = track;
+                    if (routed != null && appCtx != null) {
+                        RealOutput.apply(appCtx, routed, preferSpeaker);
+                    }
+                }
                 if (!produced) {
                     // 没有任何流在播：不写 AudioTrack，省电也省 CPU。
                     idleTicks++;
@@ -1242,16 +1404,19 @@ public final class AudioRecv {
                     if (idleTicks == 50 && trackPlaying) {
                         pauseTrack();
                     }
+                    nextDueMs = now;   // 没声音的这段时间不攒"欠账"
                     sleepQuiet(10);
                     continue;
                 }
                 idleTicks = 0;
                 if (!ensurePlaying()) {
+                    nextDueMs = SystemClock.elapsedRealtime();
                     sleepQuiet(10);
                     continue;
                 }
                 AudioTrack t = track;
                 if (t == null) {
+                    nextDueMs = SystemClock.elapsedRealtime();
                     sleepQuiet(10);
                     continue;
                 }
@@ -1265,13 +1430,90 @@ public final class AudioRecv {
                     // 重建一次 AudioTrack 是最省事也最有效的自愈手段。
                     pauseTrack();
                     releaseTrack();
+                    nextDueMs = SystemClock.elapsedRealtime();
+                } else {
+                    // 关键：推进的是"下一块该播的时刻"，不是"这一趟跑完了"。
+                    // write 阻塞了多久都没关系 —— 下一趟会按到期情况自然补上。
+                    nextDueMs += 10;
                 }
             } catch (Throwable t) {
                 note("混音线程异常：" + t);
+                nextDueMs = SystemClock.elapsedRealtime();
                 sleepQuiet(20);
             }
         }
         releaseTrack();
+    }
+
+    /**
+     * ★ 2.49：自动抖动缓冲（学习 SonoBus 的 Receive Jitter Buffer Auto 模式）。
+     *
+     * <p>每秒结算一次，只做三件事：
+     * <ol>
+     *   <li>统计这一秒的"缺口"次数（该到的 10ms 包没到）和各流的到达抖动；</li>
+     *   <li>有缺口/抖动偏大 → 加深目标（快，一次 20~40ms，上限 250ms）；</li>
+     *   <li>连续 5 秒干净 → 每秒收 5ms，回到档位基准（不收到基准以下）。</li>
+     * </ol>
+     *
+     * <p>为什么按"缺口"而不是"缓冲深度"加深：深度是结果，缺口才是病。
+     * 按深度加会自我强化 —— 缓冲一深就永远深，目标被一路顶到上限（电脑端早期踩过这个坑）。
+     */
+    private void autoAdapt(long now) {
+        if (now - lastAutoTickMs < AUTO_TICK_MS) {
+            return;
+        }
+        lastAutoTickMs = now;
+        float jitter = 0f;
+        long gaps = 0;
+        int maxDepth = 0;
+        for (Stream s : streams) {
+            if (s.jitterMs > jitter) {
+                jitter = s.jitterMs;
+            }
+            gaps += s.takeGapDelta();
+            int d = s.depthMs();
+            if (d > maxDepth) {
+                maxDepth = d;
+            }
+        }
+        int current = baseTargetMs + autoGrowMs;
+        int grow = 0;
+        if (gaps > 0) {
+            grow = gaps >= 3 ? AUTO_GROW_FAST_MS : AUTO_GROW_MS;
+            autoCleanSinceMs = 0;
+        } else if (jitter >= 12f) {
+            // 平均偏离 jitter 是"单包时间轴偏了多少"；缓冲要吸收的是若干个包的连续偏离，
+            // 取 ×3 + 30ms（一包余量）作为"这条链路需要多深"的估计。
+            int need = Math.round(jitter * 3f) + 30;
+            if (need > current) {
+                // ★ 一次补到需要的位置（最多 60ms），而不是每秒只加 20ms：
+                //   每次加深都要垫一次静音，分 5 次补就是 5 次可听的顿挫；一次补完只顿一次。
+                grow = Math.min(60, need - current);
+                autoCleanSinceMs = 0;
+            }
+        }
+        if (grow > 0 && autoGrowMs < MAX_TARGET_MS - baseTargetMs) {
+            int applied = Math.min(grow, MAX_TARGET_MS - baseTargetMs - autoGrowMs);
+            autoGrowMs += applied;
+            // ★ 2.49.3：只有"缓冲确实比新目标浅"时才垫静音。
+            //   2.39 无条件垫，缓冲本来已经够深时也会硬插一段 → 每加深一次就掉一下。
+            int newTarget = baseTargetMs + autoGrowMs;
+            int needPad = newTarget - maxDepth - 10;
+            if (needPad >= 10) {
+                padTicks += Math.max(1, Math.min(6, (needPad + 9) / 10));
+            }
+        } else if (gaps == 0 && jitter < 12f) {
+            // ★ 2.49.3：下限回到档位基准（不再收到基准以下，避免在临界点震荡）。
+            if (autoCleanSinceMs == 0) {
+                autoCleanSinceMs = now;
+            } else if (now - autoCleanSinceMs >= AUTO_SHRINK_AFTER_MS && autoGrowMs > 0) {
+                autoGrowMs = Math.max(0, autoGrowMs - AUTO_SHRINK_MS);
+                autoCleanSinceMs = now - AUTO_SHRINK_AFTER_MS + 1000L;
+            }
+        } else {
+            autoCleanSinceMs = 0;
+        }
+        targetMs = Math.max(MIN_TARGET_MS, Math.min(MAX_TARGET_MS, baseTargetMs + autoGrowMs));
     }
 
     /**
@@ -1280,11 +1522,26 @@ public final class AudioRecv {
      *
      * @return 是否有流在播放（没有的话调用方可以干脆不写 AudioTrack）
      */
-    private boolean mixOnce(byte[] mix) {
+    private boolean mixOnce(byte[] mix, float[] mixF) {
         long now = SystemClock.elapsedRealtime();
+        // ★ 2.49：自动加深期间先垫几块静音，让 FIFO 真正攒深（见 padTicks 的说明）。
+        //   mix 进函数前已经清零，所以这里直接返回就是一块静音。
+        if (padTicks > 0) {
+            padTicks--;
+            // ★ 2.50：进入垫静音前先把上一块的声音淡出 2ms，别从波形中间硬切到 0。
+            if (haveLastMix) {
+                fadeOutMix(mix);
+                haveLastMix = false;
+                fadeInAfterPad = true;
+            }
+            peak *= PEAK_DECAY;
+            return true;
+        }
         float outPeak = 0f;
         boolean produced = false;
+        boolean spliced = false;
         int dropAbove = targetMs + DROP_ABOVE_EXTRA_MS;
+        Arrays.fill(mixF, 0f);
 
         for (Stream s : streams) {
             // 对端走了/断了：摘掉，别留着一个永远不出声的流占混音位置。
@@ -1293,15 +1550,114 @@ public final class AudioRecv {
                 Log.i(TAG, "音频流超时移除：" + s.key);
                 continue;
             }
-            if (s.pump(mix, now, targetMs, dropAbove) != 0) {
+            if (s.pumpFloat(mixF, now, targetMs, dropAbove) != 0) {
                 produced = true;
+            }
+            if (s.takeSplice()) {
+                spliced = true;
             }
             if (s.peak > outPeak) {
                 outPeak = s.peak;
             }
         }
         peak = outPeak;
-        return produced;
+        if (!produced) {
+            haveLastMix = false;   // 没有声音了：下次起播从 0 开始，不拿旧波形去淡入
+            return false;
+        }
+        // ★ 2.72：多设备同时出声时，各路样本在 32 位浮点里相加（不再逐路 int16 硬削顶），
+        //   叠加超过 0dBFS 时由块级自动限幅（快压慢放）+ 末端软限幅处理：
+        //   路数越多，旧实现削顶失真越重，这就是「域内多个设备打开出声音质下降加剧」的直接原因。
+        float maxAbs = 0f;
+        int n = mixF.length;
+        for (int i = 0; i < n; i++) {
+            float a = Math.abs(mixF[i]);
+            if (a > maxAbs) {
+                maxAbs = a;
+            }
+        }
+        float target = maxAbs > 0.98f ? (0.98f / maxAbs) : 1f;
+        if (target < mixAgc) {
+            mixAgc = Math.max(target, mixAgc * 0.5f);       // 快压（约 20~30ms 到位）
+        } else if (mixAgc < target) {
+            mixAgc = Math.min(target, mixAgc + 0.03f);      // 慢放（约 330ms）
+        }
+        for (int i = 0, o = 0; i < n; i++, o += 2) {
+            float x = mixF[i] * mixAgc;
+            if (x > 0.95f) {
+                x = 0.95f + 0.05f * (float) Math.tanh((x - 0.95f) / 0.05f);
+            } else if (x < -0.95f) {
+                x = -(0.95f + 0.05f * (float) Math.tanh((-x - 0.95f) / 0.05f));
+            }
+            int v = Math.round(x * 32767f);
+            if (v > 32767) {
+                v = 32767;
+            } else if (v < -32768) {
+                v = -32768;
+            }
+            mix[o] = (byte) v;
+            mix[o + 1] = (byte) (v >> 8);
+        }
+        // ★ 2.50：这一块只要发生过丢帧/缺口/垫静音，就在开头 2ms 与上一块交叉淡化。
+        smoothSplice(mix, spliced || fadeInAfterPad);
+        fadeInAfterPad = false;
+        return true;
+    }
+
+    /** ★ 2.50：把上一块混音的最后值在 2ms 内淡到 0（进入垫静音/断流时用）。 */
+    private void fadeOutMix(byte[] mix) {
+        int n = Math.min(SPLICE_FADE_FRAMES, Proto.FRAME_SAMPLES);
+        for (int i = 0; i < n; i++) {
+            float k = 1f - (i + 1) / (float) (n + 1);
+            int o = i * 4;
+            int l = Math.round(lastMixFrame[0] * 32767f * k);
+            int r = Math.round(lastMixFrame[1] * 32767f * k);
+            mix[o] = (byte) l;
+            mix[o + 1] = (byte) (l >> 8);
+            mix[o + 2] = (byte) r;
+            mix[o + 3] = (byte) (r >> 8);
+        }
+    }
+
+    /**
+     * ★ 2.50：拼接处 2ms 交叉淡化。
+     *
+     * <p>丢帧/补静音会让波形从任意值瞬间跳到一个新值，听感是一声"咔"；连续发生时
+     * 就是"电音/发毛"。这里把上一块输出的最后一帧作为起点，在 2ms 内线性过渡到新块，
+     * 能量不变、只抹掉台阶。代价是这 2ms 的内容被混合了一点点，听不出来。
+     */
+    private void smoothSplice(byte[] mix, boolean splice) {
+        if (splice) {
+            int n = Math.min(SPLICE_FADE_FRAMES, Proto.FRAME_SAMPLES);
+            float oldL = haveLastMix ? lastMixFrame[0] : 0f;
+            float oldR = haveLastMix ? lastMixFrame[1] : 0f;
+            for (int i = 0; i < n; i++) {
+                float k = (i + 1) / (float) (n + 1);
+                int o = i * 4;
+                int l = (short) ((mix[o] & 0xFF) | ((mix[o + 1] & 0xFF) << 8));
+                int r = (short) ((mix[o + 2] & 0xFF) | ((mix[o + 3] & 0xFF) << 8));
+                int nl = Math.round(oldL * 32767f * (1f - k) + l * k);
+                int nr = Math.round(oldR * 32767f * (1f - k) + r * k);
+                if (nl > 32767) {
+                    nl = 32767;
+                } else if (nl < -32768) {
+                    nl = -32768;
+                }
+                if (nr > 32767) {
+                    nr = 32767;
+                } else if (nr < -32768) {
+                    nr = -32768;
+                }
+                mix[o] = (byte) nl;
+                mix[o + 1] = (byte) (nl >> 8);
+                mix[o + 2] = (byte) nr;
+                mix[o + 3] = (byte) (nr >> 8);
+            }
+        }
+        int base = (Proto.FRAME_SAMPLES - 1) * 4;
+        lastMixFrame[0] = ((short) ((mix[base] & 0xFF) | ((mix[base + 1] & 0xFF) << 8))) / 32768f;
+        lastMixFrame[1] = ((short) ((mix[base + 2] & 0xFF) | ((mix[base + 3] & 0xFF) << 8))) / 32768f;
+        haveLastMix = true;
     }
 
     private boolean ensurePlaying() {
@@ -1315,7 +1671,18 @@ public final class AudioRecv {
         }
         if (!trackPlaying) {
             try {
+                if (appCtx != null) {
+                    // ★ 2.72：无线调试 REMOTE_SUBMIX 采音时，把本应用播放显式路由回真实扬声器/耳机，
+                    //   否则系统会把它也切进 remote_submix（本机没声 + 又被采回去形成回声）。
+                    // ★ 2.54.18：语音通信流默认走听筒，这里同样固定到真实输出。
+                    RealOutput.apply(appCtx, t, preferSpeaker);
+                }
                 t.setVolume(gain);
+                // ★ 2.49：先垫 20ms 静音再 play。AudioTrack 的缓冲是从 0 开始的，
+                //   如果先 play 再等混音线程一块一块写，头一两块之间就会欠载一次
+                //   （听感是每次开始收听/断流恢复时"哒"一下）。垫完再播，起播就是稳的。
+                byte[] lead = new byte[FRAME_BYTES * 2];
+                t.write(lead, 0, lead.length);
                 t.play();
                 trackPlaying = true;
             } catch (Throwable e) {
@@ -1339,6 +1706,22 @@ public final class AudioRecv {
         trackPlaying = false;
     }
 
+    /**
+     * ★ 2.54.18：本应用播放「对端/域传来的声音」用的音频属性。
+     *
+     * <p>保持 {@code USAGE_MEDIA}（STREAM_MUSIC）。实测 realme：STREAM_ACCESSIBILITY
+     * 被 ColorOS 别名到 STREAM_MUSIC；语音通信/闹钟/助理等独立流活跃时，系统音量键会
+     * 优先调那条流（而不是媒体流）——都会让音量键脱离「送声增益」语义。因此接收播放
+     * 必须留在媒体流上，靠 Elevated 采音（REMOTE_SUBMIX）期间把本机播放固定到真实输出，
+     * 由系统按设备区分媒体音量（远程虚拟输出 vs 扬声器/耳机），实现 2.75 已验证的旧特性。
+     */
+    static AudioAttributes playbackAttributes(Context ctx) {
+        return new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+    }
+
     private AudioTrack openTrack() {
         try {
             int minBuf = AudioTrack.getMinBufferSize(Proto.SAMPLE_RATE,
@@ -1346,18 +1729,16 @@ public final class AudioRecv {
             if (minBuf <= 0) {
                 minBuf = FRAME_BYTES * 4;
             }
-            // 缓冲只留 2 帧（20ms）再加系统最小值：抖动已经由我们自己的缓冲吸收了，
-            // AudioTrack 的缓冲纯粹是给线程调度留余量 —— 留太大等于白送延迟。
-            int bufBytes = Math.max(minBuf, FRAME_BYTES * 2);
+            // 缓冲留 4 帧（40ms）再加系统最小值：抖动由我们自己的缓冲吸收，
+            // AudioTrack 这层只是给线程调度留余量。★ 2026-12-15：原来只留 2 帧，
+            // 后台/息屏时线程被调度得稀，20ms 余量不够，Wi-Fi 一抖就欠载（听感"卡一下"）。
+            int bufBytes = Math.max(minBuf, FRAME_BYTES * 4);
             AudioFormat fmt = new AudioFormat.Builder()
                     .setSampleRate(Proto.SAMPLE_RATE)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build();
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build();
+            AudioAttributes attrs = playbackAttributes(appCtx);
             AudioTrack.Builder b = new AudioTrack.Builder()
                     .setAudioAttributes(attrs)
                     .setAudioFormat(fmt)
@@ -1375,6 +1756,28 @@ public final class AudioRecv {
                 } catch (Throwable ignored) {
                 }
                 return null;
+            }
+            if (appCtx != null) {
+                // ★ 2.72 / 2.54.18：显式选真实输出 —— 高优先级：避免被 REMOTE_SUBMIX 改道/采回；
+                //   语音通信流默认走听筒，也必须靠这一步固定到耳机（有耳机）或扬声器（没耳机）。
+                //   preferSpeaker=true（域里没戴耳机）→ 扬声器；false → 有耳机/蓝牙就选它，否则扬声器。
+                boolean pinned = RealOutput.apply(appCtx, t, preferSpeaker);
+                if (!pinned && preferSpeaker && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    try {
+                        AudioManager am = (AudioManager)
+                                appCtx.getSystemService(Context.AUDIO_SERVICE);
+                        if (am != null) {
+                            for (android.media.AudioDeviceInfo dev :
+                                    am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                                if (dev.getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                                    t.setPreferredDevice(dev);
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
             Log.i(TAG, "AudioTrack 就绪：缓冲 " + bufBytes + " 字节");
             return t;
@@ -1447,11 +1850,65 @@ public final class AudioRecv {
         volatile float peak;
         /** ★ 这一路自己的增益（"我听它的"滑杆，1.0 = 原样）。由界面线程改、收包线程读。 */
         volatile float gain = 1f;
+        /**
+         * ★ 2.49：到达抖动（RFC3550 口径的 EWMA：|到达间隔 − 序号间隔| / 16）。
+         *
+         * <p>只统计真实网络包（PCM16）。Opus 是一包解码成多个 10ms 块，块与块之间
+         * 没有网络意义，拿它算抖动会得到一个恒定的 10ms 假值。
+         */
+        volatile float jitterMs;
+        private int lastArrivalSeq = -1;
+        private long lastArrivalMs;
+        /** 播放时"该到的包没到"的累计次数；自动加深只认这个，不认主动丢帧。 */
+        volatile long gapTicks;
+        /** 自动调参上次读到的缺口数（只有混音线程读写）。 */
+        private long gapSeenByAuto;
+        /**
+         * ★ 2.50：这一 block 是否发生了"拼接"（丢帧/缺口/断流恢复）。
+         * 外层混音据此在拼接处做 2ms 交叉淡化，避免波形硬切产生"咔/电音"。
+         */
+        private boolean spliced;
+
+        /** 混音线程取一次并清掉拼接标记。 */
+        boolean takeSplice() {
+            boolean v = spliced;
+            spliced = false;
+            return v;
+        }
 
         Stream(String key, String host, int ssrc) {
             this.key = key;
             this.host = host;
             this.ssrc = ssrc;
+        }
+
+        /**
+         * ★ 2.49：记一包的真实到达时刻，滚动出到达抖动。
+         *
+         * <p>expected = 序号差 × 10ms（PCM16 一包恒定 480 帧）。
+         * actual = 本包与上一包到本机的墙钟差。两者之差就是"这一包比上一包
+         * 多/少走了多少"，Wi-Fi 上的 DTIM 攒包、重传、空口竞争都会直接体现在这里。
+         */
+        private void noteArrival(int seq, long nowMs) {
+            if (lastArrivalSeq >= 0 && lastArrivalMs > 0) {
+                int expected = ((seq - lastArrivalSeq) & 0xFFFF) * 10;
+                long actual = nowMs - lastArrivalMs;
+                float d = Math.abs(actual - expected);
+                if (d > 400f) {
+                    d = 400f;   // 断流/重连的极端间隔不参与均值，否则一次断流会把抖动记成上百毫秒
+                }
+                jitterMs += (d - jitterMs) / 16f;
+            }
+            lastArrivalSeq = seq;
+            lastArrivalMs = nowMs;
+        }
+
+        /** 混音线程每秒取一次"这一秒新增了多少缺口"。 */
+        long takeGapDelta() {
+            long total = gapTicks;
+            long delta = total - gapSeenByAuto;
+            gapSeenByAuto = total;
+            return delta < 0 ? total : delta;
         }
 
         /** 编码切换（PCM ↔ Opus）时清空这一路；ssrc 不变但包长语义完全不同。 */
@@ -1614,6 +2071,7 @@ public final class AudioRecv {
             long now = SystemClock.elapsedRealtime();
             lastPacketMs = now;
             received++;
+            noteArrival(seq, now);
             synchronized (this) {
                 storeLocked(seq, payload, 0, len, silent, now);
             }
@@ -1630,6 +2088,7 @@ public final class AudioRecv {
             long now = SystemClock.elapsedRealtime();
             lastPacketMs = now;
             received++;          // received 按“一包”计一次，不按拆出来的块数
+            noteArrival(seq, now);   // ★ 2.49：抖动按"包"测，不按拆出来的块测
             int chunks = (totalLen + FRAME_BYTES - 1) / FRAME_BYTES;
             synchronized (this) {
                 for (int i = 0; i < chunks; i++) {
@@ -1725,6 +2184,19 @@ public final class AudioRecv {
          * @return 0 = 这一 tick 这条流不出声（还在预缓冲）；1 = 在播（可能是补的静音）
          */
         synchronized int pump(byte[] mix, long now, int targetMs, int dropAboveMs) {
+            return pumpImpl(mix, null, now, targetMs, dropAboveMs);
+        }
+
+        /**
+         * ★ 2.72：浮点混音入口 —— 把本路样本直接累加进 32 位浮点混音缓冲（不削顶）。
+         * 与 {@link #pump(byte[], long, int, int)} 共用同一套预缓冲/丢帧/补静音逻辑，
+         * 只是最后一步从「int16 相加硬削顶」变成「浮点相加」，由外层统一限幅。
+         */
+        synchronized int pumpFloat(float[] mix, long now, int targetMs, int dropAboveMs) {
+            return pumpImpl(null, mix, now, targetMs, dropAboveMs);
+        }
+
+        private int pumpImpl(byte[] mix, float[] mixF, long now, int targetMs, int dropAboveMs) {
             if (nextSeq < 0) {
                 return 0;   // 还没收到第一包
             }
@@ -1756,6 +2228,8 @@ public final class AudioRecv {
                     lost++;
                     peak *= PEAK_DECAY;
                 }
+                // ★ 2.50：播放头跳过了若干帧 = 波形硬切，外层会做 2ms 交叉淡化。
+                spliced = true;
                 // 注意：这里不 return，让这一 tick 照常出声，否则永远播不出第一帧。
             }
             int idx = nextSeq & MASK;
@@ -1763,20 +2237,31 @@ public final class AudioRecv {
                 byte[] src = slots[idx];
                 filled[idx] = false;
                 float p = 0f;
-                for (int i = 0; i < FRAME_BYTES; i += 2) {
-                    int a = (mix[i] & 0xFF) | (mix[i + 1] << 8);
-                    int b = (src[i] & 0xFF) | (src[i + 1] << 8);
-                    int m = a + b;
-                    if (m > 32767) {
-                        m = 32767;          // 多台设备同时出声必须削顶，回绕会变成刺耳的噪声
-                    } else if (m < -32768) {
-                        m = -32768;
+                if (mixF != null) {
+                    for (int i = 0, j = 0; i < FRAME_BYTES; i += 2, j++) {
+                        int b = (short) ((src[i] & 0xFF) | ((src[i + 1] & 0xFF) << 8));
+                        mixF[j] += b / 32768f;
+                        int abs = b < 0 ? -b : b;
+                        if (abs > p) {
+                            p = abs;
+                        }
                     }
-                    mix[i] = (byte) m;
-                    mix[i + 1] = (byte) (m >> 8);
-                    int abs = b < 0 ? -b : b;
-                    if (abs > p) {
-                        p = abs;
+                } else {
+                    for (int i = 0; i < FRAME_BYTES; i += 2) {
+                        int a = (mix[i] & 0xFF) | (mix[i + 1] << 8);
+                        int b = (src[i] & 0xFF) | (src[i + 1] << 8);
+                        int m = a + b;
+                        if (m > 32767) {
+                            m = 32767;          // 多台设备同时出声必须削顶，回绕会变成刺耳的噪声
+                        } else if (m < -32768) {
+                            m = -32768;
+                        }
+                        mix[i] = (byte) m;
+                        mix[i + 1] = (byte) (m >> 8);
+                        int abs = b < 0 ? -b : b;
+                        if (abs > p) {
+                            p = abs;
+                        }
                     }
                 }
                 float pf = p / 32768f;
@@ -1784,12 +2269,15 @@ public final class AudioRecv {
                 peak = pf >= peak ? pf : peak * PEAK_DECAY;
             } else {
                 // 这一包没到：补静音（什么都不混就是静音）。不补的话整条流会往后错位。
+                // ★ 2.50：缺口同样是拼接点，外层做 2ms 交叉淡化，避免硬切"咔"声。
+                spliced = true;
                 int ahead = (highestSeq - nextSeq) & 0xFFFF;
                 if ((ahead == 0 || ahead >= 0x8000)
                         && now - lastPacketMs > GAP_RESET_MS) {
                     // 200ms 内一个更新的包都没有 —— 这不是丢包，是流断了（对端切后台 / Wi-Fi 打个嗝）。
                     // 回到预缓冲状态，等它恢复时重新攒一段再播；继续傻等会让序号错位到最后全变"迟到"。
                     lost++;
+                    gapTicks++;   // ★ 2.49：断流也算一次"链路不够稳"，自动加深会把它算进去
                     playing = false;
                     nextSeq = -1;
                     prebufStartMs = now;
@@ -1804,6 +2292,7 @@ public final class AudioRecv {
                 // 浅缓冲下的短缺口：保留播放头，补一个 tick 的静音。
                 // 这样连续丢 3 包不会被误判成断流、把后面迟到的包全扔掉。
                 lost++;
+                gapTicks++;   // ★ 2.49：这是"该到的包没到"的直接证据，自动加深只看它
             }
             // 双保险：恢复分支把 nextSeq 置成 -1 之后，绝不能再自增（-1 是"等第一包"的哨兵值）。
             if (nextSeq < 0) {
@@ -1839,7 +2328,67 @@ public final class AudioRecv {
      */
     private volatile Map<String, Float> hostGain = Collections.emptyMap();
 
-    /** 设定某一台的接收增益（0~1.5，1.0 = 原样）。立刻生效。 */
+    /**
+     * ★ 2.54.1：域卡片「本机音量」—— 作用到本接收器**所有**流的额外增益（0~2，1 = 原样）。
+     *
+     * <p>和 {@link #hostGain}（每台设备各自的"我听它的"）相乘后落到每条流的样本增益上；
+     * 不碰 AudioTrack 总音量（那一层是 {@link #setGain(float)}，只认 0~1）。
+     */
+    private volatile float localGain = 1f;
+
+    /**
+     * ★ 2.54.3：域内「同步音量」—— 按来源设备（host）的域音量（全域网内同一个值）。
+     * 与 {@link #hostGain}（点对点「我听它的」）分开存，互不污染对方的共享增益同步。
+     */
+    private volatile Map<String, Float> zoneHostGain = Collections.emptyMap();
+
+    /** ★ 2.54.1：设定本接收器的整体（本机）音量 0~2，立刻生效。 */
+    public void setLocalGain(float g) {
+        float v = Float.isNaN(g) ? 1f : Math.max(0f, Math.min(2f, g));
+        localGain = v;
+        for (Stream s : streams) {
+            s.gain = effGain(s.host);
+        }
+    }
+
+    /** ★ 2.54.3：设定某一来源设备的「域音量」（0~2，1 = 原样），立刻生效。 */
+    public void setZoneHostGain(String host, float g) {
+        if (host == null || host.isEmpty()) {
+            return;
+        }
+        float v = Float.isNaN(g) ? 1f : Math.max(0f, Math.min(2f, g));
+        Float old = zoneHostGain.get(host);
+        if (old != null && Math.abs(old - v) < 0.0005f) {
+            return;
+        }
+        Map<String, Float> next = new HashMap<>(zoneHostGain);
+        next.put(host, v);
+        zoneHostGain = Collections.unmodifiableMap(next);
+        for (Stream s : streams) {
+            if (host.equals(s.host)) {
+                s.gain = effGain(s.host);
+            }
+        }
+    }
+
+    /** ★ 2.54.3：某一来源设备现在的域音量。 */
+    public float zoneHostGain(String host) {
+        Float v = zoneHostGain.get(host);
+        return v == null ? 1f : v;
+    }
+
+    private float zoneGainFor(String host) {
+        Float v = zoneHostGain.get(host);
+        return v == null ? 1f : v;
+    }
+
+    /** 这条流的最终样本增益 = 点对点「我听它的」× 域音量 × 本机音量（均 0~2）。 */
+    private float effGain(String host) {
+        float eff = gainFor(host) * zoneGainFor(host) * localGain;
+        return Math.max(0f, Math.min(2f, eff));
+    }
+
+    /** 设定某一台的接收增益（0~2，1.0 = 原样）。立刻生效。 */
     public void setHostGain(String host, float g) {
         if (host == null || host.isEmpty()) {
             return;
@@ -1850,7 +2399,7 @@ public final class AudioRecv {
         hostGain = Collections.unmodifiableMap(next);   // 一次替换，收包线程永远读到完整的一份
         for (Stream s : streams) {
             if (host.equals(s.host)) {
-                s.gain = v;
+                s.gain = effGain(host);
             }
         }
     }

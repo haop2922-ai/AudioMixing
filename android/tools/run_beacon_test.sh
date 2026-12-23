@@ -55,7 +55,7 @@ fi
 WORK="${TMPDIR:-/tmp}/am-beacon-test.$$"
 mkdir -p "$WORK/out" "$WORK/src/android/content" "$WORK/src/android/net/wifi" \
          "$WORK/src/android/os" "$WORK/src/android/util" "$WORK/src/org/json" \
-         "$WORK/src/com/audiomixing/app" || die "建不了临时目录 $WORK"
+         "$WORK/src/android/bluetooth" "$WORK/src/com/audiomixing/app" || die "建不了临时目录 $WORK"
 cleanup() { [ "$KEEP" = 1 ] || rm -rf "$WORK"; }
 trap cleanup EXIT
 
@@ -154,6 +154,17 @@ public class WifiManager {
         public void release() { }
         public boolean isHeld() { return false; }
     }
+}
+EOF
+
+cat > "$S/android/bluetooth/BluetoothAdapter.java" <<'EOF'
+package android.bluetooth;
+
+/** 桩：探针不验证蓝牙名/MAC（那些是设备身份，不是信标字段）。返回 null 走"没有适配器"分支。 */
+public class BluetoothAdapter {
+    public static BluetoothAdapter getDefaultAdapter() { return null; }
+    public String getName() { return ""; }
+    public String getAddress() { return ""; }
 }
 EOF
 

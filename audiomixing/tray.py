@@ -228,12 +228,30 @@ def _resolve_panel_opener():
         return None
 
 
+def _panel_url(address: str, page: str = "") -> str:
+    """旧页面名 → 新控制台对应页面（与启动器 `_panel_url` 同一口径）。
+
+    ★ 2026-12-19：老独立监控页 `/monitor` 不再作为入口，托盘「打开监控」/双击
+    一律打开新控制台的监控页（/?pane=monitor）；空 page 是控制台首页。
+    """
+    base = str(address or "").rstrip("/")
+    name = str(page or "").strip().lstrip("/")
+    if not name:
+        return base + "/"
+    if name in ("monitor", "diagnose", "ver", "auto", "qr",
+                "status", "devices", "cast", "multi"):
+        return base + "/?pane=" + name
+    return base + "/" + name
+
+
 def _open_panel(address: str, page: str = "monitor") -> None:
     """托盘打开监控/控制台：必须走和启动器同一套去重逻辑。
 
     ★ 2026-10-26 用户反馈：窗口无限开仍存在。根因是托盘双击和菜单直接调
       `_open_url`，每次都 `Edge --app` 开一个新窗，完全绕过启动器的互斥体。
       这里统一改成调用启动器的 `open_monitor()`：已有窗口就提窗，不再新开。
+    ★ 2026-12-19：page="monitor" 现在由启动器映射成新控制台的 ?pane=monitor，
+      不再激活老独立监控页；兜底 `_open_url` 也用同一个映射。
     """
     opener = _resolve_panel_opener()
     if opener is not None:
@@ -242,7 +260,7 @@ def _open_panel(address: str, page: str = "monitor") -> None:
             return
         except Exception:
             pass
-    _open_url(address.rstrip("/") + ("/" + page.lstrip("/") if page else "/"))
+    _open_url(_panel_url(address, page))
 
 
 # 作者：haop2922（HWHHYN）
@@ -281,7 +299,41 @@ def _real_exe() -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "audiomixing_launcher.py"))
 
 
-def add_firewall_rules() -> str:
+class FirewallError(RuntimeError):
+    """★ 2.54.31：启动管理员放行失败（用户取消 UAC / 无管理员权限 / 系统拒绝启动）。"""
+
+    def __init__(self, message: str, bat: str = "") -> None:
+        super().__init__(message)
+        self.bat = bat
+
+
+def firewall_result_path() -> str:
+    """放行批处理写回的完成标记（诊断页「一键修复」轮询用）。"""
+    import tempfile
+
+    return os.path.join(tempfile.gettempdir(), "audiomixing-firewall.result")
+
+
+def firewall_result_state() -> dict[str, str]:
+    """读取放行完成标记：pending（还没写入）/ ok / fail（带原因）。只读。"""
+    path = firewall_result_path()
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return {"state": "pending", "detail": ""}
+    upper = text.upper()
+    if upper.startswith("OK"):
+        return {"state": "ok", "detail": ""}
+    if upper.startswith("FAIL"):
+        detail = text.split(":", 1)[1].strip() if ":" in text else "rules"
+        if detail == "rules":
+            detail = "没有成功创建当前程序的 TCP/UDP 入站规则"
+        return {"state": "fail", "detail": detail}
+    return {"state": "pending", "detail": ""}
+
+
+def add_firewall_rules(*, strict: bool = False) -> str:
     """给当前程序在防火墙上放行入站 TCP 和 UDP，返回批处理文件的路径。
 
     为什么写成批处理再以管理员运行：
@@ -291,40 +343,88 @@ def add_firewall_rules() -> str:
         弹不出确认窗口时，用户还可以自己右键那个文件运行。
 
     放行入站 UDP 同样重要：收不到对方的发现广播，对端就不知道你在哪。
+
+    ★ 2.54.31：
+      · ShellExecuteW 的返回值以前被丢掉 —— 用户取消 UAC / 没管理员权限 /
+        系统没弹出确认窗口时也照样报成功，界面就是「点了没反应/无法一键修复」。
+        现在严格模式（面板 /api/firewall）会把启动失败如实抛 FirewallError。
+      · 用 cmd.exe /d /c 显式运行批处理，不依赖 .bat 文件关联。
+      · 批处理执行完写 %TEMP%\\audiomixing-firewall.result（OK / FAIL:rules），
+        诊断页轮询它，成功后自动刷新，不再让用户自己猜有没有生效。
     """
     import tempfile
 
     exe = _real_exe()
+    result_path = firewall_result_path()
+    try:
+        if os.path.exists(result_path):
+            os.remove(result_path)
+    except OSError:
+        pass
 
     # 不带 chcp：批处理文件用系统编码写，控制台保持系统编码，中文路径才不会变乱码
-    lines = ["@echo off"]
+    lines = ["@echo off", "setlocal"]
+    lines.append('set "RESULT=%s"' % result_path)
+    lines.append('del "%RESULT%" >nul 2>&1')
 
     # ★ 2026-10-15 自查发现：规则绑**程序路径**，每换一版 exe 就要重新放行，旧规则会一直堆着。
-    #   2026-10-27 用户明确要求「直接清理旧版本规则」：机器上大量 v1.11/v1.12/版本备份 的
-    #   exe 都还在，旧逻辑只删“文件已不存在”的规则，于是列表堆到几百条。
-    #   现在点一次「放行防火墙」= 清掉所有 Audio Mixing*/WaveLink* 旧规则，再为当前 exe
-    #   重建 TCP/UDP（入站+出站）。只匹配我们自己的显示名，不碰其它软件。
+    #   2026-10-27 用户明确要求「直接清理旧版本规则」；★ 2.54.32：只删 Program 确实指向
+    #   本程序（audiomixing / audio mixing / 当前 exe）的规则，避免同名规则误删别的软件
+    #   （例如 Elgato WaveLink 的 WaveLink* 规则只在文件已不存在时才按旧名清理）。
     #   刻意只用单引号（cmd 里双引号要转义，这个工程为引号踩过坑 —— 见上面那段说明）。
     lines.append("echo 正在清理旧版本防火墙规则，并为当前程序重建 TCP/UDP ...")
-    lines.append('powershell -NoProfile -ExecutionPolicy Bypass -Command '
-                 '"Get-NetFirewallRule -DisplayName \'Audio Mixing*\',\'WaveLink*\' '
-                 '-ErrorAction SilentlyContinue | ForEach-Object { '
-                 'Remove-NetFirewallRule -Name $_.InstanceID -ErrorAction SilentlyContinue }"')
+    exe_ps = exe.replace("'", "''")
+    # ★ 2.54.30：连同 Windows 弹窗自动生成的 `audiomixing-<exe>.exe` 规则一起清，
+    #   否则每换一版就多两条自动规则，越堆越多且自检认不出。
+    lines.append(
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        '"$cur = \'%s\'; '
+        'Get-NetFirewallRule -ErrorAction SilentlyContinue | '
+        'Where-Object { $_.DisplayName -like \'Audio Mixing*\' -or $_.DisplayName -like \'WaveLink*\' '
+        '-or $_.DisplayName -like \'audiomixing*\' } | ForEach-Object { '
+        '$p = \'\'; try { $af = @($_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue '
+        '| Select-Object -First 1); if ($af.Count -gt 0) { $p = [string]$af[0].Program } } catch {}; '
+        '$b = [IO.Path]::GetFileName($p).ToLower(); '
+        '$ours = ($p -ieq $cur) -or ($b -like \'audiomixing*\') -or ($b -like \'audio mixing*\') '
+        '-or ($p -eq \'\' -and $_.DisplayName -like \'Audio Mixing*\'); '
+        '$legacy = ($b -like \'wavelink*\') -and (-not [IO.File]::Exists($p)); '
+        'if ($ours -or $legacy) { Remove-NetFirewallRule -Name $_.InstanceID -ErrorAction SilentlyContinue } }"'
+        % exe_ps)
     for proto in ("TCP", "UDP"):
         name = "Audio Mixing " + proto
         lines.append('netsh advfirewall firewall delete rule name="%s" >nul 2>&1' % name)
+        lines.append('netsh advfirewall firewall delete rule name="%s-out" >nul 2>&1' % name)
         lines.append('netsh advfirewall firewall add rule name="%s" dir=in action=allow '
                      'program="%s" protocol=%s enable=yes profile=any'
                      % (name, exe, proto))
+        # ★ 2.54.32：每条 add 都检查退出码，失败立即标记 FAIL，避免旧规则还在时 show 校验假通过。
+        lines.append("if errorlevel 1 goto fw_fail")
         lines.append('netsh advfirewall firewall add rule name="%s-out" dir=out action=allow '
                      'program="%s" protocol=%s enable=yes profile=any'
                      % (name, exe, proto))
+        lines.append("if errorlevel 1 goto fw_fail")
+    lines.append('netsh advfirewall firewall show rule name="Audio Mixing TCP" '
+                 '| findstr /C:"Audio Mixing TCP" >nul')
+    lines.append("if errorlevel 1 goto fw_fail")
+    lines.append('netsh advfirewall firewall show rule name="Audio Mixing UDP" '
+                 '| findstr /C:"Audio Mixing UDP" >nul')
+    lines.append("if errorlevel 1 goto fw_fail")
+    lines.append('echo OK>"%RESULT%"')
     lines.append("echo.")
     lines.append("echo 已为下面这个程序放行入站与出站 TCP/UDP：")
     lines.append("echo %s" % exe)
     lines.append("echo.")
-    lines.append("netsh advfirewall firewall show rule name=\"Audio Mixing TCP\" | findstr /C:\"Audio Mixing TCP\"")
+    lines.append('netsh advfirewall firewall show rule name="Audio Mixing TCP" '
+                 '| findstr /C:"Audio Mixing TCP"')
+    lines.append("timeout /t 2 /nobreak >nul")
+    lines.append("exit /b 0")
+    lines.append(":fw_fail")
+    lines.append('echo FAIL:rules>"%RESULT%"')
+    lines.append("echo.")
+    lines.append("echo [失败] 没有成功创建当前程序的入站规则；请确认管理员确认窗口点了「是」，"
+                 "仍失败请用管理员身份重新运行本脚本。")
     lines.append("pause")
+    lines.append("exit /b 1")
 
     path = os.path.join(tempfile.gettempdir(), "audiomixing-firewall.bat")
     text = "\r\n".join(lines) + "\r\n"
@@ -335,10 +435,28 @@ def add_firewall_rules() -> str:
         with open(path, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(text)
 
+    rc = 0
     try:
-        ctypes.windll.shell32.ShellExecuteW(None, "runas", path, None, None, 1)
-    except Exception:
-        pass
+        fn = ctypes.windll.shell32.ShellExecuteW
+        try:
+            fn.restype = ctypes.c_void_p
+        except Exception:
+            pass
+        raw = fn(None, "runas", "cmd.exe", '/d /c ""%s""' % path, None, 1)
+        rc = int(raw or 0)
+    except Exception as exc:
+        rc = -1
+        if strict:
+            raise FirewallError("系统无法启动管理员窗口（%s）。请右键以管理员身份运行：%s"
+                                % (exc, path), path) from exc
+    if rc <= 32:
+        if rc in (5, 1223):
+            reason = "管理员确认被取消，或当前账户没有管理员权限"
+        else:
+            reason = "系统未能启动管理员确认窗口"
+        message = "%s（错误码 %s）。请右键以管理员身份运行：%s" % (reason, rc, path)
+        if strict:
+            raise FirewallError(message, path)
     return path
 
 
@@ -359,7 +477,7 @@ def open_diagnose(address: str) -> None:
     try:
         os.startfile(path)          # noqa: S606 - 用户自己点开的菜单
     except Exception:
-        _open_panel(address, "monitor")
+        _open_panel(address, "diagnose")
 
 
 def _message_box(text: str, title: str = "Audio Mixing") -> None:

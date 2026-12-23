@@ -30,6 +30,7 @@ SILENCE_PEAK = 0.01
 SILENT_AFTER_S = 20.0
 
 from .format import CHANNELS, SAMPLE_RATE, as_float_array
+from .rtprio import boost_current_thread
 
 TAP_BUFFER_BLOCKS = 64
 
@@ -64,9 +65,16 @@ class _Capture:
         return str(getattr(self.source, "name", "") or self.name)
 
     def start_reader(self) -> None:
-        self.created_at = time.monotonic()
-        self.thread = threading.Thread(target=self._reader, name="audiomixing-capture-%s" % self.name[:16], daemon=True)
-        self.thread.start()
+        # ★ 2.54.24：多个消费者可能同时 start（路由重建 + 本机循环 + 发送线程），
+        #   原实现先查 thread is None 再赋值没有锁，两个线程会同时起两个采集线程抢同一设备。
+        with self.lock:
+            if self.thread is not None:
+                return
+            self.created_at = time.monotonic()
+            th = threading.Thread(target=self._reader,
+                                  name="audiomixing-capture-%s" % self.name[:16], daemon=True)
+            self.thread = th
+        th.start()
 
     def wedged(self, now: float | None = None) -> bool:
         """Has this capture produced nothing at all while somebody waits for it?
@@ -82,10 +90,21 @@ class _Capture:
         return ((now if now is not None else time.monotonic()) - self.created_at) > limit
 
     def _reader(self) -> None:
+        # ★ 2.54.20：采集线程也要 MMCSS —— 高负载下晚读几十毫秒就是域声音"电音"的源头。
+        boost_current_thread("Audio")
         try:
             self.source.start()
         except Exception as exc:
             self.error = "start failed: %s" % exc
+            # ★ 2.54.24：启动失败也要标记 closed 并唤醒等待中的 TapReader，否则读端
+            #   只能每 0.2s 空等到 wedged 超时；并尝试 stop 释放半开设备。
+            with self.lock:
+                self.closed = True
+                self.lock.notify_all()
+            try:
+                self.source.stop()
+            except Exception:
+                pass
             return
         while not self.stop_event.is_set():
             try:
@@ -384,7 +403,19 @@ class CaptureHub:
 
     def mixer(self, specs: list[dict[str, Any]], name: str = "") -> MixReader:
         """One reader per device, mixed into a single stream (see MixReader)."""
-        readers = [self.reader(spec, name=str(spec.get("device") or "")) for spec in specs]
+        # ★ 2.54.26：第 N 个设备打不开时，前面已经打开的读取器原来留在 hub 里
+        #   （consumers>0，reap 也清不掉，采集线程与设备句柄泄漏）。失败时先回收已建读取器。
+        readers: list[Any] = []
+        try:
+            for spec in specs:
+                readers.append(self.reader(spec, name=str(spec.get("device") or "")))
+        except Exception:
+            for reader in readers:
+                try:
+                    reader.stop()
+                except Exception:
+                    pass
+            raise
         return MixReader(readers, name=name)
 
     def reap(self) -> None:

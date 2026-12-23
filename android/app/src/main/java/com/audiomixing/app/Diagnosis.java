@@ -100,6 +100,14 @@ public final class Diagnosis {
          */
         public boolean wantListen;
         /**
+         * ★ 2026-12-19（点对点相互智连）：对端有没有对它那边的「我们」开智连。
+         * hasSmartLink=false 表示老对端没带这个键（忽略，不改变本机开关）。
+         */
+        public boolean hasSmartLink;
+        public boolean smartLink;
+        /** ★ 2026-12-19：对端是否声明自己在广播（广播中的 smart_link=false 只表示不可用，不是关闭）。 */
+        public boolean broadcast;
+        /**
          * ★ 2026-11-04（A）：电脑发来的**显式**「请开始/停止接收」。
          * {@code listenReq} = "start"/"stop"；{@code listenReqId} 单调递增，
          * 同一个号只处理一次。手机处理完要在自己的统计里回
@@ -308,6 +316,24 @@ public final class Diagnosis {
                               float gainRx, long gainRxTs, boolean wantBt, float mediaVolume,
                               int sendMode, boolean broadcast,
                               String volMode, String volSource, String volPolicy) {
+        return json(nodeId, name, sent, bytes, sending, recv, lost, bufMs, streams, target,
+                wantListen, gain, gainTs, gainRx, gainRxTs, wantBt, mediaVolume, sendMode,
+                broadcast, volMode, volSource, volPolicy, false);
+    }
+
+    /**
+     * ★ 2026-12-19（点对点相互智连）：多带一个 {@code "smart_link"} —— 发送方是否对
+     * <b>收件人</b>开了智连。接收方把它镜像进自己的智连名单，于是任意一端打开，
+     * 这对设备在两个方向上都会自动收听/请求，不再是"两边各开一次才生效"。
+     * 老对端不认识这个键会忽略；老对端不发时本机也不改自己的开关。
+     */
+    public static byte[] json(String nodeId, String name, long sent, long bytes, boolean sending,
+                              long recv, long lost, int bufMs, int streams, String target,
+                              boolean wantListen, float gain, long gainTs,
+                              float gainRx, long gainRxTs, boolean wantBt, float mediaVolume,
+                              int sendMode, boolean broadcast,
+                              String volMode, String volSource, String volPolicy,
+                              boolean smartLink) {
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\"t\":\"").append(TAG_STATS).append("\",\"v\":1");
         if (nodeId != null && nodeId.length() > 0) {
@@ -324,6 +350,8 @@ public final class Diagnosis {
         sb.append(",\"target\":\"").append(escape(target)).append('"');
         // ★ 新字段：老版本会忽略，不影响它们
         sb.append(",\"want_listen\":").append(wantListen);
+        // ★ 2026-12-19：本机是否对收件人开了「智连」（点对点相互智连）。
+        sb.append(",\"smart_link\":").append(smartLink);
         // ★ ④ 2026-10-15 新增：用户点了「走蓝牙」→ 请**电脑**去连我的蓝牙
         //   （用户原话：「手机确认走蓝牙后应当由电脑发送蓝牙请求并配对互相连接」）。
         //   幂等：只是"请电脑去连"，电脑那边自己节流；用户改回 WiFi 时自然变 false。
@@ -428,6 +456,10 @@ public final class Diagnosis {
             // ★ 新字段（want_listen / gain / gain_ts / gain_rx / gain_rx_ts）交给 LinkPolicy 读：
             //   那段是纯逻辑，有专门的离线门禁逐条断言；老版本没有这些键时它什么都不做。
             LinkPolicy.readLinkFields(s, ps);
+            // ★ 2026-12-19：对端是否对我们开了「智连」（老对端没有这个键 → 忽略）。
+            ps.hasSmartLink = valueStart(s, "smart_link") >= 0;
+            ps.smartLink = bool(s, "smart_link", false);
+            ps.broadcast = bool(s, "broadcast", false);
             // 什么都不像：不是我们的统计包（比如一段纯文本里正好有个 {}）。
             if (t == null && ps.name.isEmpty() && ps.sent == 0 && ps.recv == 0 && !ps.sending) {
                 return null;
@@ -668,7 +700,18 @@ public final class Diagnosis {
                         .append(nz(st.lastSamplesNote)).append('\n');
             }
             sb.append("缓冲    ：").append(st.bufferedMs).append("ms（目标 ")
-                    .append(st.targetMs).append("ms）\n");
+                    .append(st.targetMs).append("ms");
+            // ★ 2.49：目标被自动加深过的话，把"档位基准 + 加深量"和实测抖动一起写出来。
+            //   否则用户只看到一个变大的目标，会以为是谁把延迟调高了。
+            if (st.autoGrowMs > 0) {
+                sb.append(" = 档位 ").append(st.baseTargetMs)
+                        .append("ms + 自动加深 ").append(st.autoGrowMs).append("ms");
+            } else if (st.autoGrowMs < 0) {
+                sb.append(" = 档位 ").append(st.baseTargetMs)
+                        .append("ms - 自动收敛 ").append(-st.autoGrowMs).append("ms");
+            }
+            sb.append(" · 实测抖动 ");
+            sb.append(String.format(Locale.US, "%.1f", st.jitterMs)).append("ms）\n");
             sb.append("流数    ：").append(st.streamCount).append('\n');
             sb.append("混音电平：").append(percent(st.peak)).append('\n');
             if (st.trackErrors > 0) {
@@ -681,6 +724,9 @@ public final class Diagnosis {
                             .append(" 收 ").append(ss.received).append(" 包")
                             .append(" · 丢 ").append(ss.lost)
                             .append(" · 缓冲 ").append(ss.bufferedMs).append("ms")
+                            // ★ 2.49：抖动和缺口是"卡不卡"的直接证据（缺口才会触发自动加深）。
+                            .append(" · 抖动 ").append(String.format(Locale.US, "%.1f", ss.jitterMs)).append("ms")
+                            .append(" · 缺口 ").append(ss.gaps)
                             .append(" · 电平 ").append(percent(ss.peak))
                             .append(" · 我听它的音量 ")
                             .append(String.format(Locale.US, "%.2f", e.peerRecvGain(ss.host)));
@@ -703,8 +749,20 @@ public final class Diagnosis {
             sb.append("目标    ：").append(e.sendTargetText()).append('\n');
             // ★ 送出去的是本机声音还是麦克风，必须在报告里一眼看到（别再让人猜）
             sb.append("音源    ：").append(e.activeSourceText()).append('\n');
+            // ★ 2.50：现在发的是 Opus 还是 PCM16、有没有回退原因，直接写出来。
+            //   用户报"开新 App 音质暴跌"时，这一行是判断"带宽压下来没有"的第一眼证据。
+            sb.append("编码    ：").append(e.sendCodecText()).append('\n');
+            String encCost = e.sendEncodeCostText();
+            if (encCost != null && encCost.length() > 0) {
+                sb.append("编码耗时：").append(encCost).append('\n');
+            }
             sb.append("已发包  ：").append(e.sentPackets()).append(" 包 / ")
                     .append(bytesText(e.sentBytes())).append("（多目标时是所有目标之和）\n");
+            long drops = e.sendCaptureDrops();
+            if (drops > 0) {
+                sb.append("采集丢弃：").append(drops)
+                        .append(" 帧（发送线程跟不上，已丢掉最旧的 10ms；0 才是正常）\n");
+            }
             sb.append("发送失败：").append(e.sendErrors()).append(" 次\n");
             // ★ 逐目标：广播时"总共发了多少"没用，用户要知道"是哪一台没在收"
             List<SendFanout.TargetStats> ts = e.sendTargetStats();

@@ -27,6 +27,7 @@ import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -132,14 +133,55 @@ public final class Discovery {
         public volatile int broadcastPort;
         /** ★ 2.42.3：对端性能预算档位（smooth / balanced / high）；空 = 老版本（按均衡）。 */
         public volatile String quality = "";
+        /**
+         * ★ 2.52.18：电脑面板主题（手机连接后直接跟随电脑）。
+         * themeSeen=false 表示对端是老版本/还没同步过主题，不改手机当前颜色。
+         */
+        public volatile boolean themeSeen;
+        /** ★ 2.54.4：这台电脑最后一次改主题的时间（毫秒）；多电脑连接时按最新 ts 选主题并同步。 */
+        public volatile long themeTs;
+        public volatile String themeMode = "";
+        public volatile String themeBase = "blue";
+        public volatile boolean themeCustom;
+        public volatile String themeC1 = "";
+        public volatile String themeC2 = "";
+        public volatile boolean themeGradient = true;
+        /** ★ 2.59：流动灯效（电脑主题里同步开关/速度/两色）。 */
+        public volatile boolean themeFlow = true;
+        public volatile int themeFlowSpeed = 8;
+        public volatile String themeFlowC1 = "";
+        public volatile String themeFlowC2 = "";
         /** 手机没有网页面板，正常是 0；电脑端会填 17800。 */
         public volatile int webPort;
+        /**
+         * ★ 2026-12-19：更新分发口。手机端起一个只读 HTTP 服务广播自己的 APK 时填端口；
+         * 电脑端 = web_port。手机↔手机 / 手机↔电脑 互传安装包用它。
+         */
+        public volatile int updatePort;
+        /** ★ 2026-12-19：电脑信标里携带的「手机安装包版本」（__phone_version__）。 */
+        public volatile String phoneVersion = "";
+        /** ★ 2.54：「域」（原私域）：zoneOn=域开关（关闭=完全隐身，不被加入/标记）；
+         *  zoneMode="public" 公域 / "private" 私域；zoneState 1 激活 / 2 出声；
+         *  zoneServer=私域服务端；zoneMaster=私域所属服务端 nodeId。 */
+        public volatile boolean zoneOn;
+        public volatile String zoneMode = "";
+        public volatile int zoneState;
+        public volatile boolean zoneMic;
+        public volatile boolean zoneServer;
+        public volatile String zoneMaster = "";
+        /** ★ 2.54.3：这台设备自己的「域音量」(0~2)，与全域网内同步。 */
+        public volatile float zoneVol = 1f;
         public volatile String platform = "";
         public volatile String version = "";
         /** ★ 2026-11-04（B 第一阶段）：对端的稳定主键 / 安装标识 / 扩展段能力。 */
         public volatile String deviceId = "";
         public volatile String instanceId = "";
         public volatile boolean ext = false;
+        /**
+         * ★ 2.50：对端能不能解「手机 → 电脑的 Opus」（信标 {@code opus_rx:1}）。
+         * 老电脑没有这个键 → false，手机继续发 PCM16（老端收到 Opus 会整包丢掉）。
+         */
+        public volatile boolean opusRx = false;
         /** 对端正在传输时置真，界面可以显示"忙"。 */
         public volatile boolean busy;
         /** 对端能提供的音源名字（手机就是"麦克风"）。 */
@@ -229,6 +271,17 @@ public final class Discovery {
     /** ★ 2.42.3：本机性能预算档位（smooth / balanced / high），随信标公布。 */
     private volatile String quality = "balanced";
     private volatile int webPort;
+    /** ★ 2026-12-19：本机更新分发口（Updater 的只读 APK HTTP 服务端口；0 = 尚未启动）。 */
+    private volatile int updatePort;
+    /** ★ 2.54：本机域状态（随信标广播）：域开关、模式（public/private）、角色、麦克风、私域服务端/所属服务端。 */
+    private volatile boolean zoneOn;
+    private volatile String zoneMode = "";
+    private volatile int zoneState;
+    private volatile boolean zoneMic;
+    private volatile boolean zoneServer;
+    private volatile String zoneMaster = "";
+    /** ★ 2.54.3：本机域音量 (0~2)，随信标广播，全域网内同步。 */
+    private volatile float zoneVol = 1f;
     private volatile boolean busy;
     private volatile boolean running;
     private volatile MulticastSocket sock;
@@ -1140,6 +1193,55 @@ public final class Discovery {
     private volatile int beaconSendMode = 0;
     private volatile boolean beaconBroadcast = false;
 
+    /** ★ 2026-12-20：「私域」状态变化时更新信标（下一拍 2 秒内广播出去）。 */
+    public void setZoneState(int state, boolean mic) {
+        setZoneState(state, mic, false, "");
+    }
+
+    /** ★ 2026-12-20：服务端模式 —— 同时带私域开关（server）与加入的服务端 nodeId（master）。 */
+    public void setZoneState(int state, boolean mic, boolean server, String master) {
+        setZoneEx(false, "", state, mic, server, master);
+    }
+
+    /** ★ 2.54：域（原私域）—— 域开关 + 模式 + 角色/麦克风 + 私域服务端/所属服务端。 */
+    public void setZoneEx(boolean on, String mode, int state, boolean mic, boolean server, String master) {
+        String m = mode == null ? "" : mode.trim().toLowerCase(Locale.US);
+        if (!"public".equals(m) && !"private".equals(m)) {
+            m = "";
+        }
+        zoneOn = on;
+        zoneMode = on ? m : "";
+        int s = Math.max(0, Math.min(2, state));
+        zoneState = on ? s : 0;
+        zoneMic = mic;
+        zoneServer = server;
+        zoneMaster = master == null ? "" : master.trim();
+    }
+
+    public boolean zoneOn() {
+        return zoneOn;
+    }
+
+    public String zoneMode() {
+        return zoneMode == null ? "" : zoneMode;
+    }
+
+    /** ★ 2.54.3：设置本机域音量（0~2），下一次信标带出去。 */
+    public void setZoneVol(float v) {
+        float n = Float.isNaN(v) ? 1f : Math.max(0f, Math.min(2f, v));
+        if (Math.abs(n - zoneVol) > 0.0005f) {
+            zoneVol = n;
+        }
+    }
+
+    /** ★ 2026-12-19：Updater 启动/停止本机 APK 分发 HTTP 服务时更新信标里的端口。 */
+    public void setUpdatePort(int port) {
+        int p = Math.max(0, port);
+        if (updatePort != p) {
+            updatePort = p;
+        }
+    }
+
     /** 引擎在档位/广播/目标变化时调用（幂等；值没变就不动）。 */
     public void setSendState(int mode, boolean broadcast) {
         int m = Math.max(0, Math.min(2, mode));
@@ -1173,8 +1275,22 @@ public final class Discovery {
             // ★ 2.42.3：性能预算档位。两端不一致时按较低那档协商生效。
             o.put("quality", quality);
             // ★ 2.31.1（#3）：我能解 Opus（Concentus）。老电脑忽略这个键，仍发 PCM。
+            // ★ 2.72：同时用电脑端/手机端统一认的键 opus_rx（手机↔手机走 Opus，带宽降 8 倍）。
             o.put("opus", 1);
+            o.put("opus_rx", 1);
             o.put("web_port", webPort);
+            // ★ 2026-12-19：更新分发口（本机 APK HTTP 服务）；0 时省略，老版本忽略新键。
+            if (updatePort > 0) {
+                o.put("update_port", updatePort);
+            }
+            // ★ 2.54：域（原私域）状态（老版本忽略未知键）。
+            o.put("zone_on", zoneOn ? 1 : 0);
+            o.put("zone_mode", zoneMode == null ? "" : zoneMode);
+            o.put("zone_state", zoneState);
+            o.put("zone_mic", zoneMic);
+            o.put("zone_server", zoneServer ? 1 : 0);
+            o.put("zone_master", zoneMaster == null ? "" : zoneMaster);
+            o.put("zone_vol", Math.round(zoneVol * 1000f) / 1000.0);
             JSONArray sources = new JSONArray();
             sources.put(item("mic", "麦克风", "mic"));
             o.put("sources", sources);
@@ -1381,6 +1497,10 @@ public final class Discovery {
             peer.deviceId = o.optString("device_id", peer.deviceId);
             peer.instanceId = o.optString("instance_id", peer.instanceId);
             peer.ext = o.optInt("ext", 0) == 1;
+            // ★ 2.50：电脑声明能解手机发来的 Opus（老电脑没有这个键 → 继续 PCM16）。
+            // ★ 2.72：手机信标历史上写的是 opus:1（能力相同），一并认；否则两台手机之间
+            //   永远退回 PCM16 1.5Mbps/路，域内设备一多就把 Wi-Fi 挤爆、听感变差。
+            peer.opusRx = o.optInt("opus_rx", 0) == 1 || o.optInt("opus", 0) == 1;
             int ap = o.optInt("audio_port", 0);
             if (ap > 0) {
                 peer.audioPort = ap;
@@ -1394,10 +1514,69 @@ public final class Discovery {
                 peer.quality = peerQuality;
                 dirty = true;
             }
+            // ★ 2.52.18：电脑主题（手机跟随）；主题变了也要触发 onPeersChanged，
+            //   引擎会用 Palette.applyFromPc 套用同一套亮暗/颜色/渐变。
+            JSONObject th = o.optJSONObject("theme");
+            if (th != null) {
+                String tm = th.optString("appearance", "");
+                String tb = th.optString("base", "blue");
+                boolean tc = th.optBoolean("custom", false);
+                String t1 = th.optString("c1", "");
+                String t2 = th.optString("c2", "");
+                boolean tg = th.optBoolean("gradient", true);
+                boolean tf = th.optBoolean("flow", true);
+                int tfs = Math.max(2, Math.min(20, th.optInt("flow_speed", 8)));
+                String tf1 = th.optString("flow_c1", "");
+                String tf2 = th.optString("flow_c2", "");
+                long tts = th.optLong("ts", 0L);
+                if ("light".equals(tm) || "dark".equals(tm)) {
+                    if (!peer.themeSeen || !tm.equals(peer.themeMode) || !tb.equals(peer.themeBase)
+                            || tc != peer.themeCustom || !t1.equals(peer.themeC1)
+                            || !t2.equals(peer.themeC2) || tg != peer.themeGradient
+                            || tf != peer.themeFlow || tfs != peer.themeFlowSpeed
+                            || !tf1.equals(peer.themeFlowC1) || !tf2.equals(peer.themeFlowC2)
+                            || tts != peer.themeTs) {
+                        peer.themeSeen = true;
+                        peer.themeTs = tts;
+                        peer.themeMode = tm;
+                        peer.themeBase = tb;
+                        peer.themeCustom = tc;
+                        peer.themeC1 = t1;
+                        peer.themeC2 = t2;
+                        peer.themeGradient = tg;
+                        peer.themeFlow = tf;
+                        peer.themeFlowSpeed = tfs;
+                        peer.themeFlowC1 = tf1;
+                        peer.themeFlowC2 = tf2;
+                        dirty = true;
+                    }
+                }
+            }
             int wp = o.optInt("web_port", 0);
             if (wp >= 0) {
                 peer.webPort = wp;
             }
+            // ★ 2026-12-19：更新分发口 / 电脑信标里的手机安装包版本。
+            int up = o.optInt("update_port", 0);
+            if (up > 0) {
+                peer.updatePort = up;
+            }
+            // ★ 2.54：老版本没有 zone_on / zone_mode → 视为「没打开域」（隐身、不参与、不标记）。
+            peer.zoneOn = o.optInt("zone_on", peer.zoneOn ? 1 : 0) == 1;
+            String zm = o.optString("zone_mode", peer.zoneMode == null ? "" : peer.zoneMode)
+                    .trim().toLowerCase(Locale.US);
+            peer.zoneMode = peer.zoneOn && ("public".equals(zm) || "private".equals(zm)) ? zm : "";
+            peer.zoneState = Math.max(0, Math.min(2, o.optInt("zone_state", peer.zoneState)));
+            peer.zoneMic = o.optBoolean("zone_mic", peer.zoneMic);
+            peer.zoneServer = o.optInt("zone_server", peer.zoneServer ? 1 : 0) == 1;
+            peer.zoneMaster = o.optString("zone_master", peer.zoneMaster == null ? "" : peer.zoneMaster).trim();
+            if (o.has("zone_vol")) {
+                double zv = o.optDouble("zone_vol", peer.zoneVol);
+                if (!Double.isNaN(zv)) {
+                    peer.zoneVol = (float) Math.max(0f, Math.min(2f, zv));
+                }
+            }
+            peer.phoneVersion = o.optString("phone_version", peer.phoneVersion);
             peer.busy = o.optBoolean("busy", false);
             peer.sources = readItems(o.optJSONArray("sources"));
             peer.sinks = readItems(o.optJSONArray("sinks"));

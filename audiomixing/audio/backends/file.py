@@ -58,8 +58,17 @@ class WavSource:
         self._next_ns = 0
         self.frames_emitted = 0
         self._eof = False
+        self._closed = False
 
     def start(self) -> None:
+        # ★ 2.54.27：与 NetMic/NullSource 同一约定 —— stop() 会置 _stop 并关闭文件，
+        #   复用同一对象再 start() 必须复活：清停标志、重新打开文件、回到开头。
+        self._stop.clear()
+        if self._closed or self.wf is None:
+            self.wf = wave.open(self.path, "rb")
+            self._resampler = Resampler(self.src_rate, SAMPLE_RATE, CHANNELS)
+            self._eof = False
+            self._closed = False
         self._next_ns = time.monotonic_ns()
 
     def _read_block(self) -> array:
@@ -94,6 +103,7 @@ class WavSource:
 
     def stop(self) -> None:
         self._stop.set()
+        self._closed = True
         try:
             self.wf.close()
         except Exception:
@@ -127,8 +137,14 @@ class WavSink:
         self._frames = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._closed = False
 
     def start(self) -> None:
+        # ★ 2.54.27：复用时清掉上次 stop() 留下的停标志；重新开始写新文件，帧计数归零。
+        if self._closed:
+            self._frames = 0
+            self._closed = False
+        self._stop.clear()
         d = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(d, exist_ok=True)
         w = wave.open(self.path, "wb")
@@ -158,6 +174,7 @@ class WavSink:
 
     def stop(self) -> None:
         self._stop.set()
+        self._closed = True
         with self._lock:
             if self._wav is not None:
                 try:

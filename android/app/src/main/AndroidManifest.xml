@@ -7,14 +7,21 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
     <!--
+      ★ 2.94：连接指定 WiFi 的环境自动化需要用 WifiInfo.getSSID() 读取当前 WiFi 名称。
+      Android 8.1+ 起读 SSID 需要定位权限（且系统定位开关打开），否则系统只返回
+      "<unknown ssid>"，旧版没有声明定位权限，指定 WiFi 的规则永远读不到名称而跳过。
+      本应用不会用 WiFi 结果推断位置，只用于匹配用户自己配置的自动化规则。
+    -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <!--
       ★ 2.31.5：NEARBY_WIFI_DEVICES（Android 13+，「附近的设备」）。
-      我们只用它来做局域网发现（UDP 组播/广播 + 组播锁）。
+      我们用它来做局域网发现（UDP 组播/广播 + 组播锁）以及 Wi-Fi 连接状态读取。
       Android 16 的「本地网络保护」试验开关把授予这一权限当作放行局域网 UDP 的条件；
       Android 17 起 ACCESS_LOCAL_NETWORK 也被归进同一个 NEARBY_DEVICES 权限组。
-      neverForLocation：我们不用 Wi-Fi 结果推断位置。
+      ★ 2.94：不再声明 neverForLocation —— 本版需要读取当前 SSID 匹配自动化规则。
     -->
-    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
-                     android:usesPermissionFlags="neverForLocation"/>
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"/>
     <!--
       WAKE_LOCK 是必须的：AudioRecv/AudioSend 会各拿一个 WifiLock，
       让 Wi-Fi 在息屏后别进省电模式（省电模式会把抖动缓冲冲垮，听感就是一顿一顿）。
@@ -22,6 +29,11 @@
       —— 这是 2026-10-12 真机反馈里抓到的第二个 bug。
     -->
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <!--
+      ★ 2026-12-15：国内 ROM 的「电池优化」会在息屏后冻结后台进程。
+      设置页提供一键入口把本应用加入白名单（系统会弹确认框，用户可拒绝）。
+    -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
@@ -35,12 +47,23 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <!--
+      ★ 2026-12-19：多设备自动更新。低版本手机从局域网高版本手机/电脑自动下载并校验 APK 后，
+      由用户点「安装更新」打开系统安装器完成安装（Android 不允许静默安装）。
+      REQUEST_INSTALL_PACKAGES 是应用级开关，用户需在系统页面允许本应用「安装未知应用」。
+    -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!--
       android:icon：★ 2026-10-17 用户（图3）反馈「应用app内外不一致，我喜欢里面这个蓝色的感觉」。
       应用内 LogoView 画的是蓝色渐变圆角方块 + 白字，而安装到桌面上的图标还是系统默认那个
       绿色安卓小人 —— 里外两个样子。这里挂上资源目录里那套同款图标（mipmap-*/ic_launcher.png：
       蓝色渐变 140deg（#38bdf8 → #6366f1）圆角方块 + 白色，四角透明、四周留 8% 边距）。
     -->
+    <!-- ★ 2026-12-20：targetSdk 34 默认禁止明文 HTTP（usesCleartextTraffic=false），
+         导致 2.51 的局域网自动更新用 HttpURLConnection 访问 http://电脑:端口/api/update/... 
+         被系统直接拦截（Cleartext HTTP traffic not permitted），表现为完全没反应。
+         本应用只连局域网内自己的电脑/手机，显式允许明文 HTTP。 -->
     <application android:label="乐桥AUDIOMIXING" android:icon="@mipmap/ic_launcher"
+                 android:usesCleartextTraffic="true"
                  android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true"
                   android:configChanges="orientation|screenSize|keyboardHidden">
@@ -62,5 +85,21 @@
         <service android:name=".MixService" android:exported="false"
                  android:stopWithTask="true"
                  android:foregroundServiceType="mediaPlayback|microphone|mediaProjection"/>
+        <!--
+          ★ 2026-12-19：自动更新下载的 APK 通过只读 ContentProvider 交给系统安装器
+          （Android 7+ 禁止把 file:// 路径直接交给别的应用）。
+          不导出，只靠 Intent 的 FLAG_GRANT_READ_URI_PERMISSION 临时授权。
+        -->
+        <provider android:name=".ApkProvider"
+                  android:authorities="com.audiomixing.app.apk"
+                  android:exported="false"
+                  android:grantUriPermissions="true"/>
+        <!-- ★ 2.65.1：通知栏里回复 6 位无线调试配对码（Shizuku/NectarLink 同款风格） -->
+        <receiver android:name=".PairingReplyReceiver"
+                  android:exported="false">
+            <intent-filter>
+                <action android:name="com.audiomixing.app.PAIR_REPLY"/>
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

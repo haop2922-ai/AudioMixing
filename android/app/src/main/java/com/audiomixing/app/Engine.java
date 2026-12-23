@@ -12,6 +12,9 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.File;
 
 import java.net.DatagramPacket;
@@ -27,6 +30,7 @@ import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -80,11 +84,27 @@ public final class Engine {
     private final Context app;
     private final Object lock = new Object();
 
+    /** ★ 2.54.17：电脑把编辑好的自动化复制给手机后，通知界面刷新（手机端自动化只读）。 */
+    public interface AutomationImportListener {
+        void onAutomationsImported(int count, String fromName);
+    }
+
+    private volatile AutomationImportListener automationImportListener;
+
+    public void setAutomationImportListener(AutomationImportListener l) {
+        automationImportListener = l;
+    }
+
     private volatile Discovery discovery;
     /** 同一时刻只送一路，换目标时先停旧的。 */
     private volatile AudioSend sender;
     /** 一个 UDP 端口收，收到几台就混几台 —— 这本来就是个"混音"工具。 */
     private volatile AudioRecv receiver;
+    /**
+     * ★ 2026-12-19：多设备自动更新（手机↔手机 / 手机↔电脑）。
+     * 随引擎启停：起只读 APK 分发服务 + 周期检查更高版本设备并自动下载校验（不自动安装）。
+     */
+    private volatile Updater updater;
     /**
      * ★ 2.31.2：两个接收器共用的“一台设备同一时刻只播一条流”闸门。
      *
@@ -138,6 +158,8 @@ public final class Engine {
     private volatile String projectionError = "";
     /** 授权弹窗已经弹出去、还没回来的那台设备 id（授权回来之后自动开始送）。 */
     private volatile String pendingSendId = "";
+    /** ★ 2.54.22：广播我的声音在外放档等投屏授权，授权回来自动打开广播。 */
+    private volatile boolean pendingBroadcastOn = false;
     /** 主线程 Handler：MediaProjection 的回调要用它。 */
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     /**
@@ -258,6 +280,146 @@ public final class Engine {
      * 所以开着广播不会多占一份麦克风/MediaProjection。
      */
     private volatile boolean broadcastOn;
+    // ★ 2.54：「域」（原私域）—— 每次启动默认关闭 = 完全隐身（无法被加入任何域、不被标记）。
+    //   zoneOn=域总开关；打开即进公域（所有打开域的设备自动声音互通）；
+    //   zoneServer=私域服务端；zoneMaster=私域成员所属服务端 nodeId；
+    //   zonePort=私域专用端口（服务端随机选或用户手动指定，经控制面私下协商）；
+    //   zonePortPref=用户指定端口偏好（0=每次随机，持久化）；zoneState: 1 激活 / 2 出声。
+    private volatile boolean zoneOn;
+    private volatile int zonePort;
+    private volatile int zonePortPref;
+    /** ★ 2.54.1：域收听「本机音量」0~2（只作用于域/广播接收器的这一路，不改系统音量；持久化）。 */
+    private volatile float zoneLocalGain = 1f;
+    private volatile String zonePortError = "";
+    private volatile long zonePortNotifyMs;
+    // ★ 2.54.1：耳机检测缓存 + 激活状态播放节流（未戴耳机时激活不播放域声音）。
+    private volatile boolean zoneHpChecked;
+    private volatile boolean zoneHpValue;
+    private volatile long zoneHpCheckedMs;
+    private volatile long zoneHpSyncMs;
+    private volatile int zoneState;
+    private volatile boolean zoneMic;
+    private volatile boolean zoneServer;
+    private volatile String zoneMaster = "";
+    private boolean zoneSavedListen;
+    private boolean zoneSavedBroadcast;
+    private boolean zoneSavedSourceEnabled = true;
+    private int zoneSavedSourceKind;
+    /** ★ 2026-12-20：手机加入私域时优先请这台电脑连本机蓝牙；连不上由 WiFi 兜底。 */
+    private volatile String zoneBtHost = "";
+    /** ★ 2.56：采集启动失败后的重试节流（避免界面 150ms tick 反复新建 AudioSend）。 */
+    private volatile long lastSenderStartAttemptMs;
+    /** ★ 2.56：第 2 档静音是否由本进程拉起（避免多线程反复 restore 刷日志/动音量）。 */
+    private volatile boolean silentVolumeOn;
+
+    /** 私域请求（邀请 / 申请）条目：请求号 + 对端 + 名称 + 地址 + 时间。 */
+    public static final class ZoneReq {
+        public final long req;
+        public final String peer;
+        public final String name;
+        public final String host;
+        public final long atMs;
+        /** ★ 2.54：邀请里带的私域专用端口（同意后直接切换）。 */
+        public volatile int port;
+        public volatile long lastSentMs;
+        /** ★ 2.75：服务端白名单明确包含本机（邀请里 wl=1）。 */
+        public volatile boolean wl;
+        /** ★ 2.75：互为白名单（服务端白名单含本机 + 本机可信名单含服务端）→ 自动接受邀请。 */
+        public volatile boolean mutual;
+        public ZoneReq(long req, String peer, String name, String host, long atMs) {
+            this.req = req;
+            this.peer = peer == null ? "" : peer;
+            this.name = name == null ? "" : name;
+            this.host = host == null ? "" : host;
+            this.atMs = atMs;
+            this.lastSentMs = atMs;
+        }
+    }
+
+    /** ★ 2.94：电脑发到手机、等待本机用户确认的一条自动化分享。 */
+    public static final class SharedAutomation {
+        public final String shareId;
+        public final String fromId;
+        public final String fromName;
+        public final String host;
+        public final int fromPort;
+        public final String summary;
+        public final boolean hasConflict;
+        public final boolean updatesExisting;
+        public final String conflictNames;
+        final List<Automation.Rule> rules;
+
+        SharedAutomation(String shareId, String fromId, String fromName, String host,
+                         int fromPort, List<Automation.Rule> rules,
+                         String summary, boolean hasConflict, boolean updatesExisting,
+                         String conflictNames) {
+            this.shareId = shareId == null ? "" : shareId;
+            this.fromId = fromId == null ? "" : fromId;
+            this.fromName = fromName == null ? "" : fromName;
+            this.host = host == null ? "" : host;
+            this.fromPort = fromPort;
+            this.rules = rules == null ? new ArrayList<Automation.Rule>() : rules;
+            this.summary = summary == null ? "" : summary;
+            this.hasConflict = hasConflict;
+            this.updatesExisting = updatesExisting;
+            this.conflictNames = conflictNames == null ? "" : conflictNames;
+        }
+    }
+
+    /** ★ 2.94：一次分享的处理结果（用于回执与重发去重）。 */
+    private static final class SharedAutomationResult {
+        final boolean ok;
+        final String status;
+        final String message;
+        final String ruleId;
+        final String ruleName;
+        final int count;
+
+        SharedAutomationResult(boolean ok, String status, String message,
+                               String ruleId, String ruleName, int count) {
+            this.ok = ok;
+            this.status = status == null ? "" : status;
+            this.message = message == null ? "" : message;
+            this.ruleId = ruleId == null ? "" : ruleId;
+            this.ruleName = ruleName == null ? "" : ruleName;
+            this.count = count;
+        }
+    }
+
+    /** ★ 2.94：自动化导入上限（超过时明确拒绝，不再静默删最旧规则）。 */
+    private static final int AUTOMATION_RULES_MAX = 32;
+    private static final String PREF_AUTOMATION_TRUSTED = "automation_trusted_pcs";
+    private final List<SharedAutomation> pendingAutomationShares = new ArrayList<SharedAutomation>();
+    private final Map<String, SharedAutomationResult> automationShareResults =
+            new LinkedHashMap<String, SharedAutomationResult>();
+    /** 被用户勾选“信任这台电脑”的电脑 node_id -> 名称（持久化到 SharedPreferences）。 */
+    private final Map<String, String> automationTrustedPcs = new LinkedHashMap<String, String>();
+    // 以下临时状态统一用 lock 保护（UI 只读 getter 拷贝）。
+    private final Map<Long, ZoneReq> zoneInvites = new LinkedHashMap<Long, ZoneReq>();      // 本机收到的邀请
+    private final Map<Long, ZoneReq> zoneOutInvites = new LinkedHashMap<Long, ZoneReq>();   // 服务端发出的邀请
+    private final Map<Long, ZoneReq> zoneApplies = new LinkedHashMap<Long, ZoneReq>();      // 服务端收到的申请
+    private volatile ZoneReq zoneOutApply;                                                  // 本机发出的申请
+    private volatile String zoneApplyError = "";
+    private final Map<String, Long> zoneKickUntil = new LinkedHashMap<String, Long>();
+    private final Map<String, Long> zoneKickSentMs = new LinkedHashMap<String, Long>();
+    private final Map<String, Long> zoneKickHideUntil = new LinkedHashMap<String, Long>();
+    private volatile long zoneMasterMissingSince;
+    private volatile long zoneMasterNotServerSince;
+    private volatile long zoneReqSeq;
+    private volatile long zoneTickAtMs;
+    // ★ 双向白名单（持久化到 SharedPreferences）：服务端设备白名单 + 本机可信私域白名单。
+    private final Set<String> zoneWhitelist = new LinkedHashSet<String>();
+    private final Set<String> zoneTrusted = new LinkedHashSet<String>();
+    private static final String PREF_ZONE_WHITELIST = "zone_whitelist";
+    private static final String PREF_ZONE_TRUSTED = "zone_trusted";
+    private static final String PREF_ZONE_PORT_PREF = "zone_port_pref";
+    private static final String PREF_ZONE_LOCAL_GAIN = "zone_local_gain";
+    /** ★ 2.54.3：域音量同步 —— 刚发给对端的新值先在本机生效，等对端信标 zone_vol 确认（8s 过期）。 */
+    private final Map<String, Float> zonePeerVolPending = new LinkedHashMap<String, Float>();
+    private final Map<String, Long> zonePeerVolPendingUntil = new LinkedHashMap<String, Long>();
+    /** 最近一次真正下发给 channelReceiver 的「对端域音量」缓存（host -> gain），避免每轮重复设置。 */
+    private final Map<String, Float> zonePeerGainApplied = new LinkedHashMap<String, Float>();
+    private volatile long zonePeerGainSyncMs;
     /** 上一次同步给发送端的目标签名：没变就不重复设置（界面 tick 每 150ms 调一次）。 */
     private volatile String lastTargetSig = "";
 
@@ -275,6 +437,8 @@ public final class Engine {
     private volatile boolean started;
     private volatile boolean sawPeer;      // 这次运行里至少见过一台设备（用于判断"目标是真的走了"）
     private volatile float volume = 1f;
+    /** ★ 2.54.18 / 2.54.20：前台音量键控制的送出音量（0..1）；只在「不出声的送声状态」生效。 */
+    private volatile float sendKeyVolume = 1f;
     private volatile int audioPort = Proto.DEFAULT_AUDIO_PORT;
     /** ★ 2.42.2（第 2 条）：广播端口，和点对点 audioPort 必须分开。 */
     private volatile int broadcastPort = Proto.DEFAULT_BROADCAST_PORT;
@@ -333,6 +497,14 @@ public final class Engine {
     /** 统计包的固定 ssrc：不是音频流，只为了在对端日志里能认出是同一个人发的。 */
     private final int statsSsrc = ((int) System.nanoTime()) | 1;
 
+    // ★ 2.72：手机端自动化（规则存 SharedPreferences，由启动 / WiFi 连接或断开触发）。
+    private volatile boolean startupAutomationScheduled;
+    /** ★ 2.94：WiFi 环境自动化状态机 + 当前 WiFi/权限诊断文案（界面明确展示，读不到 SSID 不再静默）。 */
+    private final WifiAutomationTracker wifiAutomation = new WifiAutomationTracker();
+    private volatile String wifiAutomationDiag = "";
+    private volatile String lastAutomationText = "";
+    private volatile long lastAutomationAtMs = 0L;
+
     private Engine(Context ctx) {
         this.app = ctx;
         // ★ 第 2 档崩溃兜底：上次进程被杀时如果停在"手机静音"，这里先还原再继续。
@@ -341,6 +513,8 @@ public final class Engine {
         loadSmartHosts();   // 从本地把「智连」名单读回来（默认空 = 一台都不自动听）
         loadSendMode();     // ★ 2026-11-04（Q3）：上次选的送声音档位（默认第 1 档）
         loadSilentVolPolicy();   // ★ 2026-11-08：静音档乘数策略（默认 internal_only）
+        loadZonePrefs();    // ★ 2026-12-20：私域双向白名单（服务端设备名单 + 本机可信私域）
+        loadAutomationTrustedPcs();   // ★ 2.94：自动化直传「信任这台电脑自动接收」名单
     }
 
     // ────────────────────────────── 生命周期 ──────────────────────────────
@@ -408,6 +582,8 @@ public final class Engine {
                             @Override
                             public void run() {
                                 applyFollowedQuality();
+                                // ★ 2.52.18：电脑主题也一起跟随（手机不自己选主题）。
+                                applyFollowedTheme();
                             }
                         });
                     }
@@ -421,6 +597,21 @@ public final class Engine {
                             return;
                         }
                         try {
+                            JSONObject root = new JSONObject(json);
+                            String ctlType = root.optString("t", "").trim().toLowerCase(Locale.US);
+                            // ★ 2.54.17（用户第 7 条）：电脑端「发到手机」把自动化 JSON 推过来；
+                            //   手机端只读保存，不允许在手机上编辑。
+                            if ("automation_share".equals(ctlType)) {
+                                handleAutomationShare(host, root);
+                                return;
+                            }
+                            // ★ 2026-12-20：私域控制消息（邀请/申请/角色/移出/退出）走同一层。
+                            if (json.indexOf("zone_") >= 0) {
+                                if (ctlType.startsWith("zone_")) {
+                                    handleZoneControl(host, root);
+                                    return;
+                                }
+                            }
                             onPeerStats(host, json.getBytes(StandardCharsets.UTF_8));
                         } catch (Throwable t) {
                             Log.w(TAG, "发现层的控制消息处理失败（已忽略这一条）", t);
@@ -429,19 +620,47 @@ public final class Engine {
                 });
                 d.start();
                 discovery = d;
+                // ★ 2.54：把当前域状态同步进信标（启动时默认域关闭=完全隐身）。
+                try {
+                    d.setZoneEx(zoneOn, zoneMode(), zoneState, zoneMic, zoneServer, zoneMaster);
+                } catch (Throwable ignored) {
+                }
                 // 端口真被占时 Discovery 会换一个，接收端必须跟着它走，否则信标里公布的端口没人听。
                 audioPort = d.audioPort() > 0 ? d.audioPort() : Proto.DEFAULT_AUDIO_PORT;
                 // ★ 2.46.13：如果启动时已经有电脑在线（手动 IP 兜底/快速重连），先跟一次。
                 applyFollowedQuality();
+                applyFollowedTheme();
             } catch (Throwable t) {
                 // Wi-Fi 没开、组播锁拿不到等等：记下来但不让界面挂掉。
                 Log.w(TAG, "启动自主发现失败", t);
+            }
+            // ★ 2026-12-19：自动更新管理器（只读 APK 分发 + 从高版本手机/电脑拉包校验，安装仍需用户确认）。
+            try {
+                Updater u = new Updater(app, this);
+                u.start();
+                updater = u;
+            } catch (Throwable t) {
+                Log.w(TAG, "启动自动更新服务失败", t);
             }
             // 对端统计的发送线程：和发现一起起来，它自己会在"没有任何关系"时静默空转。
             synchronized (peerLock) {
                 peerStats.clear();
             }
             ensureStatsThread();
+            // ★ 2.72：手机也支持自动化 —— 软件启动 3 秒后执行「启动时」规则（等发现/网络稍稳）。
+            if (!startupAutomationScheduled) {
+                startupAutomationScheduled = true;
+                mainHandler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            runAutomationRules(Automation.TRIGGER_STARTUP, "");
+                        } catch (Throwable t) {
+                            Log.w(TAG, "启动自动化执行失败（已忽略）", t);
+                        }
+                    }
+                }, 3000L);
+            }
         }
     }
 
@@ -451,6 +670,7 @@ public final class Engine {
         AudioRecv broadcastReceiver;
         AudioSend activeSender;
         Discovery activeDiscovery;
+        Updater activeUpdater;
         synchronized (lock) {
             started = false;
             listenIds.clear();
@@ -460,6 +680,30 @@ public final class Engine {
             sendIds.clear();
             channelListen = false;      // 「停止」= 一切都停，重启后不要留着一个用户看不见的开关
             broadcastOn = false;
+            zoneOn = false;
+            zoneState = 0;
+            zoneMic = false;
+            zoneServer = false;
+            zoneMaster = "";
+            zonePort = 0;
+            zonePortError = "";
+            zonePortNotifyMs = 0;
+            zoneInvites.clear();
+            zoneOutInvites.clear();
+            zoneApplies.clear();
+            zoneOutApply = null;
+            zoneApplyError = "";
+            zoneKickUntil.clear();
+            zoneKickSentMs.clear();
+            zoneKickHideUntil.clear();
+            zoneBtHost = "";
+            Discovery zd = discovery;
+            if (zd != null) {
+                try {
+                    zd.setZoneEx(false, "", 0, false, false, "");
+                } catch (Throwable ignored) {
+                }
+            }
             // ★ 第 2 档：服务销毁/退出 App 时一定要把媒体音量还回去（不能把用户手机留在哑的状态）。
             sendingActive = false;      // 先摘掉"真的在送"这个条件，否则 sync 会以为还在送、又压回去
             syncSilentVolume();
@@ -474,13 +718,25 @@ public final class Engine {
             activeSender = sender;
             sender = null;
             statsCache = null;
+            startupAutomationScheduled = false;
+            wifiAutomation.reset();
+            wifiAutomationDiag = "";
             stopStatsThread();
             synchronized (peerLock) {
                 peerStats.clear();
             }
+            activeUpdater = updater;
+            updater = null;
             activeDiscovery = discovery;
             discovery = null;
             cache = Collections.emptyList();
+        }
+        if (activeUpdater != null) {
+            try {
+                activeUpdater.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "停止自动更新服务失败", t);
+            }
         }
         if (p2pReceiver != null) {
             try {
@@ -517,6 +773,30 @@ public final class Engine {
 
     public boolean isStarted() {
         return started;
+    }
+
+    // ────────────────────────────── ★ 2026-12-19：多设备自动更新 ──────────────────────────────
+
+    /** 当前更新管理器（引擎没启动时为 null）。 */
+    public Updater updater() {
+        return updater;
+    }
+
+    /** 更新状态快照；引擎没启动时返回 null（界面自行回退到 BuildConfig.VERSION_NAME）。 */
+    public Updater.Status updateStatus() {
+        Updater u = updater;
+        return u != null ? u.status() : null;
+    }
+
+    /**
+     * Updater 的只读 APK 服务端口变化时写进发现信标。
+     * 刻意不拿 {@link #lock}：Updater 线程启动时引擎可能正在持有 lock，互等会卡住启动。
+     */
+    void applyUpdatePort(int port) {
+        Discovery d = discovery;
+        if (d != null) {
+            d.setUpdatePort(port);
+        }
     }
 
     // ────────────────────────────── 设备（自主发现） ──────────────────────────────
@@ -610,6 +890,13 @@ public final class Engine {
         if (p == null) {
             return;
         }
+        if (localPublicZone()) {
+            return;      // ★ 2.72：公域屏蔽点对点；私域允许
+        }
+        if (on && isPublicZonePeer(p)) {
+            Log.i(TAG, "对方在域中，拒绝点对点收听：" + p.label());
+            return;
+        }
         String id = idOf(p);
         synchronized (lock) {
             if (on) {
@@ -652,6 +939,9 @@ public final class Engine {
 
     public void setChannelListen(boolean on) {
         synchronized (lock) {
+            if (zoneState > 0) {
+                return;  // 私域开启时广播接收由私域接管
+            }
             if (channelListen == on) {
                 return;
             }
@@ -705,6 +995,13 @@ public final class Engine {
         if (p == null) {
             return;
         }
+        if (localPublicZone()) {
+            return;      // ★ 2.72：公域屏蔽点对点；私域允许
+        }
+        if (on && isPublicZonePeer(p)) {
+            Log.i(TAG, "对方在域中，拒绝点对点送声：" + p.label());
+            return;
+        }
         String id = idOf(p);
         synchronized (lock) {
             if (on) {
@@ -719,11 +1016,2449 @@ public final class Engine {
                 // 送声停了、又没有别的收听目标：接收器只是刚才为了收对端统计才开着的，
                 // 一起收掉（否则它会一直占着 UDP 端口和一个 WifiLock）。
                 // ★ 但「听广播」开着就不能收 —— 那正是它存在的理由。
-                // ★ 2026-11-01：用户主动停掉最后一台「送声音」＝不再需要投屏，
-                //   立刻释放授权，系统那条「屏幕共享中」随之消失。
-                releaseProjectionIfIdle();
+                // ★ 2.61：不再在停送/空闲时释放 MediaProjection —— 用户明确要求
+                //   「手机软件只弹一次，而不是每次使用音频都弹出」。授权在 App 存活期间保留，
+                //   下次切换音源/进入私域直接复用；只有系统收回或整个 App 停止时才释放。
                 stopReceiverIfIdle();
             }
+        }
+    }
+
+    // ────────────────── ★ 2026-12-20「私域」：多设备单个耳机（同时收听 + 发声） ──────────────────
+
+    public boolean zoneOn() {
+        synchronized (lock) {
+            return zoneOn;
+        }
+    }
+
+    /** 域模式："" 关闭 / "public" 公域 / "private" 私域（调用方须持 lock）。 */
+    private String zoneModeLocked() {
+        if (!zoneOn || zoneState <= 0) {
+            return "";
+        }
+        if (zoneServer || (zoneMaster != null && !zoneMaster.isEmpty())) {
+            return "private";
+        }
+        return "public";
+    }
+
+    public String zoneMode() {
+        synchronized (lock) {
+            return zoneModeLocked();
+        }
+    }
+
+    public int zoneState() {
+        return zoneState;
+    }
+
+    /**
+     * ★ 2.54.20 / 2.54.22：只要本机「有可听的外放播放」，本机声音采集就必须走系统投屏授权
+     * （AudioPlaybackCapture），不能走无线调试 REMOTE_SUBMIX：
+     * · 域内「出声」(state=2)：REMOTE_SUBMIX 会把媒体改道到 remote_submix，系统音量键只调
+     *   virtual 设备索引，真实扬声器/耳机音量调不动（K90 出声很轻、按音量键没用、关不掉）；
+     * · 域外点对点/广播的「外放档」(sendMode=1)：REMOTE_SUBMIX 改道后手机本来没声，要靠
+     *   AudioSend 的监听音轨把采到的 PCM 再播回扬声器；K90 上这条监听回路会拖慢采音线程或
+     *   被回采，导致电脑端声音卡顿、音质断崖下降。投屏采集下手机媒体直接正常外放，不再有
+     *   监听回路；静音档(sendMode=2)仍走 Elevated 免弹窗采音。
+     */
+    public boolean needsProjectionForPlayback() {
+        synchronized (lock) {
+            if (zoneOn && zoneState > 0) {
+                return zoneState == 2;
+            }
+            return (broadcastOn || !sendIds.isEmpty()) && effectiveSendMode() == 1;
+        }
+    }
+
+    /**
+     * ★ 2.54.22：用户即将开始的送声（点对点/广播）会不会进入「外放档」（手机同时外放）。
+     * 界面在点送声/广播前据此决定要不要先弹投屏授权确认；还没选目标时按 sendModePref 预判
+     * （0 未送声 / 1 外放档 下次都会按外放档开始，只有明确选过静音档 2 才免弹窗）。
+     */
+    public boolean sendWouldPlayOutLoud() {
+        synchronized (lock) {
+            if (zoneOn && zoneState > 0) {
+                return zoneState == 2;
+            }
+            if (broadcastOn || !sendIds.isEmpty()) {
+                return effectiveSendMode() == 1;
+            }
+            return sendModePref != 2;
+        }
+    }
+
+    /** 当前状态下是否允许用 Elevated（无线调试助手）采音：有声外放播放时禁用。 */
+    private boolean canUseElevatedForCapture() {
+        if (needsProjectionForPlayback()) {
+            return false;
+        }
+        return ElevatedAdb.canUseElevatedForRoute(app);
+    }
+
+    public boolean zoneMic() {
+        return zoneMic;
+    }
+
+    public boolean zoneServer() {
+        synchronized (lock) {
+            return zoneServer;
+        }
+    }
+
+    public String zoneMaster() {
+        String m = zoneMaster;
+        return m == null ? "" : m;
+    }
+
+    public int zonePort() {
+        return zonePort;
+    }
+
+    public int zonePortPref() {
+        return zonePortPref;
+    }
+
+    public String zonePortError() {
+        return zonePortError == null ? "" : zonePortError;
+    }
+
+    /** ★ 2.54.1：域卡片「本机音量」0~2（只作用于域收听这一路，不影响系统媒体音量）。 */
+    public float zoneLocalGain() {
+        return zoneLocalGain;
+    }
+
+    /**
+     * ★ 2.54.18 / 2.54.20：当前音量键是否应控制「送出音量」而不是系统媒体音量。
+     *
+     * <p>用户 2.54.20 明确语义：
+     * · 域内「不出声的送声设备」（激活/state=1，音源开着）：音量键调「域内其它设备听到我」
+     *   的大小（送出增益），本机不播放域声音；
+     * · 域内「出声设备」（state=2）：音量键必须回到系统媒体音量 —— 出声时本机在放域声音，
+     *   用户要能把本机声音调大/调小/关掉，不能让外放声音关不掉（也不再让本机播放音量被
+     *   进入域前的旧倍率锁死）；
+     * · 点对点/广播：只有纯送声（本机没在播放收到的声音）才由按键调送出；本机正在出声播放
+     *   收到的内容时同样交还给系统音量键。
+     */
+    public boolean volumeKeysControlSend() {
+        synchronized (lock) {
+            if (!started) {
+                return false;
+            }
+            if (zoneOn && zoneState > 0) {
+                if (zoneState == 2) {
+                    return false;       // 出声：按键调系统音量（本机播放可调可关）
+                }
+                return sourceEnabled;   // 激活：不出声，只调送出音量
+            }
+            // 注意不能用 receiver != null 判断"正在播放"：只要在送声，点对点接收器就会
+            // 为收对端统计回话而常驻（ensureReceiver），但它并不出声。
+            if (channelListen || !listenIds.isEmpty()) {
+                return false;           // 真的在收听（听广播/点对点收听）：按键调系统音量
+            }
+            // ★ 2.54.22：域外「外放档」(1) 手机在正常外放自己的声音，音量键交还系统媒体音量
+            //   （本机可调可关，送出的电平也按外放档乘同一个系统音量）；只有「静音档」(2)
+            //   本机不出声时才拦截为送出增益。
+            if (effectiveSendMode() != 2) {
+                return false;
+            }
+            AudioSend s = sender;
+            return s != null && s.isRunning() && (broadcastOn || !sendIds.isEmpty());
+        }
+    }
+
+    /** 当前音量键控制的送出音量（0..1，默认 1.0）。 */
+    public float sendKeyVolume() {
+        return sendKeyVolume;
+    }
+
+    /** ★ 2.54.18：音量键调一格送声增益（上下 10%）。返回新的百分比 0..100。 */
+    public int adjustSendKeyVolume(int direction) {
+        synchronized (lock) {
+            float v = sendKeyVolume + (direction >= 0 ? 0.1f : -0.1f);
+            v = Math.max(0f, Math.min(1f, Math.round(v * 10f) / 10f));
+            if (Math.abs(v - sendKeyVolume) < 0.001f) {
+                return Math.round(sendKeyVolume * 100f);
+            }
+            sendKeyVolume = v;
+            AudioSend s = sender;
+            if (s != null) {
+                try {
+                    s.setSendKeyVolume(v);
+                } catch (Throwable ignored) {
+                }
+            }
+            Log.i(TAG, "音量键 → 送出音量 " + Math.round(v * 100f) + "%（不改系统媒体音量）");
+            return Math.round(v * 100f);
+        }
+    }
+
+    /** ★ 2.54.1：调节域卡片「本机音量」；立刻生效、持久化，并随信标同步给域内所有设备。 */
+    public void setZoneLocalGain(float g) {
+        synchronized (lock) {
+            applyZoneLocalGainLocked(g);
+        }
+    }
+
+    private void applyZoneLocalGainLocked(float g) {
+        float v = Float.isNaN(g) ? 1f : Math.max(0f, Math.min(2f, g));
+        boolean changed = Math.abs(v - zoneLocalGain) > 0.001f;
+        zoneLocalGain = v;
+        AudioRecv r = channelReceiver;
+        if (r != null) {
+            try {
+                r.setLocalGain(v);
+            } catch (Throwable t) {
+                Log.w(TAG, "设置域本机音量失败", t);
+            }
+        }
+        if (changed) {
+            if (app != null) {
+                try {
+                    app.getSharedPreferences("audiomixing", Context.MODE_PRIVATE).edit()
+                            .putFloat(PREF_ZONE_LOCAL_GAIN, v).apply();
+                } catch (Throwable ignored) {
+                }
+            }
+            syncZoneBeaconLocked();
+        }
+    }
+
+    /** ★ 2.54.3：某台对端当前的域音量（同步值：优先待确认的新值，否则对端信标 zone_vol）。 */
+    public float zonePeerVolume(Discovery.Peer p) {
+        if (p == null) {
+            return 1f;
+        }
+        synchronized (lock) {
+            long now = SystemClock.elapsedRealtime();
+            String key = p.nodeId == null ? "" : p.nodeId;
+            Float pend = zonePeerVolPending.get(key);
+            if (pend != null) {
+                Long until = zonePeerVolPendingUntil.get(key);
+                if (until == null || now > until) {
+                    zonePeerVolPending.remove(key);
+                    zonePeerVolPendingUntil.remove(key);
+                } else if (Math.abs(p.zoneVol - pend) < 0.01f) {
+                    zonePeerVolPending.remove(key);
+                    zonePeerVolPendingUntil.remove(key);
+                    return pend;
+                } else {
+                    return pend;
+                }
+            }
+            float v = Float.isNaN(p.zoneVol) ? 1f : p.zoneVol;
+            return Math.max(0f, Math.min(2f, v));
+        }
+    }
+
+    /** ★ 2.54.3：调节某台对端的域音量 → 发控制消息让它本机改（全域网内同步到同一值）。 */
+    public String zoneSetPeerVolume(Discovery.Peer p, float g) {
+        if (p == null) {
+            return "找不到设备";
+        }
+        synchronized (lock) {
+            if (!zoneOn || zoneState <= 0) {
+                return "本机还没有打开域";
+            }
+            if (!p.zoneOn || p.zoneState <= 0 || !zonePeerAllowed(p)) {
+                return "「" + p.label() + "」不在当前域中";
+            }
+            float v = Float.isNaN(g) ? 1f : Math.max(0f, Math.min(2f, g));
+            String key = p.nodeId == null ? "" : p.nodeId;
+            zonePeerVolPending.put(key, v);
+            zonePeerVolPendingUntil.put(key, SystemClock.elapsedRealtime() + 8000L);
+            // 立即按新值缩放这一路（等对端信标 zone_vol 确认）
+            AudioRecv r = channelReceiver;
+            if (r != null && p.host != null && !p.host.isEmpty()) {
+                try {
+                    r.setZoneHostGain(p.host, v);
+                    zonePeerGainApplied.put(p.host, v);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                JSONObject o = new JSONObject();
+                o.put("t", "zone_vol");
+                o.put("req", nextZoneReqLocked());
+                o.put("vol", Math.round(v * 1000f) / 1000.0);
+                sendZoneCtl(o, p.nodeId, p.host);
+            } catch (Throwable ignored) {
+            }
+            Log.i(TAG, "域：已请「" + p.label() + "」把音量调到 " + Math.round(v * 100) + "%");
+            return "";
+        }
+    }
+
+    /** ★ 2.54.3：每 500ms 把对端域音量落到 domain 接收器（按 host）；新流/重建后也自动补上。 */
+    private void syncZonePeerGainsLocked() {
+        AudioRecv r = channelReceiver;
+        if (r == null || !zoneOn || zoneState <= 0) {
+            return;
+        }
+        List<Discovery.Peer> list = peers();
+        Map<String, Boolean> seen = new LinkedHashMap<String, Boolean>();
+        for (Discovery.Peer p : list) {
+            if (p == null || p.host == null || p.host.isEmpty()) {
+                continue;
+            }
+            if (!p.zoneOn || p.zoneState <= 0 || !zonePeerAllowed(p)) {
+                continue;
+            }
+            seen.put(p.host, Boolean.TRUE);
+            float v = zonePeerVolume(p);
+            Float last = zonePeerGainApplied.get(p.host);
+            if (last == null || Math.abs(last - v) > 0.001f) {
+                try {
+                    r.setZoneHostGain(p.host, v);
+                } catch (Throwable ignored) {
+                }
+                zonePeerGainApplied.put(p.host, v);
+            }
+        }
+        for (java.util.Iterator<Map.Entry<String, Float>> it = zonePeerGainApplied.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<String, Float> e = it.next();
+            if (!seen.containsKey(e.getKey())) {
+                try {
+                    r.setZoneHostGain(e.getKey(), 1f);
+                } catch (Throwable ignored) {
+                }
+                it.remove();
+            }
+        }
+    }
+
+    /** ★ 2.54.1：当前是否连着耳机（有线耳机/耳麦/蓝牙 A2DP·SCO/USB 耳机等）。
+     *  「激活（戴耳机）」状态只有检测到耳机才播放域声音；否则需点「出声」才用扬声器外放。 */
+    public boolean zoneHeadphonesConnected() {
+        long now = SystemClock.elapsedRealtime();
+        if (zoneHpChecked && now - zoneHpCheckedMs < 1000L) {
+            return zoneHpValue;
+        }
+        boolean hp = false;
+        try {
+            AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                for (android.media.AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                    int t = d.getType();
+                    if (t == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET
+                            || t == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                            || t == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                            || t == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || t == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+                            || t == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                        hp = true;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        zoneHpChecked = true;
+        zoneHpCheckedMs = now;
+        zoneHpValue = hp;
+        return hp;
+    }
+
+    /** ★ 2.54.2：域内是否应在本机播放 —— 只有点过「出声」(state=2) 才播放；激活（没点出声）不播放。 */
+    private boolean zoneShouldPlayLocked() {
+        return zoneOn && zoneState == 2;
+    }
+
+    /** ★ 2.54.2：只有点过「出声」(state=2) 才播放域声音；激活（没点出声）本机不播放（仍可发送）。 */
+    public boolean zoneListenPaused() {
+        synchronized (lock) {
+            return zoneOn && zoneState > 0 && !zoneShouldPlayLocked();
+        }
+    }
+
+    /** 本机是否打开了域（公域或私域）。关闭 = 对局域网完全隐身。 */
+    public boolean zoneInDomain() {
+        synchronized (lock) {
+            return zoneOn && zoneState > 0;
+        }
+    }
+
+    /** 私域成员（非服务端）；公域成员不算 joined。 */
+    public boolean zoneJoined() {
+        synchronized (lock) {
+            return zoneOn && !zoneServer && zoneMaster != null && !zoneMaster.isEmpty() && zoneState > 0;
+        }
+    }
+
+    public String zoneMasterName() {
+        synchronized (lock) {
+            if (zoneServer) {
+                return localName();
+            }
+            String m = zoneMaster;
+            if (m == null || m.isEmpty()) {
+                return "";
+            }
+            Discovery.Peer p = peerByNode(m);
+            return p != null ? p.label() : m;
+        }
+    }
+
+    private void syncZoneBeaconLocked() {
+        Discovery d = discovery;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.setZoneEx(zoneOn, zoneModeLocked(), zoneState, zoneMic, zoneServer, zoneMaster);
+            d.setZoneVol(zoneLocalGain);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void clearZoneBtLocked() {
+        if (!zoneBtHost.isEmpty()) {
+            btWantPorts.remove(zoneBtHost);
+            zoneBtHost = "";
+        }
+    }
+
+    /** 进入域全双工（调用方须持 lock）：真正关闭点对点/广播旧状态，打开域通道。 */
+    private void enterZoneLocked(int st, boolean mic) {
+        // ★ 2.60 用户要求：「私域不是默认开启是默认关闭。私域开启后点对点和广播都是关闭。
+        //   只要设备进入私域点对点和广播都会被关闭。」——进入域时清掉点对点目标并让
+        //   广播开关保持关闭，退出后也不自动恢复（要再用需用户手动重新打开）。
+        sendIds.clear();
+        listenIds.clear();
+        listenHosts.clear();
+        listenPorts.clear();
+        autoListenHosts.clear();
+        zoneSavedListen = false;
+        zoneSavedBroadcast = false;
+        zoneSavedSourceEnabled = sourceEnabled;
+        zoneSavedSourceKind = sourceKind;
+        zoneState = st;
+        zoneMic = mic;
+        // ★ 2.54.20：进入出声时清掉「音量键送出增益」残留（出声状态的音量由系统媒体音量
+        //   控制，避免之前在激活里压低过的送出增益让出声时对端/本机莫名其妙变小）。
+        if (st == 2) {
+            sendKeyVolume = 1f;
+        }
+        sourceEnabled = true;
+        sourceKind = zoneWantSource(st, mic);
+        sourceStopReason = "";
+        // ★ 2.54.18：先置域发送标记再同步送声档位。旧顺序下 effectiveSendMode() 看到
+        //   sendIds 空且 broadcastOn=false 会返回 0，AudioSend 又把 0 当外放档 1 →
+        //   「激活」时采音监听轨被误开，手机还会外放（realme 现场）。同时在域内清掉
+        //   历史点对点接收器（进域即禁点对点，不能让旧流继续出声）。
+        channelListen = true;
+        broadcastOn = true;
+        stopReceiver();
+        AudioSend s = sender;
+        if (s != null) {
+            try {
+                s.setProjection(projection);
+                s.setSourceKind(sourceKind);
+                s.setSendMode(effectiveSendMode()); // ★ 域内激活=静音源档(2) / 出声=外放档(1)
+                s.setSendKeyVolume(st == 2 ? 1f : sendKeyVolume);
+                s.setPreferProjection(st == 2);     // ★ 2.54.20：出声不用 REMOTE_SUBMIX
+            } catch (Throwable ignored) {
+            }
+        }
+        zonePeerGainApplied.clear();
+        stopChannelReceiver();
+        ensureChannelReceiver();
+        syncSenderTargets();
+        // ★ 2.54.2：域内停用旧的「送声中 · 手机静音」档 —— 否则整个 STREAM_MUSIC 被静音，
+        //   连「出声」的域播放也会一起没声（现场：K90 旧静音档残留，手机显示出声却没声音）。
+        syncSilentVolume();
+        lastSendError = "";
+        syncZoneBeaconLocked();
+    }
+
+    /** 退出域（完全关闭）：点对点/广播保持关闭；恢复音源设置（调用方须持 lock）。 */
+    private void exitZoneLocked() {
+        clearZoneBtLocked();
+        zoneMasterMissingSince = 0;
+        zoneMasterNotServerSince = 0;
+        zoneOn = false;
+        zoneState = 0;
+        zoneMic = false;
+        zoneServer = false;
+        zoneMaster = "";
+        zonePort = 0;
+        zonePortError = "";
+        zonePortNotifyMs = 0;
+        channelListen = false;
+        broadcastOn = false;
+        sourceEnabled = zoneSavedSourceEnabled;
+        sourceKind = zoneSavedSourceKind;
+        sendKeyVolume = 1f;
+        zonePeerGainApplied.clear();
+        stopChannelReceiver();
+        AudioSend s = sender;
+        if (s != null) {
+            try {
+                s.setSourceKind(sourceKind);
+                s.setSendMode(sendModePref >= 2 ? 2 : 1);   // ★ 2.54.2：退出域恢复用户之前的送声档位
+                s.setSendKeyVolume(1f);
+                s.setPreferProjection(false);
+            } catch (Throwable ignored) {
+            }
+        }
+        syncSenderTargets();
+        syncZoneBeaconLocked();
+        // ★ 2.57：退出域不释放 MediaProjection —— 用户在 App 存活期间只授权一次。
+        syncSilentVolume();
+    }
+
+    /** ★ 2.54：退出私域 → 回到公域（域仍打开）：关掉专用端口、改回广播口接收、清私域状态。 */
+    private void backToPublicLocked() {
+        zoneServer = false;
+        zoneMaster = "";
+        zonePort = 0;
+        zonePortError = "";
+        zonePortNotifyMs = 0;
+        zoneInvites.clear();
+        zoneOutApply = null;
+        if (zoneOn) {
+            if (zoneState <= 0) {
+                zoneState = 1;
+                zoneMic = false;
+            }
+            stopChannelReceiver();
+            ensureChannelReceiver();
+            syncSenderTargets();
+        } else {
+            exitZoneLocked();
+            return;
+        }
+        syncZoneBeaconLocked();
+    }
+
+    private void changeZoneRoleLocked(int state, boolean mic) {
+        int st = state == 2 ? 2 : 1;
+        zoneState = st;
+        zoneMic = mic;
+        // ★ 2.54.20：进「出声」时清掉激活档期间调的送出增益（出声按键归系统音量）；
+        //   回到激活时从 100% 重新开始，避免旧增益让屏幕外的人听得忽大忽小。
+        if (st == 2) {
+            sendKeyVolume = 1f;
+        }
+        sourceKind = zoneWantSource(st, mic);
+        AudioSend s = sender;
+        if (s != null) {
+            try {
+                s.setSourceKind(sourceKind);
+                s.setSendMode(effectiveSendMode());
+                s.setSendKeyVolume(st == 2 ? 1f : sendKeyVolume);
+                s.setPreferProjection(st == 2);     // ★ 2.54.20：出声改投屏采音，切回激活恢复 Elevated
+            } catch (Throwable ignored) {
+            }
+        }
+        // ★ 2.54.18：域内点对点已禁用，角色切换时也清掉可能残留的点对点接收器。
+        stopReceiver();
+        stopChannelReceiver();
+        ensureChannelReceiver();
+        syncSenderTargets();
+        // ★ 2.54.3：角色切换立即同步静音（激活=静音源 / 出声=本机播放）。
+        syncSilentVolume();
+        syncZoneBeaconLocked();
+    }
+
+    private static int zoneWantSource(int st, boolean mic) {
+        if (st == 1 && mic) {
+            return AudioSend.SRC_MIC;
+        }
+        return AudioSend.playbackSupported() ? AudioSend.SRC_PLAYBACK : AudioSend.SRC_MIC;
+    }
+
+    /** ★ 2.54 域总开关：关 = 对局域网完全隐身（无法被加入任何域，也不会被标记）；开 = 进入公域。 */
+    public void setZoneOn(boolean on) {
+        synchronized (lock) {
+            if (on) {
+                if (zoneOn && zoneState > 0) {
+                    return;
+                }
+                zoneOn = true;
+                zoneServer = false;
+                zoneMaster = "";
+                zonePort = 0;
+                zonePortError = "";
+                zoneInvites.clear();
+                zoneOutInvites.clear();
+                zoneApplies.clear();
+                zoneOutApply = null;
+                zoneApplyError = "";
+                zoneMasterMissingSince = 0;
+                zoneMasterNotServerSince = 0;
+                if (zoneState <= 0) {
+                    zoneState = 1;
+                }
+                enterZoneLocked(zoneState == 2 ? 2 : 1, false);
+                Log.i(TAG, "域已打开：进入公域（所有打开域的设备自动互通）");
+                return;
+            }
+            if (!zoneOn && zoneState <= 0) {
+                return;
+            }
+            if (zoneServer) {
+                kickAllMembersLocked("服务端已关闭域");
+            } else if (zoneJoined()) {
+                sendZoneLeaveLocked(zoneMaster);
+            }
+            zoneInvites.clear();
+            zoneOutInvites.clear();
+            zoneApplies.clear();
+            zoneOutApply = null;
+            exitZoneLocked();
+            Log.i(TAG, "域已关闭：对局域网完全隐身（不能被加入任何域，也不会被标记）");
+        }
+    }
+
+    /** 兼容旧入口：state>0 打开域（进公域）并设置角色；state=0 关闭域。 */
+    public void setZoneState(int state, Boolean micOpt) {
+        synchronized (lock) {
+            int st = Math.max(0, Math.min(2, state));
+            boolean mic = micOpt == null ? zoneMic : micOpt.booleanValue();
+            if (st <= 0) {
+                if (zoneOn) {
+                    setZoneOn(false);
+                } else {
+                    zoneState = 0;
+                    zoneMic = false;
+                    syncZoneBeaconLocked();
+                }
+                return;
+            }
+            if (!zoneOn || zoneState <= 0) {
+                zoneOn = true;
+                zoneServer = false;
+                zoneMaster = "";
+                zonePort = 0;
+                enterZoneLocked(st, mic);
+            } else {
+                changeZoneRoleLocked(st, mic);
+            }
+        }
+    }
+
+    /** ★ 2.54：挑一个本机可用的私域端口（纯计算，不碰网络）：用户指定优先，否则随机高位端口。 */
+    private int pickZonePort(int pref) {
+        int[] reserved = {audioPort, broadcastPort, Proto.DEFAULT_AUDIO_PORT, Proto.DEFAULT_DISCOVERY_PORT};
+        if (pref > 0) {
+            if (pref < 1024 || pref > 65534) {
+                return -1;
+            }
+            for (int r : reserved) {
+                if (r == pref) {
+                    return -1;
+                }
+            }
+            return pref;
+        }
+        java.util.Random rnd = new java.util.Random();
+        for (int i = 0; i < 32; i++) {
+            int p = 49152 + rnd.nextInt(65534 - 49152 + 1);
+            boolean skip = false;
+            for (int r : reserved) {
+                if (r == p) {
+                    skip = true;
+                    break;
+                }
+            }
+            if (!skip) {
+                return p;
+            }
+        }
+        return -1;
+    }
+
+    /** 服务端把当前私域专用端口私下发给每个在线成员（调用方须持 lock）。 */
+    private void notifyZonePortLocked() {
+        if (!zoneServer || !"private".equals(zoneModeLocked()) || zonePort <= 0) {
+            return;
+        }
+        String me = localNodeId();
+        if (me.isEmpty()) {
+            return;
+        }
+        zonePortNotifyMs = SystemClock.elapsedRealtime();
+        for (Discovery.Peer p : peers()) {
+            if (p == null || !p.online() || !p.zoneOn) {
+                continue;
+            }
+            if (!me.equals(p.zoneMaster) || p.zoneState <= 0 || !"private".equals(zoneModeOfPeer(p))) {
+                continue;
+            }
+            try {
+                JSONObject o = new JSONObject();
+                o.put("t", "zone_port");
+                o.put("port", zonePort);
+                sendZoneCtl(o, p.nodeId, p.host);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 成员收到服务端协商的端口后切换收发端口（调用方须持 lock）。 */
+    private void applyPrivatePortLocked(int port) {
+        if (port < 1024 || port > 65534) {
+            return;
+        }
+        if (port == zonePort) {
+            return;
+        }
+        zonePort = port;
+        zonePortError = "";
+        if (zoneState > 0) {
+            stopChannelReceiver();
+            ensureChannelReceiver();
+        }
+        syncSenderTargets();
+        Log.i(TAG, "私域端口已切换为 " + port + "（由服务端协商）");
+    }
+
+    /** ★ 2.54 私域服务端开关：打开 = 主持私域并协商专用端口（随机/手动）；关闭 = 移出成员并回公域。 */
+    public void setZoneServer(boolean on) {
+        synchronized (lock) {
+            if (on) {
+                if (!zoneOn || zoneState <= 0) {
+                    zoneOn = true;
+                    if (zoneState <= 0) {
+                        zoneState = 1;
+                    }
+                }
+                if (!zoneMaster.isEmpty()) {
+                    sendZoneLeaveLocked(zoneMaster);
+                    clearZoneBtLocked();
+                }
+                if (zoneServer && zonePort > 0 && "private".equals(zoneModeLocked())) {
+                    return;
+                }
+                int pref = zonePortPref;
+                int chosen = pickZonePort(pref);
+                if (chosen <= 0) {
+                    zonePortError = pref > 0
+                            ? ("私域端口 " + pref + " 和点对点/广播/发现端口冲突，请换一个")
+                            : "没有找到可用的私域端口，请手动指定一个（1024-65534）";
+                    Log.w(TAG, zonePortError);
+                    return;
+                }
+                zoneServer = true;
+                zoneMaster = "";
+                zonePort = chosen;
+                zonePortError = "";
+                zoneInvites.clear();
+                zoneOutInvites.clear();
+                zoneApplies.clear();
+                zoneOutApply = null;
+                zoneApplyError = "";
+                zoneMasterMissingSince = 0;
+                zoneMasterNotServerSince = 0;
+                if (zoneState <= 0) {
+                    zoneState = 1;
+                }
+                enterZoneLocked(zoneState == 2 ? 2 : 1, zoneMic);
+                zonePortNotifyMs = 0;
+                notifyZonePortLocked();
+                Log.i(TAG, "私域服务端已开启：专用端口 " + zonePort + "（成员将自动切换）");
+            } else {
+                boolean was = zoneServer;
+                if (was) {
+                    kickAllMembersLocked("服务端已关闭私域");
+                    zoneOutInvites.clear();
+                    zoneApplies.clear();
+                }
+                if (!zoneMaster.isEmpty()) {
+                    sendZoneLeaveLocked(zoneMaster);
+                    clearZoneBtLocked();
+                }
+                zoneServer = false;
+                zoneMaster = "";
+                zoneInvites.clear();
+                zoneOutApply = null;
+                zoneApplyError = "";
+                zoneMasterMissingSince = 0;
+                zoneMasterNotServerSince = 0;
+                if (zoneOn) {
+                    backToPublicLocked();
+                    Log.i(TAG, was ? "私域服务端已关闭：回到公域" : "私域：回到公域");
+                } else {
+                    zonePort = 0;
+                    zonePortError = "";
+                    if (zoneState > 0) {
+                        exitZoneLocked();
+                    } else {
+                        syncZoneBeaconLocked();
+                    }
+                }
+            }
+        }
+    }
+
+    /** ★ 2.54：手动指定私域专用端口（仅私域服务端）。port=0 = 恢复随机并立即换新端口。 */
+    public String zoneSetPort(int port) {
+        synchronized (lock) {
+            if (!zoneServer || !"private".equals(zoneModeLocked())) {
+                return "只有正在主持私域的服务端才能设置私域端口";
+            }
+            if (port != 0 && (port < 1024 || port > 65534)) {
+                return "私域端口必须在 1024-65534 之间";
+            }
+            int chosen = pickZonePort(port);
+            if (chosen <= 0) {
+                return "私域端口 " + port + " 和点对点/广播/发现端口冲突，请换一个";
+            }
+            zonePortPref = port > 0 ? port : 0;
+            saveZonePrefs();
+            if (chosen == zonePort) {
+                return "";
+            }
+            zonePort = chosen;
+            zonePortError = "";
+            stopChannelReceiver();
+            ensureChannelReceiver();
+            syncSenderTargets();
+            zonePortNotifyMs = 0;
+            notifyZonePortLocked();
+            Log.i(TAG, "私域端口已改为 " + zonePort + "（成员将自动切换）");
+            return "";
+        }
+    }
+
+    /** 成员设备退出当前私域：域仍打开时回到公域。 */
+    public void zoneLeave() {
+        synchronized (lock) {
+            if (zoneServer) {
+                setZoneServer(false);
+                return;
+            }
+            if (zoneMaster.isEmpty()) {
+                return;
+            }
+            sendZoneLeaveLocked(zoneMaster);
+            clearZoneBtLocked();
+            zoneMaster = "";
+            zonePort = 0;
+            zonePortError = "";
+            zoneOutApply = null;
+            zoneInvites.clear();
+            zoneApplyError = "";
+            zoneMasterMissingSince = 0;
+            zoneMasterNotServerSince = 0;
+            if (zoneOn) {
+                backToPublicLocked();
+                Log.i(TAG, "已退出私域，回到公域");
+            } else if (zoneState > 0) {
+                exitZoneLocked();
+                Log.i(TAG, "已退出私域");
+            } else {
+                syncZoneBeaconLocked();
+            }
+        }
+    }
+
+    /** 已打开域后切换本机角色：1 激活（戴耳机全双工）/ 2 出声（扬声器外放）。 */
+    public void zoneSetRole(int state) {
+        synchronized (lock) {
+            if (!zoneOn || zoneState <= 0) {
+                return;
+            }
+            changeZoneRoleLocked(state == 2 ? 2 : 1, zoneMic);
+        }
+    }
+
+    public void zoneSetMic(boolean on) {
+        synchronized (lock) {
+            if (!zoneOn || zoneState <= 0) {
+                return;
+            }
+            changeZoneRoleLocked(zoneState <= 0 ? 1 : zoneState, on);
+        }
+    }
+
+    private void joinZoneLocked(String masterId, String host, String name) {
+        joinZoneLocked(masterId, host, name, 0);
+    }
+
+    private void joinZoneLocked(String masterId, String host, String name, int port) {
+        String m = masterId == null ? "" : masterId.trim();
+        if (m.isEmpty()) {
+            return;
+        }
+        if (zoneServer) {
+            setZoneServer(false);
+        }
+        if (!zoneMaster.isEmpty() && !zoneMaster.equals(m)) {
+            sendZoneLeaveLocked(zoneMaster);
+            clearZoneBtLocked();
+        }
+        zoneOn = true;
+        zoneServer = false;
+        zoneMaster = m;
+        zonePort = (port >= 1024 && port <= 65534) ? port : 0;
+        zonePortError = "";
+        zoneInvites.clear();
+        zoneOutApply = null;
+        zoneApplyError = "";
+        zoneMasterMissingSince = 0;
+        zoneMasterNotServerSince = 0;
+        if (zoneState <= 0) {
+            enterZoneLocked(1, false);
+        } else {
+            changeZoneRoleLocked(1, false);
+        }
+        zoneTryBluetoothFirst();
+        Log.i(TAG, "已加入私域：" + (name == null || name.isEmpty() ? m : name)
+                + (zonePort > 0 ? ("（专用端口 " + zonePort + "）") : "（等待服务端协商专用端口）"));
+    }
+
+    private long nextZoneReqLocked() {
+        long now = System.currentTimeMillis() % 2000000000L;
+        zoneReqSeq = Math.max(zoneReqSeq + 1, now);
+        return zoneReqSeq;
+    }
+
+    private boolean sendZoneCtl(JSONObject body, String targetNodeId, String host) {
+        return sendCtlTo(body, targetNodeId, host, 0);
+    }
+
+    /** ★ 2.94：向指定节点单播控制消息；找不到对端时用 fallbackPort（如分享消息里带的电脑发现端口）。 */
+    private boolean sendCtlTo(JSONObject body, String targetNodeId, String host, int fallbackPort) {
+        try {
+            Discovery d = discovery;
+            if (d == null) {
+                return false;
+            }
+            body.put("from", d.nodeId());
+            body.put("from_name", localName());
+            Discovery.Peer p = null;
+            if (targetNodeId != null && !targetNodeId.isEmpty()) {
+                p = peerByNode(targetNodeId);
+            }
+            if (p == null && host != null && !host.isEmpty()) {
+                p = peerByHost(host);
+            }
+            String h = (p != null && p.host != null && !p.host.isEmpty()) ? p.host : host;
+            if (h == null || h.isEmpty()) {
+                return false;
+            }
+            int port = (p != null && p.discPort > 0) ? p.discPort
+                    : (fallbackPort > 0 ? fallbackPort : Proto.DEFAULT_DISCOVERY_PORT);
+            return d.sendControl(body.toString(), h, port);
+        } catch (Throwable t) {
+            Log.w(TAG, "发送控制消息失败（已忽略）", t);
+            return false;
+        }
+    }
+
+    private void sendZoneLeaveLocked(String master) {
+        if (master == null || master.isEmpty()) {
+            return;
+        }
+        try {
+            JSONObject o = new JSONObject();
+            o.put("t", "zone_leave");
+            o.put("req", nextZoneReqLocked());
+            sendZoneCtl(o, master, "");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void sendZoneKickLocked(String targetId, String host, String reason) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("t", "zone_kick");
+            o.put("req", nextZoneReqLocked());
+            o.put("reason", reason == null ? "" : reason);
+            sendZoneCtl(o, targetId, host);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void kickAllMembersLocked(String reason) {
+        String me = localNodeId();
+        if (me.isEmpty()) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        try {
+            for (Discovery.Peer p : peers()) {
+                if (p == null || !p.online()) {
+                    continue;
+                }
+                if (me.equals(p.zoneMaster) && p.zoneState > 0) {
+                    zoneKickUntil.put(p.nodeId, now + 10000L);
+                    zoneKickSentMs.put(p.nodeId, now);
+                    zoneKickHideUntil.put(p.nodeId, now + 10000L);
+                    sendZoneKickLocked(p.nodeId, p.host, reason);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "移出私域成员失败", t);
+        }
+    }
+
+    private String localNodeId() {
+        Discovery d = discovery;
+        return d != null ? d.nodeId() : "";
+    }
+
+    /** 供界面识别"本机是不是某私域服务端"用的节点 id（= 信标里的 id）。 */
+    public String localId() {
+        return localNodeId();
+    }
+
+    /** 对端的域模式：""（没开域/状态不完整）/ "public" / "private"（老信标按 server/master 兜底）。 */
+    private static String zoneModeOfPeer(Discovery.Peer p) {
+        if (p == null || !p.zoneOn || p.zoneState <= 0) {
+            return "";
+        }
+        if ("public".equals(p.zoneMode) || "private".equals(p.zoneMode)) {
+            return p.zoneMode;
+        }
+        return (p.zoneServer || (p.zoneMaster != null && !p.zoneMaster.isEmpty())) ? "private" : "";
+    }
+
+    /**
+     * ★ 2.75（用户第 2 条）：开启域或私域的设备都不支持点对点与广播（在点对点/广播不可见）。
+     * 方法名保留兼容旧调用；语义已覆盖公域 + 私域（只要对端 zoneOn 且 zoneState>0）。
+     */
+    public static boolean isPublicZonePeer(Discovery.Peer p) {
+        return !zoneModeOfPeer(p).isEmpty();
+    }
+
+    /** 本机当前是否在域中（公域或私域，调用方须持 lock）—— 在域中不支持点对点与广播。 */
+    private boolean localPublicZoneLocked() {
+        return zoneOn && zoneState > 0;
+    }
+
+    public boolean localPublicZone() {
+        synchronized (lock) {
+            return localPublicZoneLocked();
+        }
+    }
+
+    /** 对端是不是「本机当前域」的声音互通对象（公域=公域设备；私域=同一私域成员）。 */
+    private boolean zonePeerAllowed(Discovery.Peer p) {
+        String myMode = zoneModeLocked();
+        String pm = zoneModeOfPeer(p);
+        if (myMode.isEmpty() || pm.isEmpty()) {
+            return false;
+        }
+        if ("public".equals(myMode)) {
+            return "public".equals(pm);
+        }
+        if (!"private".equals(pm)) {
+            return false;
+        }
+        if (zoneServer) {
+            String me = localNodeId();
+            return !me.isEmpty() && me.equals(p.zoneMaster) && p.zoneState > 0;
+        }
+        if (zoneMaster == null || zoneMaster.isEmpty()) {
+            return false;
+        }
+        if (zoneMaster.equals(p.nodeId)) {
+            return p.zoneServer;
+        }
+        return zoneMaster.equals(p.zoneMaster) && p.zoneState > 0;
+    }
+
+    /**
+     * ★ 2.54：域音频准入（广播口 + 私域专用端口）。
+     * <ul>
+     *   <li>本机在公域：只收同样打开域且在公域的设备；</li>
+     *   <li>本机在私域：只收同一私域成员（服务端/同服务端成员）；</li>
+     *   <li>本机域关闭：任何打开域的设备（公域/私域）的声音都不收，就像这个模式不存在。</li>
+     * </ul>
+     */
+    private boolean zoneChannelHostAllowed(String host) {
+        Discovery.Peer p = peerByHost(host);
+        if (zoneInDomain()) {
+            return p != null && zonePeerAllowed(p);
+        }
+        if (p == null) {
+            return true;
+        }
+        return zoneModeOfPeer(p).isEmpty();
+    }
+
+    // ── 私域双向白名单（服务端设备名单 + 本机可信私域名单）──
+
+    private static String[] zonePeerKeys(Discovery.Peer p) {
+        if (p == null) {
+            return new String[0];
+        }
+        return new String[]{p.nodeId, p.deviceId, p.name, p.host};
+    }
+
+    private static boolean inZoneList(Set<String> list, String... keys) {
+        if (list == null || list.isEmpty()) {
+            return false;
+        }
+        for (String item : list) {
+            if (item == null) {
+                continue;
+            }
+            String v = item.trim().toLowerCase(Locale.US);
+            if (v.isEmpty()) {
+                continue;
+            }
+            for (String k : keys) {
+                if (k != null && k.trim().toLowerCase(Locale.US).equals(v)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean zoneWhitelistAllowsLocked(Discovery.Peer p) {
+        if (zoneWhitelist.isEmpty()) {
+            return true;
+        }
+        return inZoneList(zoneWhitelist, zonePeerKeys(p));
+    }
+
+    private boolean zoneWhitelistAllowsKeysLocked(String... keys) {
+        if (zoneWhitelist.isEmpty()) {
+            return true;
+        }
+        return inZoneList(zoneWhitelist, keys);
+    }
+
+    private boolean zoneTrustedAllowsLocked(Discovery.Peer p) {
+        if (zoneTrusted.isEmpty()) {
+            return true;
+        }
+        return inZoneList(zoneTrusted, zonePeerKeys(p));
+    }
+
+    private boolean zoneTrustedAllowsKeysLocked(String... keys) {
+        if (zoneTrusted.isEmpty()) {
+            return true;
+        }
+        return inZoneList(zoneTrusted, keys);
+    }
+
+    public List<String> zoneWhitelist() {
+        synchronized (lock) {
+            return new ArrayList<String>(zoneWhitelist);
+        }
+    }
+
+    public List<String> zoneTrusted() {
+        synchronized (lock) {
+            return new ArrayList<String>(zoneTrusted);
+        }
+    }
+
+    public boolean zoneWhitelistHas(Discovery.Peer p) {
+        synchronized (lock) {
+            return inZoneList(zoneWhitelist, zonePeerKeys(p));
+        }
+    }
+
+    public boolean zoneTrustedHas(Discovery.Peer p) {
+        synchronized (lock) {
+            return inZoneList(zoneTrusted, zonePeerKeys(p));
+        }
+    }
+
+    public boolean zoneWhitelistAllows(Discovery.Peer p) {
+        synchronized (lock) {
+            return zoneWhitelistAllowsLocked(p);
+        }
+    }
+
+    public boolean zoneTrustedAllows(Discovery.Peer p) {
+        synchronized (lock) {
+            return zoneTrustedAllowsLocked(p);
+        }
+    }
+
+    private Discovery.Peer peerByAnyKey(String raw) {
+        String text = raw == null ? "" : raw.trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        Discovery.Peer p = peerByNode(text);
+        if (p != null) {
+            return p;
+        }
+        p = peerByHost(text);
+        if (p != null) {
+            return p;
+        }
+        for (Discovery.Peer q : peers()) {
+            if (q != null && text.equalsIgnoreCase(q.label())) {
+                return q;
+            }
+        }
+        return null;
+    }
+
+    private void zoneListModify(Set<String> set, String pref, String raw, boolean add) {
+        String text = raw == null ? "" : raw.trim();
+        if (text.isEmpty()) {
+            return;
+        }
+        Discovery.Peer p = peerByAnyKey(text);
+        String ident = (p != null && p.nodeId != null && !p.nodeId.isEmpty()) ? p.nodeId : text;
+        synchronized (lock) {
+            if (add) {
+                set.add(ident);
+            } else {
+                java.util.Iterator<String> it = set.iterator();
+                while (it.hasNext()) {
+                    String v = it.next();
+                    if (v == null) {
+                        it.remove();
+                        continue;
+                    }
+                    if (v.equalsIgnoreCase(ident) || v.equalsIgnoreCase(text)
+                            || (p != null && (v.equalsIgnoreCase(p.name)
+                            || (p.host != null && v.equalsIgnoreCase(p.host))))) {
+                        it.remove();
+                    }
+                }
+            }
+        }
+        saveZonePrefs();
+        Log.i(TAG, (add ? "白名单添加 " : "白名单移除 ") + text);
+    }
+
+    public void zoneWhitelistAdd(String raw) {
+        zoneListModify(zoneWhitelist, PREF_ZONE_WHITELIST, raw, true);
+    }
+
+    public void zoneWhitelistRemove(String raw) {
+        zoneListModify(zoneWhitelist, PREF_ZONE_WHITELIST, raw, false);
+    }
+
+    public void zoneWhitelistClear() {
+        synchronized (lock) {
+            zoneWhitelist.clear();
+        }
+        saveZonePrefs();
+    }
+
+    public void zoneTrustedAdd(String raw) {
+        zoneListModify(zoneTrusted, PREF_ZONE_TRUSTED, raw, true);
+    }
+
+    public void zoneTrustedRemove(String raw) {
+        zoneListModify(zoneTrusted, PREF_ZONE_TRUSTED, raw, false);
+    }
+
+    public void zoneTrustedClear() {
+        synchronized (lock) {
+            zoneTrusted.clear();
+        }
+        saveZonePrefs();
+    }
+
+    private static List<String> splitZoneList(String raw) {
+        List<String> out = new ArrayList<String>();
+        if (raw == null || raw.isEmpty()) {
+            return out;
+        }
+        for (String part : raw.split("\n")) {
+            String v = part == null ? "" : part.trim();
+            if (!v.isEmpty() && !out.contains(v)) {
+                out.add(v);
+            }
+        }
+        return out;
+    }
+
+    private void loadZonePrefs() {
+        if (app == null) {
+            return;
+        }
+        try {
+            android.content.SharedPreferences sp = app.getSharedPreferences("audiomixing", Context.MODE_PRIVATE);
+            synchronized (lock) {
+                zoneWhitelist.clear();
+                zoneWhitelist.addAll(splitZoneList(sp.getString(PREF_ZONE_WHITELIST, "")));
+                zoneTrusted.clear();
+                zoneTrusted.addAll(splitZoneList(sp.getString(PREF_ZONE_TRUSTED, "")));
+                int pref = sp.getInt(PREF_ZONE_PORT_PREF, 0);
+                zonePortPref = (pref >= 1024 && pref <= 65534) ? pref : 0;
+                float lg = sp.getFloat(PREF_ZONE_LOCAL_GAIN, 1f);
+                zoneLocalGain = Float.isNaN(lg) ? 1f : Math.max(0f, Math.min(2f, lg));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "读私域白名单失败（按空名单处理）", t);
+        }
+    }
+
+    private void saveZonePrefs() {
+        if (app == null) {
+            return;
+        }
+        String wl;
+        String tr;
+        int pref;
+        synchronized (lock) {
+            pref = zonePortPref;
+            StringBuilder a = new StringBuilder();
+            for (String v : zoneWhitelist) {
+                if (v != null && !v.trim().isEmpty()) {
+                    if (a.length() > 0) a.append('\n');
+                    a.append(v.trim());
+                }
+            }
+            StringBuilder b = new StringBuilder();
+            for (String v : zoneTrusted) {
+                if (v != null && !v.trim().isEmpty()) {
+                    if (b.length() > 0) b.append('\n');
+                    b.append(v.trim());
+                }
+            }
+            wl = a.toString();
+            tr = b.toString();
+        }
+        try {
+            app.getSharedPreferences("audiomixing", Context.MODE_PRIVATE).edit()
+                    .putString(PREF_ZONE_WHITELIST, wl)
+                    .putString(PREF_ZONE_TRUSTED, tr)
+                    .putInt(PREF_ZONE_PORT_PREF, pref)
+                    .putFloat(PREF_ZONE_LOCAL_GAIN, zoneLocalGain)
+                    .apply();
+        } catch (Throwable t) {
+            Log.w(TAG, "存私域白名单失败", t);
+        }
+    }
+
+    // ── 私域动作（供界面调用；返回空串 = 成功，否则是给用户看的错误说明）──
+
+    public String zoneInvite(Discovery.Peer p) {
+        synchronized (lock) {
+            if (!zoneServer) {
+                return "只有打开私域开关、承担服务端角色的设备才能邀请设备";
+            }
+            if (p == null) {
+                return "找不到这台设备";
+            }
+            String pm = zoneModeOfPeer(p);
+            if (pm.isEmpty()) {
+                return "「" + p.label() + "」没有打开域功能：无法被加入任何域（对方先打开域后才会出现在可邀请列表）";
+            }
+            if (p.zoneServer) {
+                return "「" + p.label() + "」本身也是私域服务端，不能作为成员邀请";
+            }
+            if (localNodeId().equals(p.zoneMaster) && p.zoneState > 0 && "private".equals(pm)) {
+                return "「" + p.label() + "」已在本机私域中";
+            }
+            if ("private".equals(pm)) {
+                return "「" + p.label() + "」已在其它私域中，请先让对方退出那个私域";
+            }
+            if (!zoneWhitelistAllowsLocked(p)) {
+                return "「" + p.label() + "」不在私域白名单中：请先把它加入白名单再邀请";
+            }
+            // ★ 2.75（用户第 3 条）：只有服务端白名单“明确包含”它（非空名单命中）才带 wl=1；
+            //   对方再核对它自己的可信名单，双方都明确命中就自动接受（类似智连）。
+            boolean wlStrict = !zoneWhitelist.isEmpty() && inZoneList(zoneWhitelist, zonePeerKeys(p));
+            long now = SystemClock.elapsedRealtime();
+            ZoneReq existing = null;
+            for (ZoneReq z : zoneOutInvites.values()) {
+                if (z.peer.equals(p.nodeId) || (!p.host.isEmpty() && p.host.equals(z.host))) {
+                    existing = z;
+                    break;
+                }
+            }
+            if (existing == null) {
+                long req = nextZoneReqLocked();
+                existing = new ZoneReq(req, p.nodeId, p.label(), p.host, now);
+                zoneOutInvites.put(req, existing);
+                Log.i(TAG, "向「" + p.label() + "」发出私域邀请（" + (wlStrict ? "白名单命中，若互为白名单将自动接受" : "等待对方手动同意") + "）");
+            }
+            existing.wl = wlStrict;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("t", "zone_invite");
+                o.put("req", existing.req);
+                o.put("port", zonePort);
+                o.put("wl", wlStrict ? 1 : 0);
+                sendZoneCtl(o, p.nodeId, p.host);
+            } catch (Throwable t) {
+                return "邀请消息组装失败";
+            }
+            existing.lastSentMs = SystemClock.elapsedRealtime();
+            return "";
+        }
+    }
+
+    public void zoneCancelInvite(long req) {
+        ZoneReq inv;
+        synchronized (lock) {
+            inv = zoneOutInvites.remove(req);
+        }
+        if (inv == null) {
+            return;
+        }
+        try {
+            JSONObject o = new JSONObject();
+            o.put("t", "zone_invite_cancel");
+            o.put("req", req);
+            sendZoneCtl(o, inv.peer, inv.host);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void zoneRespondInvite(long req, boolean accept) {
+        synchronized (lock) {
+            ZoneReq inv = zoneInvites.remove(req);
+            if (inv == null) {
+                return;
+            }
+            JSONObject o = new JSONObject();
+            try {
+                o.put("t", "zone_invite_resp");
+                o.put("req", req);
+                o.put("action", accept ? "accept" : "reject");
+                if (!accept) {
+                    o.put("reason", "对方拒绝邀请");
+                }
+            } catch (Throwable ignored) {
+            }
+            if (accept) {
+                String fromId = inv.peer;
+                String fromName = inv.name;
+                String fromHost = inv.host;
+                if (!zoneTrustedAllowsKeysLocked(fromId, fromName, fromHost)) {
+                    try {
+                        o.put("action", "reject");
+                        o.put("reason", "服务端不在本机可信私域白名单");
+                    } catch (Throwable ignored) {
+                    }
+                    sendZoneCtl(o, fromId, fromHost);
+                    Log.i(TAG, "拒绝私域邀请：服务端不在可信白名单");
+                    return;
+                }
+                joinZoneLocked(fromId, fromHost, fromName, inv.port);
+                sendZoneCtl(o, fromId, fromHost);
+            } else {
+                sendZoneCtl(o, inv.peer, inv.host);
+                Log.i(TAG, "已拒绝来自「" + inv.name + "」的私域邀请");
+            }
+        }
+    }
+
+    public String zoneApply(Discovery.Peer server) {
+        // ★ 2.75（用户第 1 条）：未加入的私域不可见，私域只能由服务端邀请加入，不再支持主动申请。
+        return "私域只能由服务端邀请加入：未加入的私域不可见，也不支持主动申请";
+    }
+
+    public void zoneCancelApply() {
+        synchronized (lock) {
+            zoneOutApply = null;
+            zoneApplyError = "";
+        }
+    }
+
+    public String zoneRespondApply(long req, boolean accept) {
+        // ★ 2.75（用户第 1 条）：私域只能被邀请加入，旧的“申请加入”流程停用。
+        return "私域只能由服务端邀请加入，不支持主动申请";
+    }
+
+    public String zoneKick(Discovery.Peer p) {
+        synchronized (lock) {
+            if (!zoneServer) {
+                return "只有私域服务端可以移出成员";
+            }
+            if (p == null) {
+                return "找不到设备";
+            }
+            if (!localNodeId().equals(p.zoneMaster) || p.zoneState <= 0) {
+                return "「" + p.label() + "」不在你的私域中";
+            }
+            long now = SystemClock.elapsedRealtime();
+            zoneKickUntil.put(p.nodeId, now + 10000L);
+            zoneKickSentMs.put(p.nodeId, now);
+            zoneKickHideUntil.put(p.nodeId, now + 10000L);
+            sendZoneKickLocked(p.nodeId, p.host, "服务端已将设备移出私域");
+            Log.i(TAG, "已将「" + p.label() + "」移出私域");
+            return "";
+        }
+    }
+
+    /** ★ 2.54.3：把同一域内任意设备（公域设备 / 同私域成员）切到 激活 或 出声。 */
+    public String zoneSetMemberRole(Discovery.Peer p, int state) {
+        synchronized (lock) {
+            if (p == null) {
+                return "找不到设备";
+            }
+            if (!zoneOn || zoneState <= 0) {
+                return "本机还没有打开域";
+            }
+            if (!p.zoneOn || p.zoneState <= 0 || !zonePeerAllowed(p)) {
+                return "「" + p.label() + "」不在当前域中";
+            }
+            try {
+                JSONObject o = new JSONObject();
+                o.put("t", "zone_role");
+                o.put("req", nextZoneReqLocked());
+                o.put("state", state == 2 ? 2 : 1);
+                sendZoneCtl(o, p.nodeId, p.host);
+            } catch (Throwable ignored) {
+            }
+            Log.i(TAG, "域：已请「" + p.label() + "」切到 " + (state == 2 ? "出声" : "激活"));
+            return "";
+        }
+    }
+
+    public List<ZoneReq> zoneInvites() {
+        synchronized (lock) {
+            // ★ 2.75：互为白名单的邀请会在 zoneTick 自动接受，不再弹手动同意条。
+            List<ZoneReq> out = new ArrayList<ZoneReq>();
+            for (ZoneReq z : zoneInvites.values()) {
+                if (!z.mutual) out.add(z);
+            }
+            return out;
+        }
+    }
+
+    public List<ZoneReq> zoneOutInvites() {
+        synchronized (lock) {
+            return new ArrayList<ZoneReq>(zoneOutInvites.values());
+        }
+    }
+
+    public List<ZoneReq> zoneApplies() {
+        // ★ 2.75（用户第 1 条）：不再支持主动申请加入私域。
+        return new ArrayList<ZoneReq>();
+    }
+
+    public ZoneReq zoneOutApply() {
+        return zoneOutApply;
+    }
+
+    public String zoneApplyError() {
+        return zoneApplyError == null ? "" : zoneApplyError;
+    }
+
+    public boolean zoneKickHides(String nodeId) {
+        synchronized (lock) {
+            Long until = zoneKickHideUntil.get(nodeId);
+            return until != null && until > SystemClock.elapsedRealtime();
+        }
+    }
+
+    public boolean zoneInvitePendingFor(Discovery.Peer p) {
+        synchronized (lock) {
+            if (p == null) {
+                return false;
+            }
+            for (ZoneReq z : zoneOutInvites.values()) {
+                if (z.peer.equals(p.nodeId) || (!p.host.isEmpty() && p.host.equals(z.host))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** ★ 2.94：收到电脑端发来的自动化分享（发现线程）：校验目标 → 去重 → 可信自动接收 / 等待手机确认。 */
+    private void handleAutomationShare(String host, JSONObject o) {
+        String myId = localNodeId();
+        String to = o.optString("to", "").trim();
+        // 目标不是本机（局域网里其它手机）：直接忽略，不导入、不回执、不弹窗。
+        if (!to.isEmpty() && (myId.isEmpty() || !to.equals(myId))) {
+            return;
+        }
+        String fromId = o.optString("from", "").trim();
+        String fromName = o.optString("from_name", "").trim();
+        if (fromName.isEmpty()) {
+            fromName = (host == null || host.isEmpty()) ? "电脑" : host;
+        }
+        int fromPort = o.optInt("from_port", 0);
+        String shareId = o.optString("share_id", "").trim();
+        if (shareId.isEmpty()) {
+            // 老版本电脑不带 share_id：本机生成一个本地键，仍可去重/等待确认。
+            shareId = "local-" + System.nanoTime();
+        }
+        JSONArray arr = o.optJSONArray("rules");
+        List<Automation.Rule> incoming = new ArrayList<Automation.Rule>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length() && incoming.size() < AUTOMATION_RULES_MAX; i++) {
+                Automation.Rule r = Automation.parseRule(arr.optJSONObject(i));
+                if (r != null) {
+                    incoming.add(r);
+                }
+            }
+        }
+        if (incoming.isEmpty()) {
+            sendAutomationAck(shareId, fromId, host, fromPort, false, "error",
+                    "没有可导入的规则", "", "");
+            return;
+        }
+        SharedAutomationResult cached;
+        boolean trusted;
+        synchronized (lock) {
+            cached = automationShareResults.get(shareId);
+            trusted = !fromId.isEmpty() && automationTrustedPcs.containsKey(fromId);
+        }
+        if (cached != null) {
+            // 电脑端没等到回执会重发同一条：不重复导入/弹窗，只把上次结果再回一次。
+            sendAutomationAck(shareId, fromId, host, fromPort, cached.ok, cached.status,
+                    cached.message, cached.ruleId, cached.ruleName);
+            return;
+        }
+        if (trusted) {
+            SharedAutomation sa = buildSharedAutomation(shareId, fromId, fromName, host,
+                    fromPort, incoming);
+            SharedAutomationResult res;
+            synchronized (lock) {
+                res = applySharedAutomationLocked(sa.rules, "skip");
+                rememberAutomationShareResultLocked(shareId, res);
+            }
+            sendAutomationAck(shareId, fromId, host, fromPort, res.ok, res.status,
+                    res.message, res.ruleId, res.ruleName);
+            notifyAutomationImported(res.count, fromName);
+            if (res.ok) {
+                resetWifiAutomation();
+            }
+            return;
+        }
+        synchronized (lock) {
+            for (SharedAutomation p : pendingAutomationShares) {
+                if (shareId.equals(p.shareId)) {
+                    return;   // 同一条已在待确认列表里，等用户点接收/拒绝
+                }
+            }
+            pendingAutomationShares.add(buildSharedAutomation(shareId, fromId, fromName,
+                    host, fromPort, incoming));
+        }
+        Log.i(TAG, "收到电脑「" + fromName + "」发来的自动化分享，等待本机用户确认");
+    }
+
+    private SharedAutomation buildSharedAutomation(String shareId, String fromId, String fromName,
+                                                   String host, int fromPort,
+                                                   List<Automation.Rule> rules) {
+        StringBuilder summary = new StringBuilder();
+        List<String> conflicts = new ArrayList<String>();
+        boolean updatesExisting = false;
+        List<Automation.Rule> existing = Automation.load(app);
+        List<String> ids = new ArrayList<String>();
+        List<String> names = new ArrayList<String>();
+        if (existing != null) {
+            for (Automation.Rule e : existing) {
+                ids.add(e == null ? "" : e.id);
+                names.add(e == null ? "" : e.name);
+            }
+        }
+        for (Automation.Rule r : rules) {
+            if (summary.length() > 0) {
+                summary.append("；");
+            }
+            summary.append(Automation.describeRule(r));
+            int act = AutomationSharePolicy.decide(r.id, r.name, ids, names);
+            if (act == AutomationSharePolicy.ACTION_UPDATE) {
+                updatesExisting = true;
+            } else if (act == AutomationSharePolicy.ACTION_CONFLICT) {
+                String nm = r.name == null ? "" : r.name.trim();
+                if (!nm.isEmpty() && !conflicts.contains(nm)) {
+                    conflicts.add(nm);
+                }
+            }
+        }
+        StringBuilder cn = new StringBuilder();
+        for (String nm : conflicts) {
+            if (cn.length() > 0) {
+                cn.append("、");
+            }
+            cn.append("「").append(nm).append("」");
+        }
+        return new SharedAutomation(shareId, fromId, fromName, host, fromPort,
+                new ArrayList<Automation.Rule>(rules), summary.toString(),
+                !conflicts.isEmpty(), updatesExisting, cn.toString());
+    }
+
+    /** 应用分享规则：conflictPolicy = overwrite（覆盖同名）/ copy（另存副本）/ 其它（跳过冲突）。 */
+    private SharedAutomationResult applySharedAutomationLocked(List<Automation.Rule> incoming,
+                                                               String conflictPolicy) {
+        List<Automation.Rule> existing = Automation.load(app);
+        if (existing == null) {
+            existing = new ArrayList<Automation.Rule>();
+        }
+        int added = 0, updated = 0, skipped = 0, full = 0;
+        String lastRuleId = "", lastName = "";
+        for (Automation.Rule r : incoming) {
+            if (r == null) {
+                continue;
+            }
+            List<String> ids = new ArrayList<String>();
+            List<String> names = new ArrayList<String>();
+            for (Automation.Rule e : existing) {
+                ids.add(e == null ? "" : e.id);
+                names.add(e == null ? "" : e.name);
+            }
+            int action = AutomationSharePolicy.decide(r.id, r.name, ids, names);
+            if (action == AutomationSharePolicy.ACTION_UPDATE) {
+                int idx = AutomationSharePolicy.findIdIndex(r.id, ids);
+                if (idx >= 0) {
+                    existing.set(idx, r);
+                    updated++;
+                    lastRuleId = r.id;
+                    lastName = r.name;
+                    continue;
+                }
+                action = AutomationSharePolicy.ACTION_ADD;
+            }
+            if (action == AutomationSharePolicy.ACTION_CONFLICT) {
+                if ("overwrite".equals(conflictPolicy)) {
+                    int idx = AutomationSharePolicy.findNameIndex(r.name, names);
+                    if (idx >= 0) {
+                        existing.set(idx, r);
+                        updated++;
+                        lastRuleId = r.id;
+                        lastName = r.name;
+                        continue;
+                    }
+                } else if ("copy".equals(conflictPolicy)) {
+                    r.id = Automation.newId();
+                    if (existing.size() >= AUTOMATION_RULES_MAX) {
+                        full++;
+                        continue;
+                    }
+                    existing.add(r);
+                    added++;
+                    lastRuleId = r.id;
+                    lastName = r.name;
+                    continue;
+                } else {
+                    // 信任电脑自动接收 / 未指定冲突策略：不覆盖同名规则，明确回执冲突。
+                    skipped++;
+                    lastRuleId = r.id;
+                    lastName = r.name;
+                    continue;
+                }
+            }
+            if (existing.size() >= AUTOMATION_RULES_MAX) {
+                full++;
+                continue;
+            }
+            existing.add(r);
+            added++;
+            lastRuleId = r.id;
+            lastName = r.name;
+        }
+        if (added + updated > 0) {
+            Automation.save(app, existing);
+        }
+        int count = added + updated;
+        if (count > 0) {
+            String status = (updated > 0 && added == 0) ? "updated" : "added";
+            String msg;
+            if (added > 0 && updated > 0) {
+                msg = "已新增 " + added + " 条、更新 " + updated + " 条自动化";
+            } else if (added > 0) {
+                msg = "已新增 " + added + " 条自动化";
+            } else {
+                msg = "已更新 " + updated + " 条自动化";
+            }
+            return new SharedAutomationResult(true, status, msg, lastRuleId, lastName, count);
+        }
+        if (skipped > 0) {
+            return new SharedAutomationResult(false, "conflict",
+                    "本机已有同名规则（ID 不同），未自动覆盖", lastRuleId, lastName, 0);
+        }
+        if (full > 0) {
+            return new SharedAutomationResult(false, "rejected",
+                    "本机自动化已达上限 " + AUTOMATION_RULES_MAX + " 条，未导入",
+                    lastRuleId, lastName, 0);
+        }
+        return new SharedAutomationResult(false, "error", "没有导入任何规则", "", "", 0);
+    }
+
+    private void rememberAutomationShareResultLocked(String shareId, SharedAutomationResult res) {
+        if (shareId == null || shareId.isEmpty() || res == null) {
+            return;
+        }
+        automationShareResults.put(shareId, res);
+        while (automationShareResults.size() > 64) {
+            String first = automationShareResults.keySet().iterator().next();
+            automationShareResults.remove(first);
+        }
+    }
+
+    private void sendAutomationAck(String shareId, String targetNodeId, String host, int fallbackPort,
+                                   boolean ok, String status, String message,
+                                   String ruleId, String ruleName) {
+        try {
+            JSONObject ack = new JSONObject();
+            ack.put("t", "automation_share_ack");
+            ack.put("share_id", shareId == null ? "" : shareId);
+            ack.put("ok", ok);
+            ack.put("status", status == null ? "" : status);
+            ack.put("message", message == null ? "" : message);
+            ack.put("rule_id", ruleId == null ? "" : ruleId);
+            ack.put("rule_name", ruleName == null ? "" : ruleName);
+            ack.put("to", targetNodeId == null ? "" : targetNodeId);
+            ack.put("ts", System.currentTimeMillis());
+            sendCtlTo(ack, targetNodeId, host, fallbackPort);
+        } catch (Throwable t) {
+            Log.w(TAG, "发送自动化回执失败（已忽略）", t);
+        }
+    }
+
+    private void notifyAutomationImported(int count, String fromName) {
+        if (count <= 0) {
+            return;
+        }
+        final int n = count;
+        final AutomationImportListener l = automationImportListener;
+        if (l != null) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        l.onAutomationsImported(n, fromName);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        }
+    }
+
+    /** 等待本机用户确认的电脑自动化分享（界面轮询/打开自动化页时读取）。 */
+    public List<SharedAutomation> pendingAutomationShares() {
+        synchronized (lock) {
+            return new ArrayList<SharedAutomation>(pendingAutomationShares);
+        }
+    }
+
+    public int pendingAutomationShareCount() {
+        synchronized (lock) {
+            return pendingAutomationShares.size();
+        }
+    }
+
+    /** 用户确认接收某条分享；conflictPolicy = overwrite / copy（无冲突时传空串）。 */
+    public String acceptAutomationShare(String shareId, boolean trustSender, String conflictPolicy) {
+        SharedAutomation sa = null;
+        synchronized (lock) {
+            for (int i = 0; i < pendingAutomationShares.size(); i++) {
+                if (pendingAutomationShares.get(i).shareId.equals(shareId)) {
+                    sa = pendingAutomationShares.remove(i);
+                    break;
+                }
+            }
+        }
+        if (sa == null) {
+            return "这条分享已失效或已被处理";
+        }
+        if (trustSender && !sa.fromId.isEmpty()) {
+            setAutomationTrustedPc(sa.fromId, sa.fromName, true);
+        }
+        final SharedAutomationResult res;
+        synchronized (lock) {
+            res = applySharedAutomationLocked(sa.rules,
+                    conflictPolicy == null ? "" : conflictPolicy);
+            rememberAutomationShareResultLocked(sa.shareId, res);
+        }
+        sendAutomationAck(sa.shareId, sa.fromId, sa.host, sa.fromPort, res.ok, res.status,
+                res.message, res.ruleId, res.ruleName);
+        if (res.ok) {
+            // ★ 2.94：导入的如果是 WiFi 触发规则且当前已连目标 WiFi，立刻重新求值触发。
+            resetWifiAutomation();
+        }
+        return res.message;
+    }
+
+    /** 用户拒绝某条分享：回执给电脑并移除待确认条目。 */
+    public String rejectAutomationShare(String shareId) {
+        SharedAutomation sa = null;
+        synchronized (lock) {
+            for (int i = 0; i < pendingAutomationShares.size(); i++) {
+                if (pendingAutomationShares.get(i).shareId.equals(shareId)) {
+                    sa = pendingAutomationShares.remove(i);
+                    break;
+                }
+            }
+        }
+        if (sa == null) {
+            return "这条分享已失效或已被处理";
+        }
+        SharedAutomationResult res = new SharedAutomationResult(false, "rejected",
+                "用户拒绝接收", "", "", 0);
+        synchronized (lock) {
+            rememberAutomationShareResultLocked(sa.shareId, res);
+        }
+        sendAutomationAck(sa.shareId, sa.fromId, sa.host, sa.fromPort, false, "rejected",
+                "用户拒绝接收", "", "");
+        return "已拒绝电脑「" + sa.fromName + "」发来的自动化";
+    }
+
+    // ── ★ 2.94：自动化可信电脑（“信任这台电脑，以后自动接收”）──
+
+    private void loadAutomationTrustedPcs() {
+        if (app == null) {
+            return;
+        }
+        try {
+            android.content.SharedPreferences sp = app.getSharedPreferences("audiomixing",
+                    Context.MODE_PRIVATE);
+            String raw = sp.getString(PREF_AUTOMATION_TRUSTED, "");
+            JSONArray arr = new JSONArray(raw == null || raw.trim().isEmpty() ? "[]" : raw);
+            synchronized (lock) {
+                automationTrustedPcs.clear();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) {
+                        continue;
+                    }
+                    String id = o.optString("id", "").trim();
+                    if (!id.isEmpty()) {
+                        automationTrustedPcs.put(id, o.optString("name", "").trim());
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "读可微信任电脑名单失败（按空名单处理）", t);
+        }
+    }
+
+    private void saveAutomationTrustedPcsLocked() {
+        if (app == null) {
+            return;
+        }
+        try {
+            JSONArray arr = new JSONArray();
+            for (Map.Entry<String, String> e : automationTrustedPcs.entrySet()) {
+                JSONObject o = new JSONObject();
+                o.put("id", e.getKey());
+                o.put("name", e.getValue() == null ? "" : e.getValue());
+                arr.put(o);
+            }
+            app.getSharedPreferences("audiomixing", Context.MODE_PRIVATE).edit()
+                    .putString(PREF_AUTOMATION_TRUSTED, arr.toString()).apply();
+        } catch (Throwable t) {
+            Log.w(TAG, "保存可微信任电脑名单失败", t);
+        }
+    }
+
+    public void setAutomationTrustedPc(String id, String name, boolean trusted) {
+        String key = id == null ? "" : id.trim();
+        if (key.isEmpty()) {
+            return;
+        }
+        synchronized (lock) {
+            if (trusted) {
+                automationTrustedPcs.put(key, name == null ? "" : name.trim());
+            } else {
+                automationTrustedPcs.remove(key);
+            }
+            saveAutomationTrustedPcsLocked();
+        }
+    }
+
+    public void clearAutomationTrustedPcs() {
+        synchronized (lock) {
+            automationTrustedPcs.clear();
+            saveAutomationTrustedPcsLocked();
+        }
+    }
+
+    public List<String> automationTrustedPcNames() {
+        List<String> out = new ArrayList<String>();
+        synchronized (lock) {
+            for (Map.Entry<String, String> e : automationTrustedPcs.entrySet()) {
+                String nm = e.getValue();
+                if (nm == null || nm.trim().isEmpty()) {
+                    nm = e.getKey();
+                }
+                out.add(nm);
+            }
+        }
+        return out;
+    }
+
+    // ── 私域控制消息处理（发现线程）──
+
+    private void handleZoneControl(String host, JSONObject o) {
+        String t = o.optString("t", "").trim().toLowerCase(Locale.US);
+        if (!t.startsWith("zone_")) {
+            return;
+        }
+        long req = o.optLong("req", 0L);
+        String fromId = o.optString("from", "").trim();
+        if (fromId.isEmpty()) {
+            Discovery.Peer fp = peerByHost(host);
+            fromId = fp != null ? fp.nodeId : (host == null ? "" : host);
+        }
+        String name = o.optString("from_name", o.optString("name", "")).trim();
+        if (name.isEmpty()) {
+            Discovery.Peer fp = peerByNode(fromId);
+            name = fp != null ? fp.label() : (fromId.isEmpty() ? "设备" : fromId);
+        }
+        long now = SystemClock.elapsedRealtime();
+        synchronized (lock) {
+            if ("zone_invite".equals(t)) {
+                if (!zoneOn || zoneState <= 0) {
+                    // ★ 2.54：域关闭 = 完全隐身，不接受任何域的邀请/加入。
+                    sendZoneReplyLocked("zone_invite_resp", req, "reject", "本机没有打开域功能",
+                            fromId, host);
+                    return;
+                }
+                if (zoneServer) {
+                    sendZoneReplyLocked("zone_invite_resp", req, "reject", "本机正在主持私域",
+                            fromId, host);
+                    return;
+                }
+                if (!zoneMaster.isEmpty() && zoneState > 0) {
+                    if (fromId.equals(zoneMaster)) {
+                        return;
+                    }
+                    sendZoneReplyLocked("zone_invite_resp", req, "reject", "本机已在其它私域中",
+                            fromId, host);
+                    return;
+                }
+                if (!zoneTrustedAllowsKeysLocked(fromId, name, host)) {
+                    sendZoneReplyLocked("zone_invite_resp", req, "reject",
+                            "服务端不在本机可信私域白名单", fromId, host);
+                    return;
+                }
+                ZoneReq z = new ZoneReq(req, fromId, name, host, now);
+                z.port = o.optInt("port", 0);
+                z.wl = o.optInt("wl", 0) == 1;
+                // ★ 2.75（用户第 3 条）：双方白名单互相明确命中 → 自动接受（类似智连）；
+                // ★ 2.92（PC 2.54.33 用户口径）：手机把邀请方电脑放进本机可信私域白名单后，
+                //   该白名单设备的邀请都自动同意（不再要求服务端一定回带 wl=1）。
+                boolean trustedStrict = !zoneTrusted.isEmpty() && inZoneList(zoneTrusted, fromId, name, host);
+                z.mutual = trustedStrict;
+                zoneInvites.put(req, z);
+                while (zoneInvites.size() > 4) {
+                    java.util.Iterator<Long> it = zoneInvites.keySet().iterator();
+                    if (!it.hasNext()) break;
+                    it.next();
+                    it.remove();
+                }
+                return;
+            }
+            if ("zone_invite_cancel".equals(t)) {
+                ZoneReq inv = zoneInvites.get(req);
+                if (inv != null && (inv.peer.isEmpty() || inv.peer.equals(fromId))) {
+                    zoneInvites.remove(req);
+                }
+                return;
+            }
+            if ("zone_invite_resp".equals(t)) {
+                if (!zoneServer) {
+                    return;
+                }
+                ZoneReq inv = zoneOutInvites.remove(req);
+                if (inv == null) {
+                    return;
+                }
+                String action = o.optString("action", "").trim().toLowerCase(Locale.US);
+                if ("accept".equals(action)) {
+                    if (!zoneWhitelistAllowsKeysLocked(fromId, name, host)) {
+                        Discovery.Peer p = peerByNode(fromId);
+                        if (p == null && !host.isEmpty()) p = peerByHost(host);
+                        if (p != null) {
+                            zoneKickUntil.put(p.nodeId, now + 10000L);
+                            zoneKickSentMs.put(p.nodeId, now);
+                            zoneKickHideUntil.put(p.nodeId, now + 10000L);
+                            sendZoneKickLocked(p.nodeId, p.host, "不在私域白名单");
+                        }
+                        Log.i(TAG, "「" + inv.name + "」同意加入但不在私域白名单，已拒绝");
+                    } else {
+                        Log.i(TAG, "「" + inv.name + "」已同意加入私域");
+                    }
+                } else {
+                    String reason = o.optString("reason", "对方拒绝邀请");
+                    Log.i(TAG, "「" + inv.name + "」拒绝加入私域：" + reason);
+                }
+                return;
+            }
+            if ("zone_apply".equals(t)) {
+                // ★ 2.75（用户第 1 条）：私域只能由服务端邀请加入，主动申请一律拒绝（兼容旧端提示）。
+                sendZoneReplyLocked("zone_apply_resp", req, "reject",
+                        "私域只能由服务端邀请加入，不支持主动申请", fromId, host);
+                return;
+            }
+            if ("zone_apply_resp".equals(t)) {
+                ZoneReq oa = zoneOutApply;
+                if (oa == null || oa.req != req) {
+                    return;
+                }
+                zoneOutApply = null;
+                String action = o.optString("action", "").trim().toLowerCase(Locale.US);
+                if ("accept".equals(action)) {
+                    joinZoneLocked(oa.peer, host.isEmpty() ? oa.host : host, oa.name,
+                            o.optInt("port", 0));
+                } else {
+                    String reason = o.optString("reason", "服务端拒绝加入申请");
+                    zoneApplyError = "加入私域被拒绝：" + reason;
+                    Log.i(TAG, zoneApplyError);
+                }
+                return;
+            }
+            if ("zone_port".equals(t)) {
+                // ★ 2.54：服务端协商私域专用端口 → 成员统一切换收发端口。
+                if (!zoneJoined() || !fromId.equals(zoneMaster)) {
+                    return;
+                }
+                int p = o.optInt("port", 0);
+                if (p >= 1024 && p <= 65534) {
+                    applyPrivatePortLocked(p);
+                }
+                return;
+            }
+            if ("zone_role".equals(t)) {
+                // ★ 2.54.3：同一域内任意设备都能把本机切到 激活/出声（控制哪台设备出声哪台才出声）。
+                if (!zoneOn || zoneState <= 0) {
+                    return;
+                }
+                Discovery.Peer fp = peerByNode(fromId);
+                if (fp == null) {
+                    fp = peerByHost(host);
+                }
+                if (fp == null || !fp.zoneOn || fp.zoneState <= 0 || !zonePeerAllowed(fp)) {
+                    return;
+                }
+                int st = o.optInt("state", 0);
+                if (st == 1 || st == 2) {
+                    changeZoneRoleLocked(st, zoneMic);
+                    Log.i(TAG, "「" + name + "」将本机域角色设为 " + (st == 2 ? "出声" : "激活"));
+                }
+                return;
+            }
+            if ("zone_vol".equals(t)) {
+                // ★ 2.54.3：对端把「我」的域音量改了（音量在所有域设备间同步）。
+                if (!zoneOn || zoneState <= 0) {
+                    return;
+                }
+                Discovery.Peer fp = peerByNode(fromId);
+                if (fp == null) {
+                    fp = peerByHost(host);
+                }
+                if (fp == null || !fp.zoneOn || fp.zoneState <= 0 || !zonePeerAllowed(fp)) {
+                    return;
+                }
+                double dv = o.optDouble("vol", Double.NaN);
+                if (Double.isNaN(dv) || dv < 0 || dv > 2.0001) {
+                    return;
+                }
+                float v = (float) Math.max(0f, Math.min(2f, dv));
+                if (Math.abs(v - zoneLocalGain) > 0.001f) {
+                    applyZoneLocalGainLocked(v);
+                    Log.i(TAG, "「" + name + "」把本机域音量调到 " + Math.round(v * 100) + "%");
+                }
+                return;
+            }
+            if ("zone_kick".equals(t)) {
+                if (!zoneJoined() || !fromId.equals(zoneMaster)) {
+                    return;
+                }
+                String reason = o.optString("reason", "");
+                zoneMaster = "";
+                zonePort = 0;
+                zonePortError = "";
+                zoneOutApply = null;
+                zoneInvites.clear();
+                zoneApplyError = "已被服务端移出私域" + (reason.isEmpty() ? "" : "：" + reason);
+                zoneMasterMissingSince = 0;
+                zoneMasterNotServerSince = 0;
+                if (zoneOn) {
+                    backToPublicLocked();
+                } else if (zoneState > 0) {
+                    exitZoneLocked();
+                } else {
+                    syncZoneBeaconLocked();
+                }
+                Log.i(TAG, zoneApplyError);
+                return;
+            }
+            if ("zone_leave".equals(t)) {
+                if (!zoneServer) {
+                    return;
+                }
+                java.util.Iterator<Map.Entry<Long, ZoneReq>> it = zoneOutInvites.entrySet().iterator();
+                while (it.hasNext()) {
+                    ZoneReq z = it.next().getValue();
+                    if (fromId.equals(z.peer) || (!host.isEmpty() && host.equals(z.host))) {
+                        it.remove();
+                    }
+                }
+                java.util.Iterator<Map.Entry<Long, ZoneReq>> ait = zoneApplies.entrySet().iterator();
+                while (ait.hasNext()) {
+                    ZoneReq z = ait.next().getValue();
+                    if (fromId.equals(z.peer) || (!host.isEmpty() && host.equals(z.host))) {
+                        ait.remove();
+                    }
+                }
+                Log.i(TAG, "「" + name + "」已退出私域");
+            }
+        }
+    }
+
+    private void sendZoneReplyLocked(String type, long req, String action, String reason,
+                                     String peerId, String host) {
+        sendZoneReplyLocked(type, req, action, reason, peerId, host, 0);
+    }
+
+    private void sendZoneReplyLocked(String type, long req, String action, String reason,
+                                     String peerId, String host, int port) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("t", type);
+            o.put("req", req);
+            o.put("action", action);
+            o.put("reason", reason == null ? "" : reason);
+            if (port > 0) {
+                o.put("port", port);
+            }
+            sendZoneCtl(o, peerId, host);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 私域维护：邀请/申请重发与超时、移出重试、白名单强制执行、服务端离线自动退出。 */
+    private void zoneTick() {
+        long now = SystemClock.elapsedRealtime();
+        synchronized (lock) {
+            java.util.Iterator<Map.Entry<Long, ZoneReq>> invIt = zoneInvites.entrySet().iterator();
+            while (invIt.hasNext()) {
+                if (now - invIt.next().getValue().atMs > 15000L) {
+                    invIt.remove();
+                }
+            }
+            // ★ 2.75（用户第 3 条）：互为白名单的邀请自动接受（类似智连），无需用户手动点。
+            for (ZoneReq z : new ArrayList<ZoneReq>(zoneInvites.values())) {
+                if (z.mutual) {
+                    Log.i(TAG, "互为白名单：自动接受「" + z.name + "」的私域邀请");
+                    zoneRespondInvite(z.req, true);
+                }
+            }
+            java.util.Iterator<Map.Entry<Long, ZoneReq>> appIt = zoneApplies.entrySet().iterator();
+            while (appIt.hasNext()) {
+                if (now - appIt.next().getValue().atMs > 120000L) {
+                    appIt.remove();
+                }
+            }
+            String me = localNodeId();
+            java.util.Iterator<Map.Entry<Long, ZoneReq>> oit = zoneOutInvites.entrySet().iterator();
+            while (oit.hasNext()) {
+                ZoneReq z = oit.next().getValue();
+                Discovery.Peer row = peerByNode(z.peer);
+                if (row != null && row.online() && me.equals(row.zoneMaster) && row.zoneState > 0) {
+                    oit.remove();
+                    Log.i(TAG, "「" + row.label() + "」已加入私域");
+                    continue;
+                }
+                if (now - z.atMs > 30000L) {
+                    oit.remove();
+                    Log.i(TAG, "邀请「" + z.name + "」超时未回应，已自动取消");
+                    continue;
+                }
+                if (now - z.lastSentMs >= 2000L) {
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("t", "zone_invite");
+                        o.put("req", z.req);
+                        o.put("port", zonePort);
+                        o.put("wl", z.wl ? 1 : 0);
+                        sendZoneCtl(o, z.peer, z.host);
+                    } catch (Throwable ignored) {
+                    }
+                    z.lastSentMs = now;
+                }
+            }
+            ZoneReq oa = zoneOutApply;
+            if (oa != null) {
+                Discovery.Peer srv = peerByNode(oa.peer);
+                if (srv == null || !srv.online() || !srv.zoneServer) {
+                    zoneOutApply = null;
+                    zoneApplyError = "申请加入失败：该私域服务端已离线或已关闭";
+                    Log.i(TAG, zoneApplyError);
+                } else if (now - oa.atMs > 25000L) {
+                    zoneOutApply = null;
+                    zoneApplyError = "申请加入超时（服务端未处理），请稍后重试";
+                    Log.i(TAG, zoneApplyError);
+                } else if (now - oa.lastSentMs >= 2000L) {
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("t", "zone_apply");
+                        o.put("req", oa.req);
+                        sendZoneCtl(o, oa.peer, oa.host);
+                    } catch (Throwable ignored) {
+                    }
+                    oa.lastSentMs = now;
+                }
+            }
+            java.util.Iterator<Map.Entry<String, Long>> kit = zoneKickUntil.entrySet().iterator();
+            while (kit.hasNext()) {
+                Map.Entry<String, Long> e = kit.next();
+                String key = e.getKey();
+                Discovery.Peer p = peerByNode(key);
+                if (p == null || !p.online() || !me.equals(p.zoneMaster) || p.zoneState <= 0) {
+                    kit.remove();
+                    zoneKickSentMs.remove(key);
+                    continue;
+                }
+                if (now > e.getValue().longValue()) {
+                    kit.remove();
+                    zoneKickSentMs.remove(key);
+                    zoneKickHideUntil.remove(key);
+                    continue;
+                }
+                Long sent = zoneKickSentMs.get(key);
+                if (sent == null || now - sent.longValue() >= 2000L) {
+                    sendZoneKickLocked(key, p.host, "服务端已将设备移出私域");
+                    zoneKickSentMs.put(key, now);
+                }
+            }
+            java.util.Iterator<Map.Entry<String, Long>> hit = zoneKickHideUntil.entrySet().iterator();
+            while (hit.hasNext()) {
+                if (hit.next().getValue().longValue() <= now) {
+                    hit.remove();
+                }
+            }
+            if (zoneServer && !zoneWhitelist.isEmpty()) {
+                for (Discovery.Peer p : peers()) {
+                    if (p == null || !p.online() || p.zoneState <= 0 || !me.equals(p.zoneMaster)) {
+                        continue;
+                    }
+                    if (zoneWhitelistAllowsLocked(p) || zoneKickUntil.containsKey(p.nodeId)) {
+                        continue;
+                    }
+                    zoneKickUntil.put(p.nodeId, now + 10000L);
+                    zoneKickSentMs.put(p.nodeId, now);
+                    zoneKickHideUntil.put(p.nodeId, now + 10000L);
+                    sendZoneKickLocked(p.nodeId, p.host, "不在私域白名单");
+                }
+            }
+            if (!zoneServer && !zoneMaster.isEmpty() && zoneState > 0) {
+                Discovery.Peer srv = peerByNode(zoneMaster);
+                if (srv == null || !srv.online()) {
+                    zoneMasterNotServerSince = 0;
+                    if (zoneMasterMissingSince == 0) {
+                        zoneMasterMissingSince = now;
+                    } else if (now - zoneMasterMissingSince >= 12000L) {
+                        zoneMasterMissingSince = 0;
+                        leaveAfterMasterGoneLocked("私域服务端已离线，已自动退出私域");
+                    }
+                } else if (!srv.zoneServer) {
+                    zoneMasterMissingSince = 0;
+                    if (zoneMasterNotServerSince == 0) {
+                        zoneMasterNotServerSince = now;
+                    } else if (now - zoneMasterNotServerSince >= 6000L) {
+                        zoneMasterNotServerSince = 0;
+                        leaveAfterMasterGoneLocked("私域服务端已关闭，已自动退出私域");
+                    }
+                } else {
+                    zoneMasterMissingSince = 0;
+                    zoneMasterNotServerSince = 0;
+                }
+            }
+            // ★ 2.54：私域服务端周期性把专用端口私下发给每个在线成员（防漏收/后加入）。
+            if (zoneServer && "private".equals(zoneModeLocked()) && zonePort > 0
+                    && now - zonePortNotifyMs >= 2500L) {
+                notifyZonePortLocked();
+            }
+            // ★ 2.54.2：只有「出声」(state=2) 才播放域声音；激活（没点出声）停用接收器（仍可发送）。
+            //   每秒最多同步一次，插拔耳机/切换角色后自动启停。
+            if (zoneOn && zoneState > 0) {
+                long hpNow = SystemClock.elapsedRealtime();
+                if (hpNow - zoneHpSyncMs >= 1000L) {
+                    zoneHpSyncMs = hpNow;
+                    boolean wantPause = !zoneShouldPlayLocked();
+                    // ★ 2.54.3：同步各设备域音量到域接收器（每 500ms 最多一次）。
+                    if (hpNow - zonePeerGainSyncMs >= 500L) {
+                        zonePeerGainSyncMs = hpNow;
+                        syncZonePeerGainsLocked();
+                    }
+                    boolean listening = channelReceiver != null;
+                    boolean canListen = !"private".equals(zoneModeLocked()) || zonePort > 0;
+                    if (wantPause && listening) {
+                        stopChannelReceiver();
+                        Log.i(TAG, "域：激活（未点出声）→ 本机不播放域声音（仍可发送）");
+                    } else if (!wantPause && !listening && canListen) {
+                        stopChannelReceiver();
+                        ensureChannelReceiver();
+                        Log.i(TAG, "域：已切到出声 → 本机播放域声音");
+                    }
+                }
+            }
+        }
+    }
+
+    private void leaveAfterMasterGoneLocked(String text) {
+        zoneMaster = "";
+        zonePort = 0;
+        zonePortError = "";
+        zoneOutApply = null;
+        zoneInvites.clear();
+        zoneApplyError = text;
+        if (zoneOn) {
+            backToPublicLocked();
+        } else if (zoneState > 0) {
+            exitZoneLocked();
+        } else {
+            syncZoneBeaconLocked();
+        }
+        Log.i(TAG, text);
+    }
+
+    /**
+     * ★ 2026-12-20 用户要求：手机加入私域时，先尝试本手机和服务端电脑的蓝牙连接；
+     * 连不上则由已经常开的 WiFi 私域通路兜底（状态里会写明）。
+     */
+    private void zoneTryBluetoothFirst() {
+        zoneBtHost = "";
+        try {
+            final String me = localName();
+            List<Discovery.Peer> list = peers();
+            Discovery.Peer picked = null;
+            String master = zoneMaster;
+            // 先找服务端本人（最符合"与主持私域的电脑先走蓝牙"）。
+            if (master != null && !master.isEmpty()) {
+                for (Discovery.Peer p : list) {
+                    if (p != null && master.equals(p.nodeId) && btCandidate(p, me)) {
+                        picked = p;
+                        break;
+                    }
+                }
+            }
+            if (picked == null) {
+                for (Discovery.Peer p : list) {
+                    if (p != null && btCandidate(p, me)) {
+                        picked = p;
+                        break;
+                    }
+                }
+            }
+            if (picked != null) {
+                setBtWant(picked, true);
+                zoneBtHost = picked.host == null ? "" : picked.host;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "私域蓝牙优先请求失败（已走 WiFi）", t);
+            zoneBtHost = "";
+        }
+    }
+
+    private static boolean btCandidate(Discovery.Peer p, String me) {
+        String plat = p.platform == null ? "" : p.platform.toLowerCase(Locale.US);
+        return plat.contains("windows") && LinkPolicy.btNameMatches(me, p.btNames);
+    }
+
+    /** 域连接方式说明（界面显示：私域=专用端口；公域=自动互通）。 */
+    public String zoneLinkText() {
+        synchronized (lock) {
+            if (!zoneOn || zoneState <= 0) {
+                return "";
+            }
+            if ("public".equals(zoneModeLocked())) {
+                return "公域：所有打开域的设备自动声音互通（广播口 47832）";
+            }
+            String portTxt = zonePort > 0 ? ("专用端口 " + zonePort) : "等待服务端协商专用端口";
+            if (!zoneBtHost.isEmpty()) {
+                return "蓝牙优先：已请电脑连接本机蓝牙；连不上会自动走 WiFi（" + portTxt + "）";
+            }
+            return "WiFi 私域（" + portTxt + "）";
         }
     }
 
@@ -738,13 +3473,15 @@ public final class Engine {
      */
     public void setBroadcasting(boolean on) {
         synchronized (lock) {
+            if (zoneState > 0) {
+                return;  // 私域开启时广播发送由私域接管
+            }
             broadcastOn = on;
             syncSenderTargets();
             // ★ 第 2 档：广播也是"在送声"，第 2 档同样适用；关掉广播且没有逐台送声就还原音量。
             syncSilentVolume();
             if (!on && sendIds.isEmpty()) {
-                // 广播关了、也没有逐台送声 → 不再需要采本机声音，释放投屏授权。
-                releaseProjectionIfIdle();
+                // ★ 2.61：停广播不释放投屏授权（同上：整个 App 存活期间只授权一次）。
                 stopReceiverIfIdle();
             }
         }
@@ -760,12 +3497,26 @@ public final class Engine {
      * 当前对外的送声音档位：<b>0 = 没有任何声音在往外送</b>（既没点对点也没广播），
      * 1 = 送声+外放，2 = 送声+手机静音（音频**照常**继续发给电脑，只把本机媒体音量降到 0）。
      */
+    /**
+     * ★ 2.54.3：当前实际生效的送声档位。
+     * 域内：激活(zoneState!=2)=静音源（2：本机静音但采集照常发送），出声(zoneState==2)=外放档（1）。
+     * 域外：用户选的 sendModePref。
+     */
+    private int effectiveSendMode() {
+        // ★ 2.54.18：域内角色优先判（激活=静音源档 2 / 出声=外放档 1），
+        //   不会再被「刚进域时 sendIds/broadcastOn 还没同步」误判成 0 → 外放档。
+        if (zoneOn && zoneState > 0) {
+            return zoneState == 2 ? 1 : 2;
+        }
+        if (sendIds.isEmpty() && !broadcastOn) {
+            return 0;
+        }
+        return sendModePref == 2 ? 2 : 1;
+    }
+
     public int sendMode() {
         synchronized (lock) {
-            if (sendIds.isEmpty() && !broadcastOn) {
-                return 0;
-            }
-            return sendModePref == 2 ? 2 : 1;
+            return effectiveSendMode();
         }
     }
 
@@ -797,7 +3548,6 @@ public final class Engine {
                 sendIds.clear();
                 syncSenderTargets();
                 if (!broadcastOn) {
-                    releaseProjectionIfIdle();
                     stopReceiverIfIdle();
                 }
             } else if (changed) {
@@ -806,9 +3556,13 @@ public final class Engine {
             // ★ 第 2 档：真正的开关只在这一处；0/1 档一律恢复（不会把用户的音量留在 0）。
             syncSilentVolume();
             // ★ 2026-11-08：音量乘数跟着档位即时变化（外放档乘系统音量；静音档默认不乘）。
+            // ★ 2.54.3：域内按角色决定（激活=静音源档 2；出声=外放档 1）。
             AudioSend s = sender;
             if (s != null) {
-                s.setSendMode(m >= 2 ? 2 : 1);
+                // ★ 2.54.22：档位切换同时决定采音路线（外放档=投屏采集，静音档=Elevated 免弹窗），
+                //   setPreferProjection 会置 switchPending 让 captureLoop 原地重建采集。
+                s.setPreferProjection(needsProjectionForPlayback());
+                s.setSendMode(effectiveSendMode());
             }
             if (changed) {
                 saveSendMode();
@@ -818,7 +3572,7 @@ public final class Engine {
 
     /** 第 2 档对用户的一句话（UI 详情/长按用）。 */
     public static final String SEND_MODE_SILENT_NOTE =
-            "第 2 档：手机会静音（系统媒体音量临时降到 0），声音仍在完整传给电脑。"
+            "第 2 档：手机会静音（系统媒体临时静音，保留音量档位），声音仍在完整传给电脑。"
             + "退出 App、停止送声、切到第 0/1 档都会自动还原音量。"
             + "注意：手机其它 App 的媒体声音也会一起变哑 —— 本应用采集的就是系统媒体声，做不到只压一路。";
 
@@ -903,14 +3657,23 @@ public final class Engine {
 
     /** 手机界面/诊断报告里的一行中文（当前档位 + 策略 + 实际乘数）。 */
     public String volumeModeText() {
+        int mode = effectiveSendMode();     // ★ 2.54.3：域内按角色（激活=静音源 / 出声=外放）
+        if (mode == 0) {
+            mode = zoneOn ? (zoneState == 2 ? 1 : 2) : sendModePref;
+        }
         int volQ14 = SendVolume.q14(mediaVolumeRatio());
-        int mediaQ14 = SendVolume.mediaQ14(sendModePref, silentVolPolicy, volQ14, volQ14);
-        return SendVolume.text(sendModePref, silentVolPolicy, mediaQ14);
+        int mediaQ14 = SendVolume.mediaQ14(mode, silentVolPolicy, volQ14, volQ14);
+        return SendVolume.text(mode, silentVolPolicy, mediaQ14);
     }
 
     /** 当前实际生效的档位名（external/silent）—— 统计包用。 */
     public String volumeSource() {
-        return SendVolume.modeName(sendModePref);
+        // ★ 2.54.3：域内激活=静音源(silent) / 出声=外放(external)。
+        int mode = effectiveSendMode();
+        if (mode == 0) {
+            mode = zoneOn ? (zoneState == 2 ? 1 : 2) : sendModePref;
+        }
+        return SendVolume.modeName(mode);
     }
 
     /**
@@ -924,6 +3687,30 @@ public final class Engine {
      * 进程被杀/崩溃也不会把用户手机留在哑的状态；{@link #restoreSilentVolumeIfNeeded()}
      * 在下次启动时兜底还原。
      */
+    /**
+     * ★ 2.72：无线调试 REMOTE_SUBMIX 采音期间，本地静音由系统改道虚拟输出天然完成
+     * （媒体被路由到 remote_submix，扬声器/耳机听不到）；此时绝不能再去压 STREAM_MUSIC 索引，
+     * 否则会把 remote_submix 的设备音量索引一起置 0，助手采到的 PCM 全零（对端没声）。
+     */
+    private boolean elevatedHandlesSilence() {
+        try {
+            if (app == null || !ElevatedAdb.isUsable(app)) {
+                return false;
+            }
+            // 只有采「本机声音」才会启动 REMOTE_SUBMIX 助手；麦克风不需要这样静音。
+            if (!(sourceEnabled && sourceKind == AudioSend.SRC_PLAYBACK)) {
+                return false;
+            }
+            // ★ 2.54.18：必须真的在走 Elevated 采音（流已打开且在跑）才算“系统已改道虚拟输出”，
+            //   否则助手没起来/已回退投屏时跳过静音会让本机媒体直接外放。
+            AudioSend s = sender;
+            return s != null && s.isRunning() && s.hasElevatedCapture()
+                    && ElevatedAdb.isCapturing();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private void applySilentVolume(boolean on) {
         if (app == null) {
             return;
@@ -934,6 +3721,21 @@ public final class Engine {
                 return;
             }
             if (on) {
+                if (elevatedHandlesSilence()) {
+                    // 由 REMOTE_SUBMIX 改道实现本机静音；若之前已压过音量先还原，并确保没有 mute 标志。
+                    if (silentVolumeOn) {
+                        restoreSilentVolumeIfNeeded();
+                        silentVolumeOn = false;
+                    }
+                    try {
+                        if (am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                            am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                                    AudioManager.ADJUST_UNMUTE, 0);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    return;
+                }
                 android.content.SharedPreferences sp =
                         app.getSharedPreferences("audiomixing", Context.MODE_PRIVATE);
                 if (!sp.getBoolean(PREF_SILENT_ACTIVE, false)) {
@@ -944,24 +3746,34 @@ public final class Engine {
                             .putLong(PREF_SILENT_AT, System.currentTimeMillis())
                             .commit();          // 先落盘再静音：崩在下一行也能还原
                 } else {
-                    // ★ 2.29.3（复刻 2.18/2.26 的成功语义）：静音用 mute 标志，
-                    //   不再把 STREAM_MUSIC 清零。索引保留后，App 滑块/音量键调多少，
-                    //   这里就能读到多少，电脑那头才能连续跟随 0…1。
+                    // 用户/App 在静音期间把音量键调大了：把新值记成"最新意图"（供静音档乘数跟随），
+                    // 随后再钉回 0。★ 2.54.18：只在系统当前确实未静音（用户/App 真的调过）时更新，
+                    // 避免某些 ROM 把 mute 当成索引值读回时把旧值污染成极小值。
                     int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                    if (cur > 0) {
+                    if (cur > 0 && !am.isStreamMute(AudioManager.STREAM_MUSIC)) {
                         int user = sp.getInt(PREF_SILENT_ORIG, cur);
                         if (cur != user) {
                             sp.edit().putInt(PREF_SILENT_ORIG, cur).apply();
                         }
                     }
                 }
-                // 只压 mute 标志，不动音量索引；已经是 mute 就不再重复调。
+                // ★ 2.73：非无线调试路径（系统投屏 AudioPlaybackCapture / 麦克风）静音用
+                //   ADJUST_MUTE 静音标志，保留 STREAM_MUSIC 的音量索引不变。
+                //   2.72 曾把索引压到 0：投屏采集本身不受影响，但用户会看到系统媒体音量被
+                //   一直拉到最低（K90 现场），且每次压 0/还原还会和音量键打架。
+                //   投屏采集点在系统音量之前，mute 标志不影响采到的 PCM；REMOTE_SUBMIX 路径
+                //   已由上面的 elevatedHandlesSilence() 单独处理，绝不走这里。
                 if (!am.isStreamMute(AudioManager.STREAM_MUSIC)) {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                             AudioManager.ADJUST_MUTE, 0);
                 }
+                silentVolumeOn = true;
             } else {
+                if (!silentVolumeOn) {
+                    return;
+                }
                 restoreSilentVolumeIfNeeded();
+                silentVolumeOn = false;
             }
         } catch (Throwable t) {
             Log.w(TAG, "第 2 档音量切换失败（不改用户音量，如实记录）：" + t);
@@ -982,12 +3794,15 @@ public final class Engine {
             int orig = sp.getInt(PREF_SILENT_ORIG, -1);
             AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
             if (am != null) {
-                // 先解除 mute，再把索引还原到最后一次设定值。
+                // ★ 2.54.18：只解除静音，让系统恢复最后可听音量；只有系统解除后仍为 0
+                //   时才补设保存值。旧实现无条件 setStreamVolume(orig)，若保存值被历史
+                //   静音/音量键污染成极小值，会把手机音量整体拉到极低（K90 现场）。
                 if (am.isStreamMute(AudioManager.STREAM_MUSIC)) {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                             AudioManager.ADJUST_UNMUTE, 0);
                 }
-                if (orig >= 0) {
+                int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                if (cur <= 0 && orig > 0) {
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, orig, 0);
                 }
             }
@@ -1007,8 +3822,14 @@ public final class Engine {
      * 只在 `syncSilentVolume` 里判条件，真正的 setStreamVolume 仍集中在 {@link #applySilentVolume}。
      */
     private void syncSilentVolume() {
-        // 只有"真的在送"才压音量：目标都掉线/蓝牙断了/音源没授权时，手机不该继续哑着。
-        applySilentVolume(sendModePref == 2 && sendingActive && sourceEnabled);
+        // ★ 2.54.3：进入域后所有设备默认没有声音 ——
+        //   激活(zoneState!=2)：静音源（系统媒体静音，采集照常把本机声音发到域里）；
+        //   出声(zoneState==2)：取消静音，本机播放整个域混合声。
+        //   域外仍按用户选的送声档位（只有真的在送才压音量）。
+        boolean zoneSilent = zoneOn && zoneState > 0 && zoneState != 2;
+        boolean want = zoneOn ? (zoneSilent && sourceEnabled)
+                : (sendModePref == 2 && sendingActive && sourceEnabled);
+        applySilentVolume(want);
     }
 
     /**
@@ -1024,11 +3845,17 @@ public final class Engine {
      */
     private void silentVolumeTick() {
         try {
-            boolean should = sendModePref == 2 && sourceEnabled;
             AudioSend s = sender;
             boolean running = s != null && s.isRunning();
             sendingActive = running;
-            applySilentVolume(should && running);
+            boolean should;
+            if (zoneOn) {
+                // ★ 2.54.3：域内激活=静音源（即使发送还没起来本机也先静音）；出声=不静音。
+                should = zoneState > 0 && zoneState != 2 && sourceEnabled;
+            } else {
+                should = sendModePref == 2 && sourceEnabled && running;
+            }
+            applySilentVolume(should);
         } catch (Throwable t) {
             // 跟踪失败绝不能影响统计/音频线程
         }
@@ -1064,9 +3891,25 @@ public final class Engine {
         //   只要目标里还有一台老电脑，就整条链路发老包 —— 老电脑不能因为多出的 8 字节
         //   听到"开头 8 个字节被吃掉"的杂音。这是向后兼容的硬要求。
         boolean extOk = targetsSupportExt(eps);
+        // ★ 2.50：Opus 只在**所有目标**都声明能解（opus_rx:1）时启用；老电脑/手填 IP 一律 PCM16。
+        boolean opusOk = targetsSupportOpusRx(eps);
         if (s != null) {
             s.setSelfOriginId(selfOriginId());
             s.setExtEnabled(extOk);
+            s.setOpusEnabled(opusOk);
+        }
+        // ★ 2.56 真机实测：私域默认送「设备媒体声」，但还没拿到 MediaProjection 授权时
+        //   AudioSend.openCapture 会失败退出；旧代码每个 150ms tick 都新建一个 AudioSend
+        //   重试，导致 WifiLock 狂刷 + 第 2 档静音标记反复压缩/还原（音量 spam）。
+        //   没授权就先不启动采集，等 onProjectionGranted 再重建；已有 sender 也停掉。
+        if (sourceKind == AudioSend.SRC_PLAYBACK && projection == null
+                && !canUseElevatedForCapture()) {
+            sendingActive = false;
+            syncSilentVolume();
+            if (s != null) {
+                stopSender();
+            }
+            return;
         }
         if (eps.isEmpty()) {
             // ★ 第 2 档：没有收包人了（关机/换网/蓝牙断）→ 还原音量，别让手机白哑着。
@@ -1081,14 +3924,27 @@ public final class Engine {
             return;
         }
         if (s == null || !s.isRunning()) {
+            long nowMs = SystemClock.elapsedRealtime();
+            if (s != null && nowMs - lastSenderStartAttemptMs < 1500L) {
+                // 上一次启动刚失败（比如采集被占/权限被收回）：1.5 秒内不重复重建。
+                sendingActive = false;
+                syncSilentVolume();
+                return;
+            }
+            lastSenderStartAttemptMs = nowMs;
             try {
                 // 用不带目标的构造：采集只有一份，目标随后由 setTargets 给。
                 AudioSend fresh = new AudioSend(app);
                 fresh.setGain(volume);
+                fresh.setSendKeyVolume(sendKeyVolume);
+                // ★ 2.54.20：域内出声播放改走系统投屏授权采集（避免 REMOTE_SUBMIX 改道媒体）。
+                fresh.setPreferProjection(needsProjectionForPlayback());
                 fresh.setSelfOriginId(selfOriginId());
                 fresh.setExtEnabled(extOk);
+                fresh.setOpusEnabled(opusOk);
                 // ★ 2026-11-08：音量乘数跟着送声档位走（外放档乘系统音量、静音档默认不乘）。
-                fresh.setSendMode(sendModePref);
+                // ★ 2.54.3：域内按角色（激活=静音源档 2 / 出声=外放档 1）。
+                fresh.setSendMode(effectiveSendMode());
                 fresh.setSilentVolPolicy(silentVolPolicy);
                 // ★ 把"送什么声音"接上：音源 + 本机声音的授权。
                 //   拿不到授权、或低于 Android 10 时，AudioSend 自己会退回麦克风并记下原因，
@@ -1171,38 +4027,92 @@ public final class Engine {
         return true;
     }
 
+    /**
+     * ★ 2.50：这些发送目标是否**全部**在信标里声明能解 Opus（{@code opus_rx:1}）。
+     *
+     * <p>和 {@link #targetsSupportExt(List)} 同一个口径：只认发现列表里同一 host 的那台；
+     * 有一台找不到或不支持就整条链路用 PCM16。手填 IP 的电脑没有信标 → 永远 PCM16。
+     * 这是向后兼容的硬要求：老电脑收到 Opus 负载只会当坏包丢掉，症状是"完全没声音"。
+     */
+    private boolean targetsSupportOpusRx(List<String> eps) {
+        if (eps == null || eps.isEmpty()) {
+            return false;
+        }
+        Discovery d = discovery;
+        List<Discovery.Peer> peers = d == null ? null : d.peers();
+        if (peers == null || peers.isEmpty()) {
+            return false;
+        }
+        for (String ep : eps) {
+            if (ep == null) {
+                return false;
+            }
+            int colon = ep.lastIndexOf(':');
+            String host = colon > 0 ? ep.substring(0, colon).trim() : ep.trim();
+            boolean found = false;
+            for (Discovery.Peer p : peers) {
+                if (p != null && p.host != null && p.host.equalsIgnoreCase(host)) {
+                    found = true;
+                    if (!p.opusRx) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private List<String> collectSendTargets() {
         List<String> out = new ArrayList<String>();
         long nowMs = SystemClock.elapsedRealtime();
         StringBuilder gone = new StringBuilder();
 
         // ① 发现层看得见的设备：能看见 = 它活着（信标就是活性证据）
+        boolean inZone = zoneInDomain();
         for (Discovery.Peer p : peers()) {
             if (p == null || p.host == null || p.host.isEmpty()) {
                 continue;
             }
+            // ★ 2.75（用户第 2 条）：开启域或私域的设备不支持点对点与广播；
+            //   本机在域中只和同域成员走域通道；本机不在域中时域设备不进入点对点/广播目标。
+            boolean zoneAllowed = inZone ? zonePeerAllowed(p) : zoneModeOfPeer(p).isEmpty();
             String id = idOf(p);
-            if (!broadcastOn && !sendIds.contains(id)) {
-                continue;
+            boolean wantsP2p = sendIds.contains(id) && !inZone && !isPublicZonePeer(p);
+            boolean wantsZone = broadcastOn && zoneAllowed;
+            if (!wantsP2p && !wantsZone) {
+                continue;   // ★ 2.60：域声音只发给同一私域成员/公域设备，不泄漏给局域网其它设备
             }
             sendHosts.put(id, p.host);
             sendLastAliveMs.put(id, nowMs);
             // ★ 2.42.2（第 2 条）：广播和点对点走各自独立的端口。
             //   广播 → 对端的 broadcast_port（47832）；点对点 → audio_port（47831）。
             //   老版本对端不公布广播口时**不回落** audio_port，否则端口隔离又失效了。
-            if (broadcastOn) {
+            if (wantsZone) {
                 int bp = p.broadcastPort;
+                boolean priv = inZone && "private".equals(zoneMode());
+                if (priv) {
+                    // ★ 2.54：私域声音只走私域专用端口（服务端协商/用户指定），不再走 47832。
+                    bp = zonePort;
+                    if (bp <= 0) {
+                        // 等待服务端协商专用端口：只跳过域广播这一份，点对点照发。
+                        bp = 0;
+                    }
+                }
                 if (bp > 0) {
                     String ep = p.host + ":" + bp;
                     if (!out.contains(ep)) {
                         out.add(ep);
                     }
-                } else {
+                } else if (!(inZone && "private".equals(zoneMode()))) {
                     gone.append("「").append(p.name).append("」版本过旧，没有广播端口（47832），")
                             .append("这次不给它发广播；请升级对端。\n");
                 }
             }
-            if (sendIds.contains(id)) {
+            if (wantsP2p) {
                 int port = p.audioPort > 0 ? p.audioPort : Proto.DEFAULT_AUDIO_PORT;
                 String ep = p.host + ":" + port;
                 if (!out.contains(ep)) {
@@ -1341,13 +4251,23 @@ public final class Engine {
      */
     public String bandwidthText() {
         int n = Math.max(1, sendTargetCount());
+        AudioSend s = sender;
+        if (s != null && s.opusActive()) {
+            // ★ 2.50：Opus 128kbps + 28 字节包头 + 8 字节扩展段，每 10ms 一包。
+            double perSec = (Proto.HEADER_SIZE + Proto.EXT_SIZE
+                    + OpusSoundEncoder.expectedPacketBytes()) * 100.0;
+            double total = n * perSec / 1048576.0;
+            return String.format(java.util.Locale.US,
+                    "Opus %dkbps：每台约 %.1f KB/s；%d 台合计约 %.2f MB/s。",
+                    OpusSoundEncoder.BITRATE / 1000, perSec / 1024.0, n, total);
+        }
         double mbPerSec = n * (Proto.SAMPLE_RATE * Proto.CHANNELS * 2) / 1048576.0;
-        String s = String.format(java.util.Locale.US,
+        String t = String.format(java.util.Locale.US,
                 "每台约 0.19 MB/s（1.5 Mbit/s）；%d 台合计约 %.2f MB/s。", n, mbPerSec);
         if (n >= 4) {
-            s += "⚠ 目标较多：包会被拆成 IP 分片、空口占用也成倍增加，可能卡顿。";
+            t += "⚠ 目标较多：包会被拆成 IP 分片、空口占用也成倍增加，可能卡顿。";
         }
-        return s;
+        return t;
     }
 
     /** 当前实际送给了几台。 */
@@ -1506,7 +4426,11 @@ public final class Engine {
             Set<String> all = new LinkedHashSet<String>(listenIds);
             all.addAll(sendIds);
             if (broadcastOn) {
+                boolean inZone = zoneOn && zoneState > 0;
                 for (Discovery.Peer p : peers()) {
+                    if (inZone && !zonePeerAllowed(p)) {
+                        continue;   // ★ 2.54：域里只统计真正互通的成员（公域设备/同私域成员）
+                    }
                     all.add(idOf(p));
                 }
             }
@@ -1642,6 +4566,10 @@ public final class Engine {
                 sourceStopReason = why.length() > 0 ? why : "你手动停止了采集";
                 sendIds.clear();
                 broadcastOn = false;
+                // ★ 2.54.24：停掉音源时把还在等投屏授权的待办一并作废，避免授权回来
+                //   又把 sourceEnabled 打开、自动继续送声/广播（用户已经说不要了）。
+                pendingSendId = "";
+                pendingBroadcastOn = false;
             }
             AudioSend s = sender;
             if (on && s != null) {
@@ -1653,15 +4581,10 @@ public final class Engine {
                 }
             }
             syncSenderTargets();
-            // ★ 2026-11-01 真机：关闭 App 后系统仍挂着「乐桥AUDIO MIXING 正在获取屏幕」，
-            //   卸载后也还在。根因是 MediaProjection 被刻意长期持有，只有 Engine.stop()
-            //   才释放；而前台服务是 START_STICKY、界面关了它还活着。
-            //   现在只要不再采「本机声音」（手动停止 / 切到麦克风），就立刻 stop() 掉授权：
-            //   系统那条「屏幕共享中」随之消失。下次再选本机声音＝重新弹一次系统授权，
-            //   这是隐私上正确的代价。
-            if (!on || sourceKind != AudioSend.SRC_PLAYBACK) {
-                releaseProjection();
-            }
+            // ★ 2.61（用户要求「手机软件只弹一次，而不是每次使用音频都弹出」）：
+            //   关闭采集/切到麦克风都不再释放 MediaProjection。授权留在 App 进程里，
+            //   下次切回「本机声音」或进入私域直接复用；只有系统收回授权、
+            //   或整个服务停止（用户退出 App / 系统回收）时才释放。
             if (!on) {
                 stopReceiverIfIdle();
             }
@@ -1671,6 +4594,17 @@ public final class Engine {
     /** 这台机器支不支持采本机声音（Android 10+）。 */
     public boolean playbackSupported() {
         return AudioSend.playbackSupported();
+    }
+
+    /**
+     * ★ 2.75：用户点了「重试无线调试」或刚配对回来 → 立刻重新尝试启动发送端/对齐静音，
+     * 不用等下一次目标变化或 30 秒冷却自动过期。
+     */
+    public void retrySenderNow() {
+        synchronized (lock) {
+            syncSenderTargets();
+            syncSilentVolume();
+        }
     }
 
     public boolean hasProjection() {
@@ -1960,6 +4894,173 @@ public final class Engine {
         }
     }
 
+    /**
+     * ★ 2.52.18：跟随电脑主题（亮暗 + 预设色/自定义两色 + 渐变）。
+     * 取第一台在线且带主题的电脑；调 {@link Palette#applyFromPc} 真正套用，
+     * 变了会递增 Palette.revision，界面层看到后重建一次。
+     */
+    /**
+     * ★ 2.54.4：主题只跟随「有音频连接」的设备（不再抓局域网第一台电脑就同步）：
+     * <ul>
+     *   <li>域内：私域成员跟随服务端（master）主题；本机是服务端时以本机主题为准；
+     *       公域跟随域内连接的最新主题电脑。</li>
+     *   <li>点对点：只算正在收听/送声/广播的电脑；同时连着 A/B 两台电脑时，
+     *       选它们中「最后一次改主题（themeTs 最大）」的那套，并把该主题发给其余电脑（三端一致）。</li>
+     * </ul>
+     */
+    public void applyFollowedTheme() {
+        try {
+            Discovery.Peer chosen = null;
+            java.util.List<Discovery.Peer> connected = new java.util.ArrayList<Discovery.Peer>();
+            for (Discovery.Peer p : peers()) {
+                if (p == null || !p.online() || !isComputerPeer(p) || !p.themeSeen) {
+                    continue;
+                }
+                if (!peerThemeConnected(p)) {
+                    continue;
+                }
+                connected.add(p);
+                if (chosen == null || p.themeTs > chosen.themeTs) {
+                    chosen = p;
+                }
+            }
+            if (chosen == null) {
+                return;
+            }
+            Palette.applyFromPc(app, chosen.themeMode, chosen.themeBase, chosen.themeCustom,
+                    chosen.themeC1, chosen.themeC2, chosen.themeGradient,
+                    chosen.themeFlow, chosen.themeFlowSpeed, chosen.themeFlowC1, chosen.themeFlowC2);
+            if (chosen.themeTs <= 0) {
+                return;
+            }
+            StringBuilder sig = new StringBuilder(chosen.nodeId).append('#').append(chosen.themeTs);
+            for (Discovery.Peer p : connected) {
+                sig.append('|').append(p.nodeId).append('=').append(p.themeTs);
+            }
+            String key = sig.toString();
+            if (key.equals(lastThemeSyncKey)) {
+                return;
+            }
+            lastThemeSyncKey = key;
+            for (Discovery.Peer p : connected) {
+                if (p == chosen) {
+                    continue;
+                }
+                if (p.themeTs >= chosen.themeTs && sameThemeFields(p, chosen)) {
+                    continue;
+                }
+                sendThemeSyncTo(p, chosen);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "跟随电脑主题失败（已忽略）", t);
+        }
+    }
+
+    private String lastThemeSyncKey = "";
+
+    /**
+     * 这台电脑现在和手机有没有「实际音频流动」（★ 2.69 从配置开关改成看真实链路）：
+     * <ul>
+     *   <li>本机真的在收它的声音（点对点 / 域 / 广播任一接收器最近 1 秒内有包）→ 是；</li>
+     *   <li>本机在给它送声 / 广播 / 在域里送声，且对端统计确认正在收到我的包（新鲜且 recv&gt;0）→ 是；</li>
+     *   <li>只是本机「一厢情愿」点了送声（例如对方开着域、根本不收点对点包）→ 否。</li>
+     * </ul>
+     */
+    private boolean peerAudioFlowing(Discovery.Peer p) {
+        if (p == null || p.host == null || p.host.isEmpty()) {
+            return false;
+        }
+        if (actuallyReceivingFrom(p.host)) {
+            return true;
+        }
+        boolean sendingToIt = broadcastOn || isSending(p);
+        if (!sendingToIt) {
+            return false;
+        }
+        Diagnosis.PeerStats ps = peerStats(p.host);
+        if (ps == null) {
+            return false;
+        }
+        long now = SystemClock.elapsedRealtime();
+        return ps.fresh(now) && ps.recv > 0;
+    }
+
+    /** 本机任一接收器（点对点主接收器或域/广播接收器）最近是否真的收到这台设备的音频包。 */
+    private boolean actuallyReceivingFrom(String host) {
+        try {
+            AudioRecv r = receiver;
+            if (r != null && r.receivingFrom(host)) {
+                return true;
+            }
+            AudioRecv c = channelReceiver;
+            return c != null && c.receivingFrom(host);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 这台电脑现在和手机有没有音频连接（域成员 / 点对点收听或送声 / 广播或听广播）。 */
+    private boolean peerThemeConnected(Discovery.Peer p) {
+        if (p == null || !p.online()) {
+            return false;
+        }
+        if (zoneOn && zoneState > 0) {
+            if (zoneServer && !zoneJoined()) {
+                return false;   // 本机是私域服务端：以本机主题为准，不跟随成员
+            }
+            if ("private".equals(zoneModeLocked()) && zoneJoined()) {
+                String m = zoneMaster == null ? "" : zoneMaster;
+                if (m.isEmpty() || !(m.equals(p.nodeId) || m.equals(p.deviceId))) {
+                    return false;
+                }
+                return peerAudioFlowing(p);
+            }
+            if (!(p.zoneOn && p.zoneState > 0 && zonePeerAllowed(p))) {
+                return false;
+            }
+            return peerAudioFlowing(p);
+        }
+        // ★ 2.69：点对点/广播/听广播同样只认真实流动，不再因为「本机点了送声」就一厢情愿跟随主题。
+        return peerAudioFlowing(p);
+    }
+
+    private static boolean sameThemeFields(Discovery.Peer a, Discovery.Peer b) {
+        return a != null && b != null
+                && eq(a.themeMode, b.themeMode) && eq(a.themeBase, b.themeBase)
+                && a.themeCustom == b.themeCustom && eq(a.themeC1, b.themeC1)
+                && eq(a.themeC2, b.themeC2) && a.themeGradient == b.themeGradient
+                && a.themeFlow == b.themeFlow && a.themeFlowSpeed == b.themeFlowSpeed
+                && eq(a.themeFlowC1, b.themeFlowC1) && eq(a.themeFlowC2, b.themeFlowC2);
+    }
+
+    private static boolean eq(String a, String b) {
+        return (a == null ? "" : a).equals(b == null ? "" : b);
+    }
+
+    /** ★ 2.54.4：把最新主题同步给同连接的其它电脑（PC 端按 ts 只采纳更新的，不回环）。 */
+    private void sendThemeSyncTo(Discovery.Peer target, Discovery.Peer src) {
+        try {
+            JSONObject th = new JSONObject();
+            th.put("appearance", src.themeMode);
+            th.put("base", src.themeBase);
+            th.put("custom", src.themeCustom);
+            th.put("c1", eq(src.themeC1, null) ? "" : src.themeC1);
+            th.put("c2", eq(src.themeC2, null) ? "" : src.themeC2);
+            th.put("gradient", src.themeGradient);
+            th.put("flow", src.themeFlow);
+            th.put("flow_speed", src.themeFlowSpeed);
+            th.put("flow_c1", eq(src.themeFlowC1, null) ? "" : src.themeFlowC1);
+            th.put("flow_c2", eq(src.themeFlowC2, null) ? "" : src.themeFlowC2);
+            JSONObject o = new JSONObject();
+            o.put("t", "theme");
+            o.put("req", (int) (System.currentTimeMillis() & 0x7fffffff));
+            o.put("ts", src.themeTs);
+            o.put("theme", th);
+            sendZoneCtl(o, target.nodeId, target.host);
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 面板上的一行字：手机只显示「自动跟随电脑」和当前结果。 */
     public String qualityStateText() {
         String eff = effectiveQuality();
@@ -2042,10 +5143,16 @@ public final class Engine {
         pendingSendId = (p == null) ? "" : idOf(p);
     }
 
+    /** ★ 2.54.22：外放档广播我的声音前等投屏授权；授权回来后自动打开广播。 */
+    public void requestBroadcastWithPlayback() {
+        pendingBroadcastOn = true;
+    }
+
     /** 用户放弃了授权（关掉了系统窗口/点了拒绝）：把待办清掉，别让界面一直转圈。 */
     public void cancelPendingSend(String why) {
         String id = pendingSendId;
         pendingSendId = "";
+        pendingBroadcastOn = false;
         if (id != null && id.length() > 0) {
             lastSendError = (why == null || why.length() == 0) ? "没有拿到送本机声音的授权" : why;
         }
@@ -2067,18 +5174,10 @@ public final class Engine {
             return;
         }
         String target;
+        boolean wantBroadcast;
         synchronized (lock) {
-            // ★ 2026-11-01：授权弹窗还开着时用户已经关掉了「本机声音」/停止采集 →
-            //   这张授权回来也不能留：立刻 stop 掉，否则又会出现"已经停了，
-            //   系统却一直显示正在获取屏幕"。
-            if (!sourceEnabled) {
-                try {
-                    p.stop();
-                } catch (Throwable ignored) {
-                }
-                projectionError = "授权回来时采集已经停止，已立即关闭投屏授权";
-                return;
-            }
+            // ★ 2.61：授权照样保存并长期复用。以前如果弹窗期间用户关了「本机声音」就 p.stop()，
+            //   导致下一次用音频又要重新弹系统窗；现在保留授权，源停着也不影响以后热切回来。
             projection = p;
             projectionError = "";
             sourceStopReason = "";
@@ -2091,6 +5190,8 @@ public final class Engine {
             }
             target = (pendingSendId == null) ? "" : pendingSendId;
             pendingSendId = "";
+            wantBroadcast = pendingBroadcastOn;
+            pendingBroadcastOn = false;
             // ★ 用户点了系统授权窗口 = 明确要本机声音：把音源开关打开，再热切到本机声音。
             if (sourceKind == AudioSend.SRC_PLAYBACK) {
                 sourceEnabled = true;
@@ -2107,7 +5208,11 @@ public final class Engine {
             // 授权到位后重建一次发送端：之前没授权时它打不开，现在能采了。
             syncSenderTargets();
         }
-        if (target.length() > 0) {
+        if (wantBroadcast) {
+            setBroadcasting(true);         // ★ 2.54.22：外放档广播等授权的那次，现在开始广播
+            return;
+        }
+        if (target.length() > 0 && sourceEnabled) {
             Discovery.Peer t = findById(target);
             if (t != null && t.host != null && !t.host.isEmpty()) {
                 setSending(t, true);       // 授权前用户点的那一台：现在真的开始送
@@ -2124,6 +5229,7 @@ public final class Engine {
         synchronized (lock) {
             projectionError = msg;
             pendingSendId = "";
+            pendingBroadcastOn = false;
             AudioSend s = sender;
             if (s != null) {
                 try {
@@ -2149,6 +5255,9 @@ public final class Engine {
         synchronized (lock) {
             boolean wasGranted = projection != null;
             projection = null;
+            // ★ 2.54.24：授权被系统收回同样作废等授权的待办（否则下次授权会莫名续送/续广播）。
+            pendingSendId = "";
+            pendingBroadcastOn = false;
             if (wasGranted) {
                 projectionError = "系统收回了「录制/投射」授权（在状态栏点了停止，或被别的 App 抢走）";
             }
@@ -2168,19 +5277,12 @@ public final class Engine {
     }
 
     /**
-     * 没有实际采集需求时释放投屏授权。
-     *
-     * <p>判据必须看"发送端是否真的在跑"，不能只看用户选的音源：
-     * 用户可能选了「本机声音」但所有目标都离线，此时 `sender == null`，
-     * 继续持有 MediaProjection 只会让系统那条「屏幕共享中」白白挂着。
+     * ★ 2.61：旧版本在「停止送声 / 停止广播 / 切走音源」时调用它释放投屏授权，
+     * 结果每次再用音频都要重新弹一次系统窗口（用户明确要求只弹一次）。
+     * 现在保留为空操作，授权只在系统收回或整个 App/服务停止时释放。
      */
     private void releaseProjectionIfIdle() {
-        if (projection == null) {
-            return;
-        }
-        if (sourceEnabled && sourceKind == AudioSend.SRC_PLAYBACK && sender == null) {
-            releaseProjection();
-        }
+        // 故意不释放：见 applySourceState / setSending / setBroadcasting 的说明。
     }
 
     /** 释放授权（停引擎时调用）。释放之后要再送本机声音就得重新授权一次。 */
@@ -2190,6 +5292,9 @@ public final class Engine {
             p = projection;
             projection = null;
             pendingSendId = "";
+            // ★ 2.54.26：停引擎/释放授权时同样作废「等授权回来开广播」的待办；
+            //   否则进程内单例 Engine 重启后，下一次任意投屏授权回来会莫名把广播打开。
+            pendingBroadcastOn = false;
             // 采集端手里那份引用也要清掉：它继续拿着一个已经 stop 的对象，
             // 下次热切回本机声音只会得到一片静音。
             AudioSend s = sender;
@@ -2280,7 +5385,7 @@ public final class Engine {
             return "不需要（低版本没有这个能力）";
         }
         if (projection != null) {
-            return "已授权 ✓（授权一次之后一直用；App 重启后要再授权一次）";
+            return "已授权 ✓（本次 App 运行期间一直复用：切换音源 / 停送 / 进出私域都不再弹窗；重启 App 或系统收回后才需再授权一次）";
         }
         String e = projectionError();
         if (e.length() > 0) {
@@ -2514,6 +5619,11 @@ public final class Engine {
      * 不经过点对点名单；和 {@link #ensureReceiver()} 完全独立。
      */
     private void ensureChannelReceiver() {
+        // ★ 2.54.2：只有「出声」(state=2) 才启动域接收/播放；激活（没点出声）不启动（发送照常），
+        //   等用户点「出声」后由 zoneTick 自动恢复。
+        if (zoneOn && zoneState > 0 && !zoneShouldPlayLocked()) {
+            return;
+        }
         if (channelReceiver != null && channelReceiver.isRunning()) {
             return;
         }
@@ -2529,12 +5639,33 @@ public final class Engine {
             stopChannelReceiver();
         }
         try {
-            AudioRecv r = new AudioRecv(app, broadcastPort, hostGate);
+            final boolean privateMode = zoneInDomain() && "private".equals(zoneMode());
+            int listenPort = broadcastPort;
+            if (privateMode) {
+                listenPort = zonePort;
+                if (listenPort <= 0) {
+                    return;     // ★ 等待服务端协商专用端口（不能退回广播口，否则私域不私）
+                }
+            }
+            AudioRecv r = new AudioRecv(app, listenPort, hostGate);
             // ★ 2.42.3（第 1 条）：广播接收器换口时不许抢占点对点口 47831。
             r.setReservedPort(audioPort);
             // ★ 2.46.13：广播接收器同样跟随电脑档位。
             r.setTargetBufferMs(targetMsFor(followQuality));
             r.setChannelMode(true);
+            // ★ 2.54.1：域卡片「本机音量」也作用到域/广播这一路接收器。
+            r.setLocalGain(zoneLocalGain);
+            // ★ 2.54：域来源准入（公域=只收公域设备；私域=只收同一私域成员；域关闭拒收域设备）。
+            r.setHostJudge(new AudioRecv.HostJudge() {
+                @Override
+                public boolean allow(String host) {
+                    return zoneChannelHostAllowed(host);
+                }
+            });
+            if (zoneState == 2) {
+                // ★ 2.54.2：出声 = 本机播放整个域混合声；有耳机走耳机（耳机在哪就听哪），没耳机用扬声器外放。
+                r.setPreferSpeaker(!zoneHeadphonesConnected());
+            }
             r.setSelfOriginId(selfOriginId());
             r.setStatsListener(new AudioRecv.StatsListener() {
                 @Override
@@ -2545,6 +5676,21 @@ public final class Engine {
             r.setPortListener(new AudioRecv.PortListener() {
                 @Override
                 public void onPortChanged(int oldPort, int newPort) {
+                    if (zoneInDomain() && "private".equals(zoneMode())) {
+                        synchronized (lock) {
+                            if (zoneServer) {
+                                zonePort = newPort;
+                                zonePortError = "";
+                                zonePortNotifyMs = 0;
+                                notifyZonePortLocked();
+                                Log.i(TAG, "私域端口 " + oldPort + " 被占用，服务端改用 " + newPort + " 并通知成员");
+                            } else {
+                                zonePortError = "私域端口 " + oldPort + " 被占用（实际绑定 " + newPort + "），请让服务端换一个端口";
+                                Log.w(TAG, zonePortError);
+                            }
+                        }
+                        return;
+                    }
                     broadcastPort = newPort;
                     Discovery d = discovery;
                     if (d != null) {
@@ -2561,7 +5707,7 @@ public final class Engine {
             channelReceiver = r;
             statsCache = null;
             int actual = r.port();
-            if (actual > 0 && actual != broadcastPort && actual != audioPort) {
+            if (!privateMode && actual > 0 && actual != broadcastPort && actual != audioPort) {
                 broadcastPort = actual;
                 Discovery d = discovery;
                 if (d != null) {
@@ -2569,16 +5715,20 @@ public final class Engine {
                 }
             }
             restoreRecvGains(r);
+            zonePeerGainApplied.clear();
+            syncZonePeerGainsLocked();      // ★ 2.54.3：重建接收器后立刻恢复各来源设备的域音量
             ensureMediaSession();
-            Log.i(TAG, "广播接收器已启动：" + broadcastPort + "（点对点 " + audioPort + " 不受影响）");
+            Log.i(TAG, (privateMode ? "私域接收器已启动：专用端口 " : "广播接收器已启动：") + listenPort
+                    + "（点对点 " + audioPort + " 不受影响）");
         } catch (Throwable t) {
-            Log.w(TAG, "启动广播接收失败（端口 " + broadcastPort + " 可能被占）", t);
+            Log.w(TAG, "启动广播接收失败（端口 " + (zoneInDomain() && "private".equals(zoneMode()) ? zonePort : broadcastPort) + " 可能被占）", t);
         }
     }
 
     private void stopChannelReceiver() {
         AudioRecv r = channelReceiver;
         channelReceiver = null;
+        zonePeerGainApplied.clear();
         statsCache = null;
         if (r != null) {
             try {
@@ -2700,6 +5850,8 @@ public final class Engine {
             if (ps.silentPolicyOnly) {
                 return;             // 纯设置包：不参与收听/增益/对端统计，处理完就走
             }
+            // ★ 2026-12-19：点对点相互智连 —— 对端在统计里声明它对我们开了智连 → 先镜像本机名单。
+            applyMirrorSmart(key, ps);
             // ★ ① 对端请求我收听它（它正在把声音送给我）→ 自动打开收听（可撤销）
             handleWantListen(key, ps);
             // ★ ① 共享音量：对端报的"它送我的那条链路"的音量 = 我这条接收链路的音量。
@@ -2745,6 +5897,8 @@ public final class Engine {
      * 所以两处用的仍然是同一个键。
      */
     private final Set<String> smartHosts = new LinkedHashSet<String>();
+    /** ★ 2026-12-19：对端上一次自报的「它对我们是否开了智连」，用来识别 true→false 的明确关闭。 */
+    private final Map<String, Boolean> remoteSmartSeen = new java.util.HashMap<String, Boolean>();
     // ★ 2026-11-04（A）：电脑显式「请开始/停止接收」的请求号与回执。
     //   host → 已处理到的最大 reqId（同一个号只处理一次）；
     //   host → "id|action|reason"（拼进本机统计发回去，电脑端能看到结果）。
@@ -2820,6 +5974,16 @@ public final class Engine {
                 }
                 on = false;
             } else {
+                // ★ 2.72：只有「公域」的对方设备不接受点对点智连；私域允许。
+                Discovery.Peer pz = peerByHost(host);
+                if (pz != null && isPublicZonePeer(pz)) {
+                    Log.i(TAG, "对方在域中，拒绝打开智连：" + host);
+                    return false;
+                }
+                if (localPublicZoneLocked()) {
+                    Log.i(TAG, "本机在域中，拒绝打开智连：" + host);
+                    return false;
+                }
                 // ★ 2026-11-04（A 硬规则）：广播模式和智连不能组合。广播开着时
                 //   只能关、不能开；UI 也会置灰，但引擎必须再挡一次（防旧界面绕过）。
                 if (isBroadcasting()) {
@@ -2840,12 +6004,71 @@ public final class Engine {
             saveSmartHosts();
             nowOn = on;
         }
+        // ★ 2026-12-19：点对点相互智连 —— 开关一变立刻补发一轮统计，把 smart_link 报给对端。
+        pokeStats();
         // ★ 2026-11-04（第 11 条）：刚打开智连就**立刻**看一次对端缓存的统计，
         //   对方已经在送就马上开始收 —— 不再等下一轮 2 秒统计包，更不该等二十秒。
         if (nowOn) {
             applySmartNow(host);
         }
         return nowOn;
+    }
+
+    /**
+     * ★ 2026-12-19（用户）：点对点模式下两个设备的「智连」相互生效。
+     *
+     * <p>对端在统计包里带 {@code smart_link}（它对「我们」是否开了智连）：
+     * 开启 → 本机也把这台设备加入智连名单（双方按钮同时亮、双向自动收听）；
+     * 关闭 → 只有先看到过它 true、现在变 false 才镜像关闭（避免请求在途时被上一轮 false 误删）；
+     * 广播模式下不镜像（智连只服务具名点对点）。
+     */
+    private void applyMirrorSmart(String host, Diagnosis.PeerStats ps) {
+        if (host == null || host.isEmpty() || ps == null || !ps.hasSmartLink) {
+            return;
+        }
+        boolean changed = false;
+        boolean mirroredOn = false;
+        synchronized (lock) {
+            Boolean prev = remoteSmartSeen.get(host);
+            remoteSmartSeen.put(host, ps.smartLink);
+            boolean local = smartOnLocked(host);
+            if (ps.smartLink) {
+                Discovery.Peer pCheck = peerByHost(host);
+                if (!local && !isBroadcasting() && !localPublicZoneLocked() && !isPublicZonePeer(pCheck)) {
+                    smartHosts.add(host);
+                    Discovery.Peer p = peerByHost(host);
+                    if (p != null) {
+                        smartHosts.add(idOf(p));
+                        if (p.name != null && !p.name.trim().isEmpty()) {
+                            smartHosts.add(p.name.trim());
+                        }
+                    }
+                    saveSmartHosts();
+                    changed = true;
+                    mirroredOn = true;
+                    Log.i(TAG, "「智连」相互生效（对端已开启）：" + nameOrHost(host));
+                }
+            } else if (prev != null && prev.booleanValue() && local
+                    && !ps.broadcast && !isBroadcasting()) {
+                smartHosts.remove(host);
+                Discovery.Peer p = peerByHost(host);
+                if (p != null) {
+                    smartHosts.remove(idOf(p));
+                    if (p.name != null) {
+                        smartHosts.remove(p.name.trim());
+                    }
+                }
+                saveSmartHosts();
+                changed = true;
+                Log.i(TAG, "「智连」相互关闭（对端已关闭）：" + nameOrHost(host));
+            }
+        }
+        if (changed) {
+            if (mirroredOn) {
+                applySmartNow(host);
+            }
+            pokeStats();
+        }
     }
 
     /** 开智连的瞬间用缓存里的最后一份统计走一遍同一套判据（不伪造发送状态）。 */
@@ -2904,6 +6127,10 @@ public final class Engine {
     /** 对端在请求我收听：**只有这台设备开了「智连」**才自动加进收听名单。 */
     private void handleWantListen(String host, Diagnosis.PeerStats ps) {
         synchronized (lock) {
+            // ★ 2.72：公域屏蔽点对点；私域允许（与卡片按钮/引擎开关同一判据）。
+            if (localPublicZoneLocked() || isPublicZonePeer(peerByHost(host))) {
+                return;
+            }
             boolean already = false;
             for (String id : listenIds) {
                 if (host.equals(listenHosts.get(id))) {
@@ -3166,6 +6393,14 @@ public final class Engine {
                         Log.w(TAG, "设置接收增益失败（音频来源地址）", t);
                     }
                 }
+                AudioRecv ch = channelReceiver;
+                if (ch != null) {
+                    try {
+                        ch.setHostGain(audioHost, LinkPolicy.clampGain(ps.gain));
+                    } catch (Throwable t) {
+                        Log.w(TAG, "设置域接收增益失败（音频来源地址）", t);
+                    }
+                }
             }
             linkRecvGainTs.put(host, ps.gainTs);
             linkRecvGainChangedAtMs.put(host, SystemClock.elapsedRealtime());
@@ -3195,6 +6430,15 @@ public final class Engine {
                 r.setHostGain(host, v);
             } catch (Throwable t) {
                 Log.w(TAG, "设置接收增益失败", t);
+            }
+        }
+        // ★ 2.54.1：域收听走的是 channelReceiver（独立接收器），卡片音量必须同时落到它身上。
+        AudioRecv ch = channelReceiver;
+        if (ch != null) {
+            try {
+                ch.setHostGain(host, v);
+            } catch (Throwable t) {
+                Log.w(TAG, "设置域接收增益失败", t);
             }
         }
     }
@@ -3357,6 +6601,539 @@ public final class Engine {
      * 分流的理由见 {@link Discovery} 的类注释：控制消息挂在按需启停的音频接收器上，
      * 对端一停就永远收不到 —— 那就是"电脑送声音开着、手机的收听却不自动打开"的成因。
      */
+    // ────────────────── ★ 2.72：手机端自动化（执行 + WiFi 环境触发）──────────────────
+
+    /** 最近一次自动化执行的中文摘要（界面/诊断可读）。 */
+    public String automationLastText() {
+        return lastAutomationText == null ? "" : lastAutomationText;
+    }
+
+    public long automationLastAtMs() {
+        return lastAutomationAtMs;
+    }
+
+    /** 立即执行一条规则（界面「运行」按钮用），返回中文结果。 */
+    public String runAutomationRuleNow(Automation.Rule rule) {
+        if (rule == null) {
+            return "没有这条自动化";
+        }
+        List<String> fails = new ArrayList<String>();
+        int done = 0;
+        for (Automation.Step s : rule.steps) {
+            String err = runAutomationStep(s);
+            if (err == null || err.isEmpty()) {
+                done++;
+            } else {
+                fails.add(Automation.describeStep(s) + "：" + err);
+            }
+        }
+        String desc = Automation.describeRule(rule);
+        String res;
+        if (fails.isEmpty()) {
+            res = "已执行「" + desc + "」（" + done + " 步）";
+        } else {
+            StringBuilder fb = new StringBuilder();
+            for (String f : fails) {
+                if (fb.length() > 0) {
+                    fb.append("；");
+                }
+                fb.append(f);
+            }
+            res = "「" + desc + "」执行 " + done + " 步，失败 " + fails.size() + " 步：" + fb;
+        }
+        lastAutomationText = res;
+        lastAutomationAtMs = System.currentTimeMillis();
+        Log.i(TAG, "自动化：" + res);
+        return res;
+    }
+
+    /** 按触发时机执行所有启用的规则；返回结果摘要（多条用「；」连接）。 */
+    public String runAutomationRules(String trigger, String wifiSsid) {
+        List<Automation.Rule> rules = Automation.load(app);
+        if (rules == null || rules.isEmpty()) {
+            return "";
+        }
+        String norm = Automation.normalizeTrigger(trigger);
+        String ssid = wifiSsid == null ? "" : wifiSsid.trim();
+        StringBuilder summary = new StringBuilder();
+        for (Automation.Rule r : rules) {
+            if (r == null || !r.enabled || !norm.equals(Automation.normalizeTrigger(r.trigger))) {
+                continue;
+            }
+            boolean wifiTrig = Automation.TRIGGER_WIFI_CONNECTED.equals(norm)
+                    || Automation.TRIGGER_WIFI_DISCONNECTED.equals(norm);
+            if (wifiTrig && r.wifiSsid != null && !r.wifiSsid.trim().isEmpty()) {
+                // 指定了 WiFi 名称：读不到 SSID 或对不上就不触发（避免误执行）。
+                if (ssid.isEmpty() || !r.wifiSsid.trim().equalsIgnoreCase(ssid)) {
+                    continue;
+                }
+            }
+            String res = runAutomationRuleNow(r);
+            if (summary.length() > 0) {
+                summary.append("；");
+            }
+            summary.append(res);
+        }
+        return summary.toString();
+    }
+
+    private Discovery.Peer findAutomationPeer(Automation.Step step) {
+        if (step == null) {
+            return null;
+        }
+        String id = step.device == null ? "" : step.device.trim();
+        String name = step.deviceName == null ? "" : step.deviceName.trim();
+        for (Discovery.Peer p : peers()) {
+            if (p == null) {
+                continue;
+            }
+            if (!id.isEmpty() && (id.equals(p.nodeId) || id.equals(p.deviceId)
+                    || id.equalsIgnoreCase(p.host == null ? "" : p.host))) {
+                return p;
+            }
+            if (!name.isEmpty() && name.equalsIgnoreCase(p.label())) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    /** 执行一个自动化步骤；成功返回空串，失败返回原因。 */
+    private String runAutomationStep(Automation.Step step) {
+        if (step == null) {
+            return "空步骤";
+        }
+        String op = step.op == null ? "" : step.op.trim();
+        String mode = Automation.modeOfOp(op);
+        if (Automation.MODE_P2P.equals(mode)) {
+            Discovery.Peer peer = findAutomationPeer(step);
+            if (peer == null) {
+                String n = step.deviceName != null && !step.deviceName.isEmpty()
+                        ? step.deviceName : (step.device == null ? "" : step.device);
+                return "找不到设备「" + n + "」（不在线）";
+            }
+            if (Automation.OP_LISTEN_ON.equals(op)) {
+                setListening(peer, true);
+            } else if (Automation.OP_LISTEN_OFF.equals(op)) {
+                setListening(peer, false);
+            } else if (Automation.OP_SEND_ON.equals(op)) {
+                setSending(peer, true);
+            } else if (Automation.OP_SEND_OFF.equals(op)) {
+                setSending(peer, false);
+            } else if (Automation.OP_SMART_ON.equals(op)) {
+                if (!isSmart(peer.host)) {
+                    toggleSmart(peer.host);
+                }
+            } else if (Automation.OP_SMART_OFF.equals(op)) {
+                if (isSmart(peer.host)) {
+                    toggleSmart(peer.host);
+                }
+            }
+            return "";
+        }
+        if (Automation.OP_BROADCAST_ON.equals(op)) {
+            setBroadcasting(true);
+        } else if (Automation.OP_BROADCAST_OFF.equals(op)) {
+            setBroadcasting(false);
+        } else if (Automation.OP_LISTEN_CAST_ON.equals(op)) {
+            setChannelListen(true);
+        } else if (Automation.OP_LISTEN_CAST_OFF.equals(op)) {
+            setChannelListen(false);
+        } else if (Automation.OP_ZONE_ON.equals(op)) {
+            setZoneOn(true);
+        } else if (Automation.OP_ZONE_OFF.equals(op)) {
+            setZoneOn(false);
+        } else if (Automation.OP_ZONE_SERVER_ON.equals(op)) {
+            setZoneServer(true);
+        } else if (Automation.OP_ZONE_SERVER_OFF.equals(op)) {
+            setZoneServer(false);
+        } else if (Automation.OP_ZONE_OUTPUT_ON.equals(op)) {
+            if (!zoneInDomain()) {
+                return "域未打开";
+            }
+            zoneSetRole(2);
+        } else if (Automation.OP_ZONE_OUTPUT_OFF.equals(op)) {
+            if (!zoneInDomain()) {
+                return "域未打开";
+            }
+            zoneSetRole(1);
+        } else if (Automation.OP_ZONE_REQUEST_JOIN.equals(op)) {
+            // ★ 2.92（PC 2.54.33）：手机自动化的「加入私域」= 请求目标电脑的自动化邀请自己；
+            //   私域只能被服务端邀请加入，手机不能自己硬加入。
+            Discovery.Peer target = findAutomationPeer(step);
+            if (target == null) {
+                String dn = (step.deviceName == null ? "" : step.deviceName).trim();
+                if (dn.isEmpty()) dn = (step.device == null ? "" : step.device).trim();
+                return "找不到目标电脑「" + dn + "」（不在线）";
+            }
+            long req;
+            synchronized (lock) {
+                if (zoneServer) {
+                    return "本机正在主持私域，不能再请求加入其它私域";
+                }
+                if (!zoneMaster.isEmpty()) {
+                    zoneLeave();
+                }
+                if (!zoneOn || zoneState <= 0) {
+                    setZoneOn(true);
+                }
+                if (!zoneOn || zoneState <= 0) {
+                    return "打开域失败，无法请求加入私域";
+                }
+                req = nextZoneReqLocked();
+            }
+            JSONObject ask = new JSONObject();
+            try {
+                ask.put("t", "zone_join_request");
+                ask.put("req", req);
+            } catch (Exception e) {
+                return "构造加入私域请求失败";
+            }
+            if (!sendZoneCtl(ask, target.nodeId, target.host)) {
+                return "发送加入私域请求失败（目标电脑不在线？）";
+            }
+        } else if (Automation.OP_SOURCE_PLAYBACK.equals(op)) {
+            applySourceState(SourcePolicy.SRC_PLAYBACK, "");
+        } else if (Automation.OP_SOURCE_MIC.equals(op)) {
+            applySourceState(SourcePolicy.SRC_MIC, "");
+        } else {
+            return "不支持的步骤";
+        }
+        return "";
+    }
+
+    /** 每 ~2 秒看一次 WiFi 连接状态：连接/断开/切换真正变化时触发对应规则（★ 2.94 修正判定与首轮行为）。 */
+    private void checkWifiAutomation() {
+        if (app == null) {
+            return;
+        }
+        boolean connected = false;
+        String ssid = "";
+        String diag = "";
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    app.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                android.net.NetworkCapabilities wifiCaps = null;
+                // ★ 2.94：不能只看默认网络 —— 目标 WiFi 无外网被系统切移动数据、开 VPN、
+                //   或 USB 共享网络时 getActiveNetwork() 往往不是 WiFi，旧逻辑会误判“未连接”。
+                try {
+                    for (android.net.Network n : cm.getAllNetworks()) {
+                        android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                        if (caps != null && caps.hasTransport(
+                                android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                            connected = true;
+                            wifiCaps = caps;
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (!connected) {
+                    android.net.Network n = cm.getActiveNetwork();
+                    android.net.NetworkCapabilities caps = n != null
+                            ? cm.getNetworkCapabilities(n) : null;
+                    connected = caps != null && caps.hasTransport(
+                            android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                    if (connected) {
+                        wifiCaps = caps;
+                    }
+                }
+                if (!connected) {
+                    // 兜底：部分 ROM 的 getAllNetworks 不列出非默认 WiFi；WifiManager 仍能报出已连网络。
+                    try {
+                        android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                                app.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                        android.net.wifi.WifiInfo wi = wm != null ? wm.getConnectionInfo() : null;
+                        if (wi != null && wi.getNetworkId() != -1) {
+                            connected = true;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (connected) {
+                    String raw = null;
+                    // Android 10+ 优先从这个 WiFi 网络的 capabilities 取 WifiInfo。
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && wifiCaps != null) {
+                            android.net.TransportInfo ti = wifiCaps.getTransportInfo();
+                            if (ti instanceof android.net.wifi.WifiInfo) {
+                                raw = ((android.net.wifi.WifiInfo) ti).getSSID();
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    if (raw == null || raw.isEmpty()) {
+                        try {
+                            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                                    app.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                            android.net.wifi.WifiInfo wi = wm != null ? wm.getConnectionInfo() : null;
+                            raw = wi != null ? wi.getSSID() : null;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    ssid = WifiAutomationTracker.cleanSsid(raw);
+                }
+            }
+        } catch (Throwable t) {
+            diag = "读取 WiFi 状态失败：" + t;
+        }
+        if (diag.isEmpty()) {
+            if (!connected) {
+                diag = "当前 WiFi：未连接";
+            } else if (ssid.isEmpty()) {
+                // 读不到 WiFi 名称时把原因说清楚（旧版静默把规则跳过，用户根本不知道发生了什么）。
+                boolean locOk = false;
+                try {
+                    locOk = app.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                            == android.content.pm.PackageManager.PERMISSION_GRANTED
+                            || app.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                            == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                } catch (Throwable ignored) {
+                }
+                diag = locOk
+                        ? "当前 WiFi：已连接，但读不到 WiFi 名称（请确认系统定位服务已开启）"
+                        : "当前 WiFi：已连接，但缺少定位权限，读不到 WiFi 名称";
+            } else {
+                diag = "当前 WiFi：「" + ssid + "」";
+            }
+        }
+        wifiAutomationDiag = diag;
+        List<WifiAutomationTracker.Event> events = wifiAutomation.observe(connected, ssid);
+        for (WifiAutomationTracker.Event ev : events) {
+            fireWifiAutomation(ev.trigger, ev.ssid);
+        }
+    }
+
+    /** ★ 2.94：导入/保存规则或位置权限变化后，按当前 WiFi 状态重新求值（对齐电脑端保存后立刻生效）。 */
+    public void resetWifiAutomation() {
+        wifiAutomation.reset();
+        pokeStats();
+    }
+
+    /** 当前 WiFi 自动化诊断文案（自动化页/设置页显示）。 */
+    public String wifiAutomationDiag() {
+        String d = wifiAutomationDiag;
+        return d == null ? "" : d;
+    }
+
+    /** 当前是否有启用中的 WiFi 触发规则（决定是否在界面提醒定位权限/定位服务）。 */
+    public boolean wifiAutomationHasRules() {
+        List<Automation.Rule> rules = Automation.load(app);
+        if (rules == null) {
+            return false;
+        }
+        for (Automation.Rule r : rules) {
+            if (r == null || !r.enabled) {
+                continue;
+            }
+            String t = Automation.normalizeTrigger(r.trigger);
+            if (Automation.TRIGGER_WIFI_CONNECTED.equals(t)
+                    || Automation.TRIGGER_WIFI_DISCONNECTED.equals(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 当前 WiFi 状态 + 最近一次自动化执行结果（给手机自动化页/设置页一行展示）。 */
+    public String wifiAutomationStatusText() {
+        StringBuilder sb = new StringBuilder();
+        String d = wifiAutomationDiag();
+        if (!d.isEmpty()) {
+            sb.append(d);
+        }
+        String last = automationLastText();
+        if (!last.isEmpty()) {
+            if (sb.length() > 0) {
+                sb.append("；");
+            }
+            sb.append("最近执行：").append(last);
+        }
+        return sb.toString();
+    }
+
+    /** 定位权限 + 系统定位开关是否就绪（只用于说明自动化为什么不能运行，绝不主动申请权限）。 */
+    private boolean locationReadyForAutomation() {
+        boolean perm;
+        try {
+            perm = app.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    || app.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            perm = false;
+        }
+        if (!perm) {
+            return false;
+        }
+        try {
+            android.location.LocationManager lm = (android.location.LocationManager)
+                    app.getSystemService(Context.LOCATION_SERVICE);
+            if (lm == null) {
+                return true;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return lm.isLocationEnabled();
+            }
+            return lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)
+                    || lm.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** ★ 2.54.37：是否存在「指定 WiFi 名称」的启用规则且读不到名称（只在用到这类自动化时提醒）。 */
+    public boolean wifiAutomationNeedsLocation() {
+        if (locationReadyForAutomation()) {
+            return false;
+        }
+        List<Automation.Rule> rules = Automation.load(app);
+        if (rules == null) {
+            return false;
+        }
+        for (Automation.Rule r : rules) {
+            if (r == null || !r.enabled) {
+                continue;
+            }
+            String t = Automation.normalizeTrigger(r.trigger);
+            boolean wifi = Automation.TRIGGER_WIFI_CONNECTED.equals(t)
+                    || Automation.TRIGGER_WIFI_DISCONNECTED.equals(t);
+            if (wifi && r.wifiSsid != null && !r.wifiSsid.trim().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** ★ 2.54.37：这条手机自动化当前无法运行 / 无法自动触发的原因；空串 = 未发现阻碍。 */
+    public String automationRuleBlocker(Automation.Rule rule) {
+        if (rule == null) {
+            return "规则为空";
+        }
+        List<String> blocks = new ArrayList<String>();
+        if (!rule.enabled) {
+            blocks.add("已停用：不会自动触发（点「运行」仍可手动执行）");
+        }
+        if (rule.steps == null || rule.steps.isEmpty()) {
+            blocks.add("没有可执行步骤，无法运行");
+        }
+        String trig = Automation.normalizeTrigger(rule.trigger);
+        boolean wifiTrig = Automation.TRIGGER_WIFI_CONNECTED.equals(trig)
+                || Automation.TRIGGER_WIFI_DISCONNECTED.equals(trig);
+        String ssidRule = rule.wifiSsid == null ? "" : rule.wifiSsid.trim();
+        if (wifiTrig && !ssidRule.isEmpty() && !locationReadyForAutomation()) {
+            blocks.add("无法自动触发：缺少定位权限或系统「位置信息」未开启，读不到当前 WiFi 名称，"
+                    + "无法匹配指定 WiFi「" + ssidRule + "」（到顶部「权限」页授权定位）");
+        }
+        int curSrc = sourceKind();
+        boolean needMicPerm = false;
+        boolean needPlayback = false;
+        boolean zoneOpen = zoneInDomain();
+        boolean zoneOpenedInRule = false;
+        for (Automation.Step s : rule.steps) {
+            if (s == null) {
+                continue;
+            }
+            String op = s.op == null ? "" : s.op.trim();
+            if (Automation.OP_SOURCE_MIC.equals(op)) {
+                curSrc = AudioSend.SRC_MIC;
+                needMicPerm = true;
+            } else if (Automation.OP_SOURCE_PLAYBACK.equals(op)) {
+                curSrc = AudioSend.SRC_PLAYBACK;
+                needPlayback = true;
+            }
+            if (Automation.OP_ZONE_ON.equals(op)) {
+                zoneOpenedInRule = true;
+            }
+            if (Automation.OP_SEND_ON.equals(op) || Automation.OP_BROADCAST_ON.equals(op)
+                    || Automation.OP_ZONE_ON.equals(op) || Automation.OP_ZONE_SERVER_ON.equals(op)) {
+                if (curSrc == AudioSend.SRC_MIC) {
+                    needMicPerm = true;
+                } else {
+                    needPlayback = true;
+                }
+            }
+            if (Automation.OP_ZONE_OUTPUT_ON.equals(op) || Automation.OP_ZONE_OUTPUT_OFF.equals(op)) {
+                if (!zoneOpen && !zoneOpenedInRule) {
+                    blocks.add("步骤「" + Automation.describeStep(s)
+                            + "」需要先打开域（在规则里先加「打开域」或先手动打开域）");
+                }
+            }
+            if (Automation.OP_ZONE_REQUEST_JOIN.equals(op) && zoneServer) {
+                blocks.add("无法请求加入私域：本机正在主持私域");
+            }
+            if (Automation.needsDevice(op) && findAutomationPeer(s) == null) {
+                String dn = s.deviceName == null ? "" : s.deviceName.trim();
+                if (dn.isEmpty()) {
+                    dn = s.device == null ? "" : s.device.trim();
+                }
+                blocks.add("步骤「" + Automation.describeStep(s) + "」找不到设备「"
+                        + (dn.isEmpty() ? "未指定" : dn) + "」（不在线）");
+            }
+        }
+        boolean recOk = false;
+        try {
+            recOk = app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+        }
+        if (needMicPerm && !recOk) {
+            blocks.add("无法采集麦克风：缺少录音权限（到顶部「权限」页授权麦克风/录音）");
+        }
+        if (needPlayback) {
+            if (!recOk) {
+                blocks.add("无法采集本机声音：缺少录音权限（到顶部「权限」页授权麦克风/录音）");
+            }
+            boolean canCap = hasProjection();
+            if (!canCap) {
+                try {
+                    canCap = ElevatedAdb.canUseElevatedForRoute(app);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!canCap) {
+                blocks.add("无法采集本机声音：未授权「共享屏幕读取」且未配对可用无线调试（到顶部「权限」页处理）");
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String b : blocks) {
+            if (b == null || b.isEmpty() || sb.indexOf(b) >= 0) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append("；");
+            }
+            sb.append(b);
+        }
+        return sb.toString();
+    }
+
+    private void fireWifiAutomation(final String trigger, final String ssid) {
+        if (app == null) {
+            return;
+        }
+        final List<Automation.Rule> rules = Automation.load(app);
+        boolean any = false;
+        for (Automation.Rule r : rules) {
+            if (r != null && r.enabled && trigger.equals(Automation.normalizeTrigger(r.trigger))) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            return;
+        }
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                // 放到主线程：涉及域/接收器/发送器的启停，和界面操作同一条线程最稳。
+                runAutomationRules(trigger, ssid);
+                pokeStats();
+            }
+        });
+    }
+
     private void statsLoop() {
         DatagramSocket s;
         try {
@@ -3391,6 +7168,27 @@ public final class Engine {
                 for (int i = 0; i < STATS_INTERVAL_MS / 100 && statsRunning && !statsPoke; i++) {
                     // ★ 2026-11-20：静音档音量跟随必须在后台也跑（界面 onPause 后 tick 会停）。
                     silentVolumeTick();
+                    // ★ 2.72：每 ~2 秒顺手看一次 WiFi 连接状态（环境自动化触发）。
+                    if (i == 0) {
+                        try {
+                            checkWifiAutomation();
+                        } catch (Throwable ignored) {
+                        }
+                        // ★ 2.72：主题也周期跟随一次（不依赖发现回调是否因 dirty 没触发）——
+                        //   对端改了主题但没置 dirty/回调延迟时，手机按键颜色仍能跟上电脑。
+                        try {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        applyFollowedTheme();
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            });
+                        } catch (Throwable ignored) {
+                        }
+                    }
                     synchronized (statsWake) {
                         try {
                             statsWake.wait(100);
@@ -3435,6 +7233,11 @@ public final class Engine {
         //   want_listen=false，只能靠这条兜底）—— 必须在下面那个 targets.isEmpty() 提前返回
         //   之前跑，否则"什么都没在发生"的那一轮正好把该收的收听留下了。
         revokeStaleAutoListens();
+        try {
+            zoneTick();
+        } catch (Throwable t) {
+            Log.w(TAG, "私域维护失败（已忽略）", t);
+        }
         AudioSend snd;
         Map<String, Integer> targets = new LinkedHashMap<String, Integer>();
         synchronized (lock) {
@@ -3464,6 +7267,17 @@ public final class Engine {
             //   want_bt **一个包都发不出去**（等于死代码）。
             //   记在 btWantPorts 里的就是"我还要请它连蓝牙"的设备，直到用户改选 WiFi。
             targets.putAll(btWantPorts);
+            // ★ 2026-12-19：本机对这台设备开了智连 → 也进收件人，把 smart_link 报给它
+            //   （没有路由/没在收发时也要让对方知道，才能相互镜像）。
+            for (Discovery.Peer p : peers()) {
+                if (p == null || p.host == null || p.host.isEmpty()) {
+                    continue;
+                }
+                if (!smartOnLocked(p.host)) {
+                    continue;
+                }
+                targets.put(p.host, p.audioPort > 0 ? p.audioPort : Proto.DEFAULT_AUDIO_PORT);
+            }
             // ★ ④ 「我刚停了」也要送达：停掉的那一台再报 30 秒（want_listen 已经是 false），
             //   否则电脑那边永远收不到"你停了"，它替自动打开的那条收听就一直开着。
             long nowMs = SystemClock.elapsedRealtime();
@@ -3572,7 +7386,9 @@ public final class Engine {
                     //   电脑端准入只认这两个键，不再从 want_listen 推断。
                     sendMode(), broadcastOn,
                     // ★ 2026-11-08：音量乘数由档位决定 —— 上报档位/策略，电脑端据此恒不叠乘。
-                    volumeSource(), volumeSource(), silentVolPolicy());
+                    volumeSource(), volumeSource(), silentVolPolicy(),
+                    // ★ 2026-12-19：本机是否对这台设备开了「智连」（点对点相互智连）。
+                    smartOnLocked(host));
             // ★ 2026-11-04（A）：把对"请开始/停止接收"的回执拼进统计 JSON。
             // ★ 2026-11-06（第 2 条取证）：同时把采集层的增益乘数/前后电平拼进去。
             //   两者都只含数字和固定 ASCII，不含引号，老电脑忽略多余键。
@@ -3996,6 +7812,24 @@ public final class Engine {
     public boolean localNameIsCustom() {
         Discovery d = discovery;
         return d != null && d.customName();
+    }
+
+    /** ★ 2.50：现在实际用的编码（诊断报告里如实显示 Opus / PCM16 及回退原因）。 */
+    public String sendCodecText() {
+        AudioSend s = sender;
+        return s == null ? "没在发" : s.codecText();
+    }
+
+    /** ★ 2.50：发送队列满被丢掉的采集帧数（网络/编码跟不上的直接证据）。 */
+    public long sendCaptureDrops() {
+        AudioSend s = sender;
+        return s == null ? 0 : s.captureDrops();
+    }
+
+    /** ★ 2.50.1：Opus 每帧编码耗时（诊断用；空串 = 没在用 Opus）。 */
+    public String sendEncodeCostText() {
+        AudioSend s = sender;
+        return s == null ? "" : s.encodeCostText();
     }
 
     public long sentPackets() {
@@ -4502,7 +8336,9 @@ public final class Engine {
             sb.append("发送器没跑（没点过送声音、也没开发广播）\n");
         } else {
             sb.append("目标 ").append(snd.targetCount()).append(" 台")
-                    .append(broadcastOn ? "（📢 广播中）" : "")
+                    .append(zoneInDomain()
+                            ? ("（域内互通 · " + ("private".equals(zoneMode()) ? "私域" : "公域") + "）")
+                            : (broadcastOn ? "（📢 广播中）" : ""))
                     .append(" · 合计 ").append(snd.packetsSent()).append(" 包 / ")
                     .append(Diagnosis.bytesText(snd.bytesSent()))
                     .append(" · 失败 ").append(snd.sendErrors()).append('\n');

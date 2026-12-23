@@ -117,6 +117,14 @@ public final class Proto {
         public long tsNs;
         public int gainQ14 = GAIN_ONE;
         public byte[] payload = new byte[0];
+        /**
+         * ★ 2.50：负载的有效字节数；-1 = 用 {@link #payload}.length。
+         *
+         * <p>Opus 包写在一块复用的输出缓冲里（避免每 10ms 新建一个数组），
+         * 只有前面 n 个字节有效，必须靠这个字段告诉编码层"写到哪儿为止"。
+         * 老调用方不设它（默认 -1），行为与以前逐字节一致。
+         */
+        public int payloadLen = -1;
         /** 扩展段字段（仅 FLAG_EXT 时存在；0 = 老端/未协商）。 */
         public int originId = 0;
         public int hop = 0;
@@ -126,15 +134,51 @@ public final class Proto {
         }
     }
 
+    /** 有效负载字节数（见 {@link Pkt#payloadLen}）。 */
+    public static int payloadLength(Pkt p) {
+        if (p == null || p.payload == null) {
+            return 0;
+        }
+        int n = p.payloadLen >= 0 ? p.payloadLen : p.payload.length;
+        if (n < 0) {
+            n = 0;
+        }
+        return Math.min(n, p.payload.length);
+    }
+
+    /** 这个包编出来会占多少字节（含可选扩展段）。 */
+    public static int packetSize(Pkt p) {
+        boolean ext = p != null && p.originId != 0;
+        return HEADER_SIZE + (ext ? EXT_SIZE : 0) + payloadLength(p);
+    }
+
     /** 编成一个可以直接 send 的字节数组。 */
     public static byte[] encode(Pkt p) {
-        byte[] payload = p.payload != null ? p.payload : new byte[0];
+        byte[] out = new byte[packetSize(p)];
+        encodeInto(p, out);
+        return out;
+    }
+
+    /**
+     * ★ 2.50：把 {@code p} 编进调用方给的缓冲，返回实际字节数（不新建数组）。
+     *
+     * <p>发送线程每 10ms 跑一趟，Opus 包又很小；每包都 new 一个 byte[] 会白白制造垃圾，
+     * 冷启动/GC 时就是一次可听见的停顿。包头布局与 {@link #encode(Pkt)} 完全一致。
+     */
+    public static int encodeInto(Pkt p, byte[] out) {
+        byte[] payload = p.payload != null ? p.payload : EMPTY;
+        int plen = payloadLength(p);
         int flags = p.flags & 0xFF;
         boolean ext = p.originId != 0;
         if (ext) {
             flags |= FLAG_EXT;
         }
-        ByteBuffer b = ByteBuffer.allocate(HEADER_SIZE + (ext ? EXT_SIZE : 0) + payload.length);
+        int total = HEADER_SIZE + (ext ? EXT_SIZE : 0) + plen;
+        if (out == null || out.length < total) {
+            throw new IllegalArgumentException("输出缓冲太小：需要 " + total + "，实际 "
+                    + (out == null ? "null" : out.length));
+        }
+        ByteBuffer b = ByteBuffer.wrap(out, 0, total);
         // 必须显式指定小端：Java 默认是大端，而我们的协议是网络里跑的小端布局。
         b.order(ByteOrder.LITTLE_ENDIAN);
         b.putShort((short) MAGIC);
@@ -147,7 +191,7 @@ public final class Proto {
         b.putInt(p.samples);
         b.putLong(p.tsNs);
         b.putShort((short) (p.gainQ14 & 0xFFFF));
-        b.putShort((short) (payload.length & 0xFFFF));
+        b.putShort((short) (plen & 0xFFFF));
         if (ext) {
             b.putInt(p.originId);
             b.put((byte) (p.hop & 0xFF));
@@ -155,9 +199,11 @@ public final class Proto {
             b.put((byte) 0);
             b.put((byte) 0);
         }
-        b.put(payload);
-        return b.array();
+        b.put(payload, 0, plen);
+        return total;
     }
+
+    private static final byte[] EMPTY = new byte[0];
 
     /** 解一段字节；长度不够或 magic 不对返回 null（调用方丢掉这一包即可）。 */
     public static Pkt decode(byte[] raw, int off, int len) {

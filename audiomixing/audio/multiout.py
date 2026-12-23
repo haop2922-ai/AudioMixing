@@ -74,6 +74,24 @@ def normalize_sources(item: dict[str, Any], legacy_desktop: bool = True) -> list
                     seen.add(key)
                     out.append({"kind": "app", "pid": pid,
                                 "name": str(entry.get("name") or "")[:80]})
+            elif kind in ("mic", "capture", "device"):
+                # ★ 2.76：本机麦克风 / 采集端点作为独立采音设备（不再只能选桌面混音）。
+                device = str(entry.get("device") or entry.get("name") or "").strip()[:160]
+                key = ("mic", device.lower())
+                if device and key not in seen:
+                    seen.add(key)
+                    item = {"kind": "mic", "device": device,
+                            "name": str(entry.get("name") or device)[:120]}
+                    # 引擎在 _apply_multi_out 注入的采集 spec（方向/后端），不能在这里丢掉。
+                    if isinstance(entry.get("_spec"), dict):
+                        item["_spec"] = dict(entry["_spec"])
+                    out.append(item)
+            elif kind == "zone":
+                # ★ 2.76：「域（收域内声音）」虚拟音源行。
+                key = ("zone", "")
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"kind": "zone"})
             if len(out) >= MAX_SOURCES_PER_DEVICE:
                 break
         return out
@@ -87,10 +105,51 @@ def normalize_sources(item: dict[str, Any], legacy_desktop: bool = True) -> list
     return [{"kind": "desktop"}] if legacy_desktop else []
 
 
-def _source_key(spec: dict[str, Any]) -> tuple[str, int]:
-    if str(spec.get("kind") or "") == "app":
+def _source_key(spec: dict[str, Any]) -> tuple[str, Any]:
+    kind = str(spec.get("kind") or "")
+    if kind == "app":
         return ("app", int(spec.get("pid") or 0))
+    if kind == "mic":
+        return ("mic", str(spec.get("device") or spec.get("name") or "").lower())
+    if kind == "zone":
+        return ("zone", "")
     return ("desktop", 0)
+
+
+class _ZoneSink:
+    """★ 2.76：虚拟输出 `@zone` —— 把 MultiOut 混好的本机声音交给 Engine 的域发送端。
+
+    接口与真实 audio_base sink 相同（start/write/stop/describe），LocalLoop 无需区分。
+    """
+
+    def __init__(self, publisher, name: str = "域（送本机声音入域）") -> None:
+        self._publish = publisher
+        self.name = name
+        self.started = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def write(self, samples) -> int:
+        if not self.started or samples is None:
+            return 0
+        frames = len(samples) // CHANNELS
+        if self._publish is not None:
+            try:
+                self._publish(samples)
+            except Exception:
+                pass
+        return frames
+
+    def stop(self) -> None:
+        self.started = False
+
+    def target_frames(self) -> int:
+        return 0
+
+    def describe(self) -> dict[str, Any]:
+        return {"backend": "virtual", "device": "@zone", "name": self.name,
+                "capacity_ms": 20.0, "buffer_frames": 0}
 
 
 class _SilenceReader:
@@ -210,6 +269,7 @@ class _Device:
             sources.append({
                 "kind": kind,
                 "pid": int(spec.get("pid") or 0),
+                "device": str(spec.get("device") or ""),
                 "name": str(spec.get("name") or ""),
                 "label": (self.source_labels[index]
                           if index < len(self.source_labels) else kind),
@@ -263,6 +323,9 @@ class MultiOut:
         self._devices: dict[str, _Device] = {}
         self._spec_key: tuple | None = None
         self._note = "未开启"
+        # ★ 2.76：域虚拟节点的两端（Engine 在初始化时注入；单测不注入时安全降级）。
+        self.zone_source_reader = None    # callable() -> VirtualReader（域接收音频）
+        self.zone_sink_publisher = None   # callable(samples)（把本机声音送入域）
 
     # ---- 对外 ----
     def configure(self, capture_spec: dict[str, Any] | None, devices: list[dict[str, Any]]) -> None:
@@ -334,9 +397,17 @@ class MultiOut:
         dev = _Device(selector, selector, float(item.get("gain", DEFAULT_GAIN)),
                       float(item.get("delay_ms", 0.0)))
         dev.signature = signature
+        sink = None
+        sink_started = False
+        loop = None
         try:
-            sink = audio_base.open_sink(_sink_spec(selector))
+            if selector == "@zone":
+                # ★ 2.76：域输出列 —— 把选中的本机采音设备混好后送入域发送端。
+                sink = _ZoneSink(self.zone_sink_publisher)
+            else:
+                sink = audio_base.open_sink(_sink_spec(selector))
             sink.start()
+            sink_started = True
             reader, kept_specs, labels, fallbacks = self._open_reader(sources, spec)
             dev.source_specs = kept_specs
             dev.source_labels = labels
@@ -355,7 +426,19 @@ class MultiOut:
             loop.start()
             dev.loop = loop
         except Exception as exc:
+            # ★ 2.54.26：sink.start() 之后任何一步失败（开读取器/构造或启动 LocalLoop），
+            #   原来只记错误不回收，已打开的播放设备句柄会泄漏。这里回滚已获取资源。
             dev.error = str(exc)[:120]
+            if loop is not None:
+                try:
+                    loop.stop()
+                except Exception:
+                    pass
+            if sink is not None and sink_started:
+                try:
+                    sink.stop()
+                except Exception:
+                    pass
         self._devices[selector] = dev
 
     def _open_reader(self, sources: list[dict[str, Any]], default_spec: dict[str, Any]
@@ -365,8 +448,46 @@ class MultiOut:
         kept: list[dict[str, Any]] = []
         labels: list[str] = []
         fallbacks: list[str] = []
+        # ★ 2.54.18：桌面音源已覆盖「电脑上所有软件」（按进程回环排除本机）时，
+        #   再单独勾选某个 App 只会把同一份声音混两遍（音量翻倍），这里跳过重复的 App 行。
+        desktop_all = any(str(s.get("kind") or "desktop") == "desktop" for s in sources) and (
+            bool(default_spec.get("exclude_self"))
+            or str(default_spec.get("kind") or "") == "desktop-all")
         for source in sources:
             kind = str(source.get("kind") or "desktop")
+            if desktop_all and kind == "app":
+                continue
+            if kind == "zone":
+                # ★ 2.76：「域（收域内声音）」虚拟音源（来自 Engine 的域接收混音总线）。
+                if self.zone_source_reader is None:
+                    fallbacks.append("域（收域内声音）不可用：未接入域音频总线")
+                    continue
+                try:
+                    reader = self.zone_source_reader()
+                except Exception as exc:
+                    fallbacks.append("域（收域内声音）打不开：%s" % exc)
+                    continue
+                if reader is None:
+                    fallbacks.append("域（收域内声音）不可用：当前没有域音频")
+                    continue
+                readers.append(reader)
+                kept.append({"kind": "zone"})
+                labels.append("域（收域内声音）")
+                continue
+            if kind == "mic":
+                device = str(source.get("device") or source.get("name") or "").strip()
+                if not device:
+                    continue
+                spec = source.get("_spec") or {"backend": "wasapi", "device": device,
+                                               "loopback": False}
+                try:
+                    readers.append(self.hub.reader(dict(spec)))
+                    kept.append({"kind": "mic", "device": device,
+                                 "name": str(source.get("name") or device)})
+                    labels.append("麦克风：%s" % device)
+                except Exception as exc:
+                    fallbacks.append("麦克风「%s」采集打不开：%s" % (device, exc))
+                continue
             if kind != "app":
                 spec = dict(default_spec)
                 try:

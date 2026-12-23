@@ -79,6 +79,26 @@ public class SystemClock {
 }
 EOF
 
+cat > "$S/android/os/Process.java" <<'EOF'
+package android.os;
+/** 桩：实时音频线程优先级只影响调度，本测试不验证调度，只保证编译通过。 */
+public class Process {
+    public static final int THREAD_PRIORITY_AUDIO = -16;
+    public static final int THREAD_PRIORITY_URGENT_AUDIO = -19;
+    public static void setThreadPriority(int p) { }
+}
+EOF
+
+cat > "$S/com/audiomixing/app/OpusPcmDecoder.java" <<'EOF'
+package com.audiomixing.app;
+/** 桩：准入测试只喂 PCM16；Opus 解码器在真机上有 Concentus，这里只做类型编译。 */
+public class OpusPcmDecoder {
+    public byte[] decode(byte[] p, int len, int frames) { return new byte[0]; }
+    public byte[] decodeFec(byte[] p, int len, int frames) { return new byte[0]; }
+    public byte[] conceal(int frames) { return new byte[0]; }
+}
+EOF
+
 cat > "$S/android/util/Log.java" <<'EOF'
 package android.util;
 public class Log {
@@ -157,7 +177,7 @@ echo "被测数据：RecvProbe 里内嵌的包 = 电脑端 proto.py 真编出来
 echo "JDK     ：$JAVAC"
 echo
 
-cp "$APP/AudioRecv.java" "$APP/Proto.java" "$S/com/audiomixing/app/"
+cp "$APP/AudioRecv.java" "$APP/Proto.java" "$APP/HostGate.java" "$S/com/audiomixing/app/"
 cp "$DIR/RecvProbe.java" "$S/"
 
 if ! "$JAVAC" -encoding UTF-8 -d "$WORK/out" $(find "$S" -name '*.java'); then

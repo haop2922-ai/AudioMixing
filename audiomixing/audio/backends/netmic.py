@@ -327,6 +327,10 @@ class NetMic:
 
     # -- AudioSource contract ---------------------------------------------
     def start(self) -> None:
+        # ★ 2.54.26：NetMic 是全局复用的槽位（MICS 按名字常驻）：发送端/本地循环停止时会
+        #   调 stop() 置 _stop，下次再 start 必须清掉它；否则 read() 立刻返回空数组，
+        #   重启后的同一台手机音源永远没声音（LocalLoop 还会空转占满 CPU）。
+        self._stop.clear()
         # An absolute epoch plus a block counter, not an accumulating deadline: adding a
         # block to "now" every time let the reader run about 1% fast, which slowly ate
         # the whole cushion and then produced a burst of dropouts every few seconds.
@@ -364,15 +368,28 @@ class NetMic:
                 self._last_chunk = chunk
                 self._hold = 0
                 return chunk
+            # ★ 2026-12-18（深度找 bug）：欠载时原来把刚取出的 got 个**真实样本**
+            #   整段丢掉，改成回放上一块的前 got 个样本（还乘了衰减），后半段直接补 0 ——
+            #   波形在 got 处从衰减值硬跳到 0（一听就是"咔"），新到的声音也白丢。
+            #   与 read() 同口径：真实样本先原样输出，只有缺口那一段从最后一个样本
+            #   线性淡出到 0，绝不丢弃已经取出来的数据。
             self.underruns += 1
             self.starved += 1
             self._hold += 1
-            held = self._last_chunk
-            if not held or self._hold > HOLD_FADE_BLOCKS:
-                return [0.0] * frames
-            factor = 1.0 - self._hold / float(HOLD_FADE_BLOCKS + 1)
-            head = [v * factor for v in held[:got]]
-            head.extend([0.0] * (frames - got))
+            head = list(chunk)
+            gap = frames - got
+            if gap > 0:
+                tail = min(gap, int(SAMPLE_RATE * 0.02))
+                if head:
+                    last = head[-1]
+                elif self._last_chunk:
+                    last = self._last_chunk[-1]
+                else:
+                    last = 0.0
+                step = last / float(tail + 1)
+                for k in range(tail):
+                    head.append(last - step * (k + 1))
+                head.extend([0.0] * (gap - tail))
             return head
 
     def read(self) -> array:
@@ -441,6 +458,7 @@ class NetMic:
 
     def stop(self) -> None:
         self._stop.set()
+        self.started = False
 
     def describe(self) -> dict[str, Any]:
         stale = time.monotonic() - self.last_push
@@ -616,6 +634,8 @@ class NetMicMixer:
         return self.take_block()
 
     def stop(self) -> None:
+        # ★ 2.54.27：stop 后复位 started，复用同一对象时 start() 才会重新拉起各手机音源。
+        self.started = False
         for mic in self.mics:
             mic.stop()
 

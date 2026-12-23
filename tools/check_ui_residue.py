@@ -54,11 +54,12 @@ SOURCE_BANNED_TOKENS = BANNED_TOKENS - WHITELIST_TOKENS - {"test"}
 BANNED_UI_TEXT = ("还没测到",)
 
 #: ★ v2.42：多耳机页那张「一台电脑，多个耳机」配置卡已整块删除。
-#: 这些 id 只要还在页面或脚本里，就说明删漏了（不允许折叠/隐藏版本）。
-REMOVED_MULTI_IDS = ("moList", "moApply", "moBody", "moSummary")
-#: 这四样控件挪进了画布卡里的 .motools 工具条，必须各出现且只出现一次。
-MULTI_TOOL_IDS = ("moStop", "moRefresh", "moLockDevice", "moRestore",
-                  "moStatus", "moLockInfo")
+#: ★ 2026-12-19：用户要求把看不懂的「重新应用路由 / 锁定默认播放到 / 还原默认播放」
+#:   整套移除（全部停止本来就是只留 Windows 默认设备直出）。这些 id 不许再出现。
+REMOVED_MULTI_IDS = ("moList", "moApply", "moBody", "moSummary",
+                     "moRepair", "moRestore", "moLockDevice", "moLockInfo")
+#: 多耳机工具条只保留「全部停止 / 刷新设备 / 状态摘要」，各出现且只出现一次。
+MULTI_TOOL_IDS = ("moStop", "moRefresh", "moStatus")
 
 
 def check_bt_card_buttons(text: str) -> list[str]:
@@ -97,9 +98,19 @@ def check_multi_sources(text: str) -> list[str]:
     ★ 2026-11-26：详细档改成「音源 × 输出设备」矩阵（简洁档仍是卡片墙）。"""
     problems: list[str] = []
     for token in ("function sourcesOf(", "function sourceKey(", "sources: []",
-                  "sources: sourcesOf(cfg).map", "renderPeerCards()"):
+                  "sources: sourcesOf(cfg).map", "onlinePeers().filter",
+                  "appendTag(nm, '对端')"):
         if token not in text:
             problems.append("index.html 缺少多音源/对端卡片实现：%s" % token)
+    # ★ 2.76：采音/出声两组平铺；麦克风、域虚拟节点与广播单张系统声音卡必须在。
+    for token in ("id=\"moSrcCards\"", "function micRows(", "域（收域内声音）",
+                  "const ZONE_OUT = '@zone'", "function cellBlocked(",
+                  "toggleChannelSource('@system')"):
+        if token not in text:
+            problems.append("index.html 缺少 2.76 采音/域/系统声音单卡实现：%s" % token)
+    for gone in ("renderPeerCards()", "renderZoneGroups()", "id=\"moZones\"", "id=\"moPeers\""):
+        if gone in text:
+            problems.append("index.html 仍残留已合并的独立分区：%s" % gone)
     if "没有音源（静音）" not in text:
         problems.append("index.html 没有写清「没有音源时这一路静音」")
     if "已回落桌面混音" in text:
@@ -109,13 +120,13 @@ def check_multi_sources(text: str) -> list[str]:
                   "折叠", "foldedDevices", "foldedSources"):
         if token not in text:
             problems.append("index.html 缺少矩阵实现：%s" % token)
-    # ★ 2.42.2（第 4 条）：对端 audio 卡只送不收。
-    start = text.find("function renderPeerCards")
+    # ★ 2.42.2（第 4 条）：对端 audio 卡只送不收（2.76 起并入出声设备组平铺）。
+    start = text.find("onlinePeers().filter(p => Array.isArray(p.sinks)")
     if start < 0:
-        problems.append("index.html 找不到 renderPeerCards()")
+        problems.append("index.html 找不到对端设备平铺卡片")
     else:
-        nxt = text.find("\n        function ", start + 10)
-        body = text[start:nxt if nxt > start else len(text)]
+        end = text.find("cardsEl.append(card);", start)
+        body = text[start:end + 24 if end > start else len(text)]
         for gone in ("收听它的", "停止收听", "to: ['self']", "peerRoute(peer, 'in')",
                      "送声音到它", "本机扬声器"):
             if gone in body:

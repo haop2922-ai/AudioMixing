@@ -1,4 +1,4 @@
-﻿"""APK 验收检查：清单节点、类是否都在、中文有没有被编码坑弄乱。
+"""APK 验收检查：清单节点、类是否都在、中文有没有被编码坑弄乱。
 
 不依赖任何第三方库，也不启动任何 exe —— 直接读 zip 和 dex。
 （aapt2 的清单 dump 由调用方另跑，这里补它看不到的东西：dex 里的类与中文字符串。）
@@ -33,8 +33,8 @@ except Exception:  # pragma: no cover - Python < 3.7 或非常规 stdout
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
-RELEASE_DEFAULT = ROOT / "release/GOGO/AudioMixing-手机版-v2.35.apk"
-REQUIRED_VERSION = "2.35"
+RELEASE_DEFAULT = ROOT / "release/GOGO/AudioMixing-手机版-v2.100.apk"
+REQUIRED_VERSION = "2.100"
 # 2.10 的手机音量联动符号 + 2.11 的送声音档位字段（电脑端准入判据靠它）
 # + 2.12 的防自环扩展段字段（音频帧 originId/hop）。
 # 2.14 新增：bt_name / bt_mac（手机自报蓝牙身份，电脑端合并 WiFi/蓝牙链路的证据）。
@@ -62,8 +62,9 @@ REQUIRED_SYMBOLS = ["Loc", "buildLookSettings", "Palette",
                     "quality", "setReservedPort", "LegacyChannelJudge", "concentus",
                     "HostGate", "storeChunks", "crossReceiverDup",
                     "localLinkTypes", "setLinkPreference",
-                    # 2.31.5：9 键可缩放控制卡 + 设置对话框 + USB 网络共享自检
-                    "control_collapsed", "showSettingsDialog", "usbTetherIp",
+                    # 2.31.5：9 键可缩放控制卡 + USB 网络共享自检
+                    # 2.95：设置由弹窗改为独立页面（showSettingsDialog 已移除，改查 openSettingsPage）
+                    "control_collapsed", "openSettingsPage", "usbTetherIp",
                     # 2.31.5（issue #1）：手动电脑 IP + 发现自检 + 附近的设备权限
                     "manual_peer_hosts", "discoverySummary", "setManualHosts",
                     "NEARBY_WIFI_DEVICES",
@@ -77,23 +78,163 @@ REQUIRED_SYMBOLS = ["Loc", "buildLookSettings", "Palette",
                     # 2.31.13：30ms 开播预缓冲 + 80ms 采集环形缓冲
                     # 2.31.13：Opus 丢包韧性（FEC/PLC 补包 + 序号对齐）
                     "PREBUFFER_MS", "GAP_RESET_MS", "CAPTURE_BUFFER_BLOCKS",
-                    "MAX_CONCEAL_PACKETS", "decodeFec"]
-PAYLOAD = ROOT / "tools/installer_payload/AudioMixing-手机版-v2.35.apk"
+                    "MAX_CONCEAL_PACKETS", "decodeFec",
+                    # 2.37：SonoBus 式自动抖动缓冲（按真实缺口加深，上限 250ms）+ 墙钟排程
+                    "AUTO_GROW_MS", "takeGapDelta", "autoAdapt", "nextDueMs",
+                    "baseTargetMs", "jitterMs",
+                    # 2.38：原始麦克风优先 + 三次插值重采样 + 拼接 2ms 交叉淡化
+                    "MIC_SOURCE_CHAIN", "cubic", "SPLICE_FADE_FRAMES", "smoothSplice",
+                    # 2.39：自动收敛更快
+                    # 2.40：收回激进收敛（下限回档位基准、5 秒/5ms）
+                    "AUTO_SHRINK_MS", "AUTO_SHRINK_AFTER_MS",
+                    # 2.41：手机→电脑 Opus + 采集/发送线程分离（开新 App 不暴跌）
+                    "OpusSoundEncoder", "opus_rx", "setOpusEnabled",
+                    "captureLoop", "sendLoop", "captureDrops", "payloadLen",
+                    # 2.42：热修“全损音质”（发出时刻时间戳 + 发送线程 URGENT_AUDIO）
+                    "encodeCostText",
+                    # 2.43：CBR 失真 → VBR（复杂信号 SNR -4.9dB → +9.7dB）
+                    "setUseVBR",
+                    # 2.44：系统 MediaCodec Opus（NectarLink 路径）+ Concentus 回退
+                    "OpusMediaCodecEncoder", "OpusPacketFrames", "OpusFeed",
+                    "OpusPacketSink", "audio/opus",
+                    # 2.45：底噪 + 长时间静音断开（静音保活 + CPU 锁 + 192kbps）
+                    "SILENCE_KEEPALIVE_MS", "sendSilence", "lastPacketSentMs",
+                    "PARTIAL_WAKE_LOCK",
+                    # 2.46：息屏限流（电池不受限制状态 + 160ms 采集缓冲）
+                    # 2.95：启动时不再自动弹电池优化窗口，改由「权限」页显示/跳转（查状态读取方法）
+                    "batteryUnrestrictedGranted", "isIgnoringBatteryOptimizations",
+                    # 2.47：发送队列 240ms + 统计上报采集丢帧（cap_drop）
+                    "cap_drop",
+                    # 2.48：抗丢包冗余（发新包前把上一包再发一次，接收端按 seq 去重）
+                    "prevWire",
+                    # 2.49：手机主题跟随电脑（信标 theme + 自定义色/渐变）
+                    "applyFromPc", "themeSeen",
+                    # 2.50：点对点相互智连（统计包 smart_link + 镜像）
+                    "smart_link", "applyMirrorSmart",
+                    # 2.51：多设备自动更新（手机↔手机 / 手机↔电脑；下载校验后用户手动确认安装）
+                    # 注：REQUEST_INSTALL_PACKAGES 在 AndroidManifest（二进制清单）里，不在 dex 字符串里，
+                    #     所以不放进这份 dex 符号表。
+                    "Updater", "ApkProvider", "update_port", "phone_version",
+                    "setUpdatePort", "updateStatus", "installPending",
+                    # 2.52：私域（多设备单个耳机）—— 三档状态信标、全双工通道路由、外放优先
+                    "zone_state", "setZoneState", "zoneState", "preferSpeaker",
+                    "excludeUid",
+                    # 2.54：私域总开关屏蔽点对点/广播 + 手机加入私域蓝牙优先（WiFi 兜底）
+                    "zoneTryBluetoothFirst", "zoneLinkText",
+                    # 2.55：私域服务端模式（开关=服务端、邀请/申请、双向白名单、拖拽邀请）
+                    "zone_server", "zone_master", "zoneWhitelist", "zoneTrusted",
+                    "zoneInvite", "zoneApply", "zoneRespondInvite", "zoneRespondApply",
+                    # 2.60：私域进入关闭点对点/广播 + 私域广播仅同私域成员（防泄漏）
+                    "HostJudge", "zonePeerAllowed", "zoneChannelHostAllowed",
+                    # 2.62：域（原私域）—— 域开关 / 公域自动互通 / 私域协商专用端口 / 未开域隐身
+                    "zone_on", "zone_mode", "setZoneEx", "zoneOn", "zoneMode",
+                    "zonePort", "zoneSetPort", "setZoneOn", "notifyZonePortLocked",
+                    # 2.63：域页面按模式折叠 + 卡片音量 + 激活未戴耳机不播放
+                    "zoneHeadphonesConnected", "zoneListenPaused",
+                    "zoneLocalGain", "setZoneLocalGain", "setLocalGain",
+                    # 2.64：域内停用旧静音档 + 只有「出声」才播放
+                    "zoneShouldPlayLocked", "silentVolumeTick", "syncSilentVolume",
+                    # 2.65：域默认静音 + 音量全域网内同步 + Elevated 免弹窗采音
+                    "ElevatedAudioHelper", "ElevatedAdb", "ElevatedShellContext",
+                    "zoneSetPeerVolume", "zonePeerVolume", "zone_vol",
+                    "setZoneHostGain", "effectiveSendMode",
+                    # 2.66：无线调试自动静默升级 + 通知栏配对码输入 + 主题按连接同步
+                    "PairingReplyReceiver", "ElevatedPairingNotification",
+                    "installApkFile", "installSilently", "themeTs",
+                    # 2.67：平板自适应布局（设备卡片竖屏 2 列/横屏 3 列 + 顶部按键 2 排/1 排 + 旋转重排）
+                    "gridColumns", "matrixLayoutMode", "layoutPeerCards", "addCardGrid",
+                    "fillFunctionMatrix", "buildTabletMatrix", "srcHalfStyle",
+                    # 2.68：Android 17 无线调试配对改走公开 SSLSockets.exportKeyingMaterial（绕开 hidden API）
+                    "AdbPairingCompat", "SSLSockets", "exportKeyingMaterial",
+                    # 2.69：主题跟随只认实际音频流动 + 现代设置/对话框/输入框
+                    "peerAudioFlowing", "actuallyReceivingFrom", "showModernDialog", "styleInput",
+                    # 2.70：Elevated 握手逐行解析 + 失败冷却改投屏兜底 + 后台保活静音音轨
+                    "isUsable", "markUnavailable", "startKeepAliveAudio", "stopKeepAliveAudio",
+                    # 2.71：本机声音采音改回投屏优先（REMOTE_SUBMIX 只兜底）+ 静音保活连续发 +
+                    #       已开启域的设备在点对点卡片置灰不可操作
+                    "applyChipEnabled", "AudioPlaybackCaptureConfiguration",
+                    # 2.72：公域/私域点对点判据 + 主题原地重建 + 浮点混音限幅 + 手机自动化 +
+                    #       无线调试免弹窗（自校准 / 真实输出路由 / 采集标记）
+                    "Automation", "isPublicZonePeer", "localPublicZone", "RealOutput",
+                    "calibrateElevated", "pumpFloat", "mixAgc", "runAutomationRules",
+                    # 2.73：主题残留旧预设灯效色清理（手机按键跟随主题色）+ 非无线调试静音保留音量索引
+                    "sanitizeFlowForAppliedTheme", "isPresetFlowPair",
+                    # 2.75：采集本机声音先走应用内确认框（配对无线调试免弹窗 / 临时投屏）；
+                    #       已配对优先 Elevated、IPv6 loopback 兜底；系统音量=0 → 送出增益 0
+                    "showCapturePrompt", "proceedWithSystemProjection", "retrySenderNow",
+                    # 2.76：私域只可邀请加入 / 域内不点对点广播 / 互为白名单自动接受 / 默认本设备出声
+                    "zoneJoinSpeaker", "zoneInvite", "zoneTick",
+                    # 2.77：手机端自动化只读 + 电脑发到手机导入 + 域页简洁图形化
+                    "automation_share", "parseShareText", "mergeRules", "onAutomationsImported",
+                    # 2.78：域激活不外放 / 音量键调送出增益 / Elevated 低音量补偿与 k 持久化
+                    "hasElevatedCapture", "playbackAttributes", "elevated_atten_k",
+                    "elevatedCalibDone", "maybeCalibrateElevated",
+                    "volumeKeysControlSend", "adjustSendKeyVolume", "sendKeyVolume",
+                    "setSendKeyVolume", "keyGainQ14",
+                    # 2.79：K90 蓝牙 offload 下 REMOTE_SUBMIX 全零 → 蓝牙路由改走系统投屏授权
+                    "mediaRouteBlocksElevated", "canUseElevatedForRoute", "zoneBtProjAsked",
+                    # 2.80：无线调试配对持久化（三份密钥冗余 + 配对标记自动恢复 + adbd 端点缓存）
+                    #       + 域内出声播放改走投屏授权采集（真实媒体音量键可控）
+                    "elevated_adb_backup", "hasStored", "elevated_last_endpoint",
+                    "needsProjectionForPlayback", "preferProjection",
+                    # 2.81：Opus 静音门控不再丢帧（固定 20ms 一包，沿用既有 sendSilence/OPUS_PACKET_FRAMES 符号）
+                    # 2.82：点对点/广播外放档改投屏采集（新判定与广播授权待办方法）
+                    "sendWouldPlayOutLoud", "requestBroadcastWithPlayback",
+                    # 2.83：Elevated 静音门控按源电平归一（新字段）
+                    "elevatedNormGain",
+                    # 2.84：审计修复（广播权限续走 + 权限待办字段）
+                    "startBroadcastFlow", "pendingBroadcastAfterMic",
+                    # 2.85：审计第二轮无新增手机符号（修复在电脑端 webui.py，手机端只升版本号）
+                    # 2.86：审计第三轮无新增符号（Engine.releaseProjection 清 pendingBroadcastOn +
+                    #       ElevatedAdb.openHelper 失败路径回滚 shell/socket/adb 连接）
+                    # 2.87：审计第四轮 MixService 保活线程代数（字段 keepAliveGen）
+                    # 2.88：Android 端本轮无代码改动，仅随 PC 2.54.28 升版（无新增符号）
+                    # 2.89：Android 端仍无代码改动，仅随 PC 2.54.29 升版（无新增符号）
+                    # 2.90：Android 端仍无代码改动，仅随 PC 2.54.30 升版（无新增符号）
+                    # 2.91：Android 端仍无代码改动，仅随 PC 2.54.31 升版（无新增符号）
+                    # 2.92：Android 端仍无代码改动，仅随 PC 2.54.32 升版（无新增符号）
+                    # 2.93：Android 自动化新增 zone_request_join（与 PC 2.54.33 域/私域邀请联动）
+                    "keepAliveGen",
+                    # 2.94：连接指定 WiFi 自动化状态机/诊断 + 电脑→手机自动化直传确认与回执
+                    "WifiAutomationTracker", "wifiAutomationStatusText",
+                    "AutomationSharePolicy", "automation_share_ack", "acceptAutomationShare",
+                    # 2.95：设置改页面 + 权限集中管理页
+                    # 2.96：权限页简洁/详细 + 自动化/报官/诊断改页面
+                    "openPermissionsPage", "buildSettingsPage", "rebuildPermissionsPage",
+                    "projectionFromPermissions", "openUnknownAppSourcesSettings",
+                    "buildSimplePermissionsPage", "openAutomationPage", "rebuildAutomationPage",
+                    "openReportPage", "openDiagnosisPage",
+                    # 2.97：自动化删除 + 无法运行原因解释
+                    "automationRuleBlocker", "wifiAutomationNeedsLocation",
+                    "confirmDeleteAutomation", "refreshAutomationIfActive",
+                    ]
+PAYLOAD = ROOT / "tools/installer_payload/AudioMixing-手机版-v2.100.apk"
 # 交付副本全部改为**带版本号**的文件名（用户实机装错过版本，第 6 条）。
 # ★ v2.33（Q2 交付）：把桌面、面板 ui 目录、构建输出也纳入逐份哈希比对 ——
 #   用户明确要求 APK 至少覆盖这六处，缺一处就可能在"扫码装 App"时发错包。
-DESKTOP_APK = pathlib.Path.home() / "Desktop" / "AudioMixing-手机版-v2.35.apk"
-DELIVERY_COPIES = [ROOT / "release/GOGO/AudioMixing-手机版-v2.35.apk",
-                   ROOT / "release/AudioMixing-手机版-v2.35.apk",
+DESKTOP_APK = pathlib.Path.home() / "Desktop" / "AudioMixing-手机版-v2.100.apk"
+DELIVERY_COPIES = [ROOT / "release/GOGO/AudioMixing-手机版-v2.100.apk",
+                   ROOT / "release/AudioMixing-手机版-v2.100.apk",
                    PAYLOAD,
-                   ROOT / "audiomixing/ui/AudioMixing-手机版-v2.35.apk",
+                   ROOT / "audiomixing/ui/AudioMixing-手机版-v2.100.apk",
                    DESKTOP_APK,
                    DEFAULT]
 
 # 每个交付的类都要在这里 —— 漏掉一个，那个类整个丢了脚本也照样报 PASS
 # （Diagnosis.java 是 task-6 的主要交付物，之前就漏在清单外）。
 CLASSES = ["Proto", "Discovery", "AudioSend", "AudioRecv", "Engine", "MixService",
-           "MainActivity", "Diagnosis", "OpusPcmDecoder", "HostGate"]
+           "MainActivity", "Diagnosis", "OpusPcmDecoder", "OpusSoundEncoder",
+           "OpusMediaCodecEncoder", "OpusPacketFrames", "OpusFeed", "OpusPacketSink",
+           "HostGate", "Updater", "ApkProvider",
+           # 2.65：NectarLink 式 Elevated（无线调试 shell 助手）免弹窗采音
+           "ElevatedAdb", "ElevatedAudioHelper", "ElevatedShellContext", "ElevatedKey",
+           # 2.66：通知栏配对码输入 + 无线调试自动静默升级
+           "PairingReplyReceiver", "ElevatedPairingNotification",
+           # 2.72：手机自动化 + 无线调试采音真实输出路由
+           "Automation", "RealOutput",
+           # 2.94：WiFi 自动化状态机 + 自动化直传冲突判定
+           "WifiAutomationTracker", "AutomationSharePolicy"]
+# 2.67：平板自适应（无新增类，只改 MainActivity 布局；清单保持全量）
 WORDS = ["麦克风", "收听", "送声音", "详情", "设备", "正在", "局域网", "配对", "同一", "音量"]
 
 
@@ -108,6 +249,15 @@ def _manifest_has_version(apk: pathlib.Path, version: str) -> bool:
     except (KeyError, zipfile.BadZipFile, OSError):
         return False
     return (version.encode("utf-16-le") in raw) or (version.encode("utf-8") in raw)
+
+
+def _manifest_has_text(apk: pathlib.Path, needle: str) -> bool:
+    """二进制 AndroidManifest 的字符串池里有没有这段文本（UTF-16LE / UTF-8 都找）。"""
+    try:
+        raw = zipfile.ZipFile(apk).read("AndroidManifest.xml")
+    except (KeyError, zipfile.BadZipFile, OSError):
+        return False
+    return (needle.encode("utf-16-le") in raw) or (needle.encode("utf-8") in raw)
 
 
 def _sha256(path: pathlib.Path) -> str:
@@ -148,7 +298,7 @@ def main() -> int:
         print("   %-14s %s" % (cls, "✓" if ok else "✗ 缺失"))
 
     print("\n== 中文有没有被 encoding 坑弄乱 ==")
-    cn = re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fff，。·、！？0-9A-Za-z]{1,40}", text)
+    cn = re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fff，。·、！？0-9A-Za-z?]{1,40}", text)
     print("   dex 里的中文串共 %d 个" % len(cn))
     bad = 0
     for w in WORDS:
@@ -156,7 +306,10 @@ def main() -> int:
         if not ok:
             bad += 1
         print("   %-10s %s" % (w, "✓" if ok else "✗ 找不到"))
-    garbled = bool(re.search(r"\?{3,}", text)) or bool(re.search(r"[\u00c0-\u00ff]{4,}", text))
+    # ★ 2.65：引入 libadb-android/BouncyCastle 后，dex 里二进制常量按 UTF-8 replace 解码会随机
+    #   产生「拉丁扩展字符」片段，原来的 [\u00c0-\u00ff]{4,} 会误报。乱码的真实特征是
+    #   UTF-8 被当 Latin-1 读出的「Ã/Â + 续字节」或连续问号，按这个判更准。
+    garbled = any("???" in s for s in cn) or bool(re.search(r"[ÃÂ][\u0080-\u00ff]", text))
     print("   乱码特征（连续问号 / 连续拉丁扩展字符）:", "有 ✗" if garbled else "没有 ✓")
     print("   举例:", "、".join(dict.fromkeys(cn))[:180] or "（一个中文串都没有）")
 
@@ -172,6 +325,11 @@ def main() -> int:
             print("   dex 含 %s：%s" % (sym, "✓" if ok else "✗ 缺失"))
             symbols_ok = symbols_ok and ok
         release_ok = release_ok and symbols_ok
+        # ★ 2026-12-20：targetSdk 34 默认禁止明文 HTTP，2.51 局域网自动更新就是这样被拦的。
+        cleartext_ok = _manifest_has_text(apk, "usesCleartextTraffic")
+        print("   AndroidManifest 允许局域网明文 HTTP：%s"
+              % ("✓" if cleartext_ok else "✗ 缺失（自动更新会被系统拦截）"))
+        release_ok = release_ok and cleartext_ok
         if not PAYLOAD.is_file():
             print("   installer payload：✗ 找不到 %s" % PAYLOAD)
             release_ok = False

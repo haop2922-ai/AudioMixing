@@ -172,6 +172,11 @@ def main() -> int:
     print("用户配置: %s (启动前指纹 %s)" % (real_config, before))
     print("=" * 70)
 
+    # ★ 2.54.16：记录运行前已有的 onefile 解包目录；verify 结束只清理本次新产生的。
+    #   （旧版本 kill 掉子进程后 Nuitka 的 %TEMP%\onefile_* 残留，累计 181 个 ≈17GB。）
+    tmp_root = pathlib.Path(tempfile.gettempdir())
+    onefile_before = {p.name for p in tmp_root.glob("onefile_*")}
+
     started = time.time()
     code, out = run(["net"], 40)
     # Use an ASCII marker: the bundle always prints the discovered LAN address.
@@ -253,6 +258,9 @@ def main() -> int:
         import shutil
 
         shutil.rmtree(SANDBOX, ignore_errors=True)
+        for p in tmp_root.glob("onefile_*"):
+            if p.name not in onefile_before:
+                shutil.rmtree(p, ignore_errors=True)
 
     print("=" * 70)
     failed = [r for r in results if not r[1]]

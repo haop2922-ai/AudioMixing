@@ -51,6 +51,136 @@ from ..proto import (
 
 BEACON_INTERVAL_S = 2.0
 NODE_TIMEOUT_S = 15.0
+# ★ 2026-12-19 用户反馈：v2.52.15「放行完防火墙就出现网络质量下降」。排查发现链路质量
+#   （信号评分）依赖信标心跳间隔，而旧逻辑只挡了 gap<=0.05s：同一台电脑从 Wi-Fi + 有线 +
+#   VPN/热点多路径各来一份信标（间隔几十到几百毫秒）会被当成心跳样本，断线/休眠后 30 秒
+#   回来也会被记成一次"心跳"，把 beat_jitter_ms 拉爆 → 分数直接掉 30。防火墙放行后多路径
+#   信标都进来了，表现就是"放行后网络质量下降"。正常心跳周期 2s，只认 0.25~2.5 个周期。
+BEACON_BEAT_MIN_S = BEACON_INTERVAL_S * 0.25
+BEACON_BEAT_MAX_S = BEACON_INTERVAL_S * 2.5
+
+
+# ★ 2.73：预设主题强调色对（与 kit.js / Palette.java 同一套）。
+#   灯光主/副色若还停留在「另一个预设色」的旧值上，会让手机/电脑的选中按钮颜色
+#   与当前主题色不一致（例如主题是橙色、按键却是旧默认蓝紫）——统一按未自定义处理，
+#   回落到当前主题强调色。
+PRESET_ACCENT_PAIRS = {
+    "dark": {
+        "blue": ("#38bdf8", "#6366f1"),
+        "green": ("#34d399", "#10b981"),
+        "purple": ("#a78bfa", "#7c3aed"),
+        "orange": ("#fb923c", "#f59e0b"),
+    },
+    "light": {
+        "blue": ("#0284c7", "#4f46e5"),
+        "green": ("#059669", "#0d9488"),
+        "purple": ("#7c3aed", "#a21caf"),
+        "orange": ("#ea580c", "#d97706"),
+    },
+}
+
+
+def sanitize_flow_colors(appearance: str, base: str, custom: bool, c1: str, c2: str,
+                         flow_c1: str, flow_c2: str) -> tuple[str, str]:
+    """把残留的旧预设灯效色清成空（空 = 跟随当前主题强调色）。
+
+    只处理「灯效色恰好等于某一套预设色、但不是当前主题强调色」的情况；
+    用户真正自定义的灯效色原样保留。
+    """
+    f1 = str(flow_c1 or "").strip().lower()
+    f2 = str(flow_c2 or "").strip().lower()
+    if not f1 or not f2:
+        return f1, f2
+    mode_pairs = PRESET_ACCENT_PAIRS.get("light" if appearance == "light" else "dark", {})
+    if custom and c1:
+        cur = (str(c1).strip().lower(), str(c2 or c1).strip().lower())
+    else:
+        cur = mode_pairs.get(base, mode_pairs.get("blue", ("", "")))
+    if (f1, f2) == cur:
+        return f1, f2
+    all_pairs = {pair for modes in PRESET_ACCENT_PAIRS.values() for pair in modes.values()}
+    if (f1, f2) in all_pairs:
+        return "", ""
+    return f1, f2
+
+
+def normalize_peer_theme(raw: Any, ts: int | None = None) -> dict[str, Any] | None:
+    """★ 2.55：把信标/控制消息里的主题字段规整成配置里存的那套；不合法返回 None。
+
+    电脑之间在同一个域内按 `theme.ts` 选「最后一次修改」的主题跟随，所以这里必须和
+    `_beacon_theme()` / `_handle_theme_control()` 用同一套白名单与默认值。
+    """
+    if not isinstance(raw, dict):
+        return None
+    appearance = str(raw.get("appearance") or "").strip().lower()
+    if appearance not in ("light", "dark"):
+        return None
+
+    def _hex(value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if len(text) == 7 and text.startswith("#"):
+            try:
+                int(text[1:], 16)
+                return text
+            except ValueError:
+                return ""
+        return ""
+
+    base = str(raw.get("base") or "blue").strip().lower()
+    if base not in ("green", "blue", "purple", "orange"):
+        base = "blue"
+    c1 = _hex(raw.get("c1"))
+    c2 = _hex(raw.get("c2"))
+    custom = bool(raw.get("custom")) and bool(c1)
+    gradient = bool(raw.get("gradient", True)) if custom else True
+    if custom:
+        c2 = c2 or c1
+        if not gradient:
+            c2 = c1
+    flow = bool(raw.get("flow", True))
+    try:
+        flow_speed = int(round(float(raw.get("flow_speed", 8))))
+    except (TypeError, ValueError):
+        flow_speed = 8
+    flow_speed = max(2, min(20, flow_speed))
+    value = ts if ts is not None else raw.get("ts", 0)
+    try:
+        theme_ts = int(value or 0)
+    except (TypeError, ValueError):
+        theme_ts = 0
+    flow_c1, flow_c2 = sanitize_flow_colors(appearance, base, custom, c1, c2,
+                                            _hex(raw.get("flow_c1")), _hex(raw.get("flow_c2")))
+    return {
+        "appearance": appearance, "base": base, "custom": custom,
+        "c1": c1 if custom else "", "c2": c2 if custom else "",
+        "gradient": gradient, "flow": flow, "flow_speed": flow_speed,
+        "flow_c1": flow_c1, "flow_c2": flow_c2,
+        "ts": theme_ts,
+    }
+
+
+_OPUS_RX_CACHE: bool | None = None
+
+
+def _opus_decode_ready() -> bool:
+    """★ 2.50：本机能不能解**手机发来的 Opus**（libopus 是否加载成功）。
+
+    信标的 `opus_rx` 必须按它如实上报：报 1 却解不了，手机就会把系统声音压成
+    Opus 发过来、电脑整包拒收 —— 现场症状是"手机说在送，电脑完全没声音"。
+    加载失败一律按 0（手机继续发 PCM16），宁可多占带宽也不能没声音。
+
+    结果缓存：信标每 2 秒发一次，库能不能用在整个进程里不会变；
+    不缓存的话，libopus 缺失时每 2 秒都要重新搜一遍 DLL。
+    """
+    global _OPUS_RX_CACHE
+    if _OPUS_RX_CACHE is None:
+        try:
+            from ..audio.opus import available
+
+            _OPUS_RX_CACHE = bool(available())
+        except Exception:
+            _OPUS_RX_CACHE = False
+    return _OPUS_RX_CACHE
 #: 网卡类型（PowerShell）多久在后台重探一次；信标线程只读缓存，绝不同步探测。
 IFACE_REFRESH_S = 20.0
 
@@ -71,6 +201,19 @@ def _norm_name(name: str) -> str:
     但显示名完全一样；判断"是不是同一台"时不能因为多一个尾随空格就当成两台。
     """
     return " ".join(str(name or "").split()).casefold()
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """信标字段来自局域网 UDP 的 JSON，任何形状都可能出现：转不成整数就回落默认值。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_list(value: Any) -> list[Any]:
+    """只接受真正的列表；数字/字符串/对象一律当空表（绝不抛 TypeError 拖垮监听线程）。"""
+    return list(value) if isinstance(value, list) else []
 
 
 def address_rank(host: str, local_ips: set[str] | None = None,
@@ -137,6 +280,31 @@ class PeerEndpoints:
     smart: bool = False
     # 对端发现端口的实际端口（信标里的 disc_port）。0 / 缺失 = 按默认 17830 处理。
     disc_port: int = 0
+    # ★ 2026-12-19：更新分发口（手机端自带的 APK HTTP 服务端口；电脑端 = web_port）。
+    #   手机↔手机 / 手机↔电脑 之间互传安装包时用它，不再借 web_port。
+    update_port: int = 0
+    # ★ 2026-12-19：电脑信标里内嵌的「手机安装包版本」（__phone_version__）。
+    #   手机据此判断「这台电脑装着比我新的 APK，可自动下载」，不需要先请求网页。
+    phone_version: str = ""
+    # ★ 2.54：「域」模式（原私域）。
+    #   zone_on=域总开关（关闭=完全隐身：不能被加入、不出现在任何域的列表/标记里）；
+    #   zone_mode="public" 公域（所有打开域的设备自动声音互通）/ "private" 私域（服务端协商专用端口）；
+    #   zone_state: 1=激活（耳机全双工）/ 2=出声（扬声器外放）；
+    #   zone_server=1 表示这台设备承担私域服务端；zone_master=私域成员所属服务端 node_id
+    #   （公域/服务端自己为空）。私域专用端口不写进信标，只由服务端经控制面私下协商。
+    zone_on: bool = False
+    zone_mode: str = ""
+    zone_state: int = 0
+    zone_mic: bool = False
+    zone_server: bool = False
+    zone_master: str = ""
+    # ★ 2.54.3：这台设备自己的「域音量」(0~2，默认 1)；所有域内设备共用同一个值。
+    zone_vol: float = 1.0
+    zone_vol_known: bool = False
+    # ★ 2.55：对端信标里的主题（电脑之间在同一个域内跟随最后一次修改的主题）。
+    theme: dict[str, Any] = field(default_factory=dict)
+    theme_seen: bool = False
+    theme_ts: int = 0
     # ★ 2.42.2：广播专用接收端口（信标里的 broadcast_port）。0 / 缺失 = 老版本，
     #   它把广播和点对点混在 audio_port 上；本版不再向这种对端发广播。
     broadcast_port: int = 0
@@ -196,6 +364,9 @@ class PeerEndpoints:
     #   "这条链路好不好"的只剩信标节奏（本该每 ~2 秒一次，越拖越不稳就越差）。
     #   只留最近 8 个间隔，够算中位数又不至于把很久以前的抖动一直挂在身上。
     _beats: list[float] = field(default_factory=list)
+    # 上一次被采纳的"真实心跳"时间；重复信标（其它网卡/多路径）只刷新 last_seen，
+    # 不推进它，避免把下一拍间隔算短。
+    _beat_last: float = 0.0
 
     @property
     def age_s(self) -> float:
@@ -259,6 +430,14 @@ class PeerEndpoints:
             "observed_ap": self.observed_ap,
             "send_mode": self.send_mode,
             "broadcast": self.broadcast,
+            "zone_on": self.zone_on,
+            "zone_mode": self.zone_mode,
+            "zone_state": self.zone_state,
+            "zone_mic": self.zone_mic,
+            "zone_server": self.zone_server,
+            "zone_master": self.zone_master,
+            "zone_vol": round(max(0.0, min(2.0, float(self.zone_vol))), 3),
+            "zone_vol_known": bool(self.zone_vol_known),
             "age_s": round(self.age_s, 1),
             # 心跳节奏：「设备间信号」在没有音频流时就是靠它算的（见 engine.signals_state）。
             "beat_ms": (round(self.beat_ms, 1) if self.beat_ms is not None else None),
@@ -342,9 +521,9 @@ class DiscoveryRegistry:
                     node_id=pid,
                     name=str(payload.get("name") or short_id(pid)),
                     host=host,
-                    audio_port=int(payload.get("audio_port") or 0),
-                    web_port=int(payload.get("web_port") or 0),
-                    broadcast_port=int(payload.get("broadcast_port") or 0),
+                    audio_port=_as_int(payload.get("audio_port") or 0),
+                    web_port=_as_int(payload.get("web_port") or 0),
+                    broadcast_port=_as_int(payload.get("broadcast_port") or 0),
                     quality=str(payload.get("quality") or ""),
                     opus=bool(payload.get("opus")),
                     platform=str(payload.get("platform") or ""),
@@ -374,17 +553,17 @@ class DiscoveryRegistry:
                 peer.host = host or peer.host
                 peer.host_rank = rank
             peer.name = str(payload.get("name") or peer.name)
-            peer.audio_port = int(payload.get("audio_port") or peer.audio_port)
-            peer.web_port = int(payload.get("web_port") or peer.web_port)
+            peer.audio_port = _as_int(payload.get("audio_port") or peer.audio_port, peer.audio_port)
+            peer.web_port = _as_int(payload.get("web_port") or peer.web_port, peer.web_port)
             if payload.get("broadcast_port"):
-                peer.broadcast_port = int(payload.get("broadcast_port") or 0)
+                peer.broadcast_port = _as_int(payload.get("broadcast_port") or 0)
             # ★ 2.42.3：对端档位。老版本没有这个键 → 保持空串（引擎按「均衡」协商）。
             if "quality" in payload:
                 peer.quality = str(payload.get("quality") or "")
             peer.platform = str(payload.get("platform") or peer.platform)
             peer.version = str(payload.get("version") or peer.version)
-            peer.sources = list(payload.get("sources") or [])
-            peer.sinks = list(payload.get("sinks") or [])
+            peer.sources = _as_list(payload.get("sources"))
+            peer.sinks = _as_list(payload.get("sinks"))
             # 同一台设备的每条链路都留在 hosts 里（面板显示"WiFi/其它链路 N 条"）；
             # 真正走音频的仍是排过序的 peer.host。
             self._add_host(peer, host)
@@ -413,7 +592,7 @@ class DiscoveryRegistry:
                 except (TypeError, ValueError):
                     pass
             # 老版本没有这个字段 → 解析成空表（不是 None），手机端照旧走 WiFi。
-            peer.bt_devices = [str(x) for x in (payload.get("bt") or []) if str(x or "").strip()]
+            peer.bt_devices = [str(x) for x in _as_list(payload.get("bt")) if str(x or "").strip()]
             # ★ 控制面协商位：老版本没有这个键 → False，于是照旧发音频端口（向后兼容）。
             #   只认"真的是 1"，解析不出来就当不支持（宁可多发一份到音频端口，也不能
             #   因为一个看不懂的字段就把控制消息整条丢掉）。
@@ -432,6 +611,53 @@ class DiscoveryRegistry:
                 disc_port = 0
             if disc_port > 0:
                 peer.disc_port = disc_port
+            try:
+                up_port = int(payload.get("update_port") or 0)
+            except (TypeError, ValueError):
+                up_port = 0
+            if up_port > 0:
+                peer.update_port = up_port
+            if "phone_version" in payload:
+                peer.phone_version = str(payload.get("phone_version") or "")
+            # ★ 2.54：老版本没有 zone_on / zone_mode → 视为「没有打开域」（不参与、不标记）。
+            if "zone_on" in payload:
+                zon = payload.get("zone_on")
+                peer.zone_on = (zon if isinstance(zon, bool)
+                                else str(zon or "").strip().lower() in ("1", "true", "yes", "on"))
+            if "zone_mode" in payload:
+                zmode = str(payload.get("zone_mode") or "").strip().lower()
+                peer.zone_mode = zmode if zmode in ("public", "private") else ""
+            if "zone_state" in payload:
+                try:
+                    zs = int(payload.get("zone_state") or 0)
+                except (TypeError, ValueError):
+                    zs = 0
+                peer.zone_state = max(0, min(2, zs))
+            if "zone_mic" in payload:
+                zm = payload.get("zone_mic")
+                peer.zone_mic = (zm if isinstance(zm, bool)
+                                 else str(zm or "").strip().lower() in ("1", "true", "yes", "on"))
+            if "zone_server" in payload:
+                zsrv = payload.get("zone_server")
+                peer.zone_server = (zsrv if isinstance(zsrv, bool)
+                                    else str(zsrv or "").strip().lower() in ("1", "true", "yes", "on"))
+            if "zone_master" in payload:
+                peer.zone_master = str(payload.get("zone_master") or "").strip()
+            if "zone_vol" in payload:
+                try:
+                    zv = float(payload.get("zone_vol"))
+                except (TypeError, ValueError):
+                    zv = 1.0
+                if zv == zv:
+                    peer.zone_vol = round(max(0.0, min(2.0, zv)), 3)
+                    peer.zone_vol_known = True
+            # ★ 2.55：对端电脑信标里的主题（带 ts）；手机端信标不带 theme，不影响。
+            if isinstance(payload.get("theme"), dict):
+                norm_theme = normalize_peer_theme(payload.get("theme"))
+                if norm_theme is not None:
+                    peer.theme = norm_theme
+                    peer.theme_ts = int(norm_theme.get("ts") or 0)
+                    peer.theme_seen = True
             if local:
                 peer.local = True
             if manual:
@@ -439,11 +665,20 @@ class DiscoveryRegistry:
             # ★ 记录信标间隔（"设备间信号"在没有音频流时靠它）：太短（同一个节点从
             #   LAN 和 VPN 两次地址各来一份）和太久（中间断了一大截）都不算有效样本，
             #   否则中位数会被这两种情况带歪。
+            # ★ 2026-12-19：用独立的 _beat_last 推进心跳时钟 —— 重复信标只刷新
+            #   last_seen，不推进 _beat_last；超过 2.5 个周期视为断过线，清空旧样本。
             now = time.time()
-            gap = now - peer.last_seen if peer.last_seen else 0.0
-            if 0.05 < gap < NODE_TIMEOUT_S:
-                peer._beats.append(gap)
-                del peer._beats[:-8]
+            if not peer._beat_last:
+                peer._beat_last = now
+            else:
+                gap = now - peer._beat_last
+                if gap >= BEACON_BEAT_MAX_S:
+                    peer._beats.clear()
+                    peer._beat_last = now
+                elif gap >= BEACON_BEAT_MIN_S:
+                    peer._beats.append(gap)
+                    del peer._beats[:-8]
+                    peer._beat_last = now
             peer.last_seen = now
             self._merge_same_host_duplicates(peer)
             self._note_merge_hints(peer)
@@ -767,9 +1002,166 @@ class DiscoveryRegistry:
         return [p.to_json() for p in self.all()]
 
 
+# ★ 2.54.28：原生网卡/地址枚举（iphlpapi GetAdaptersAddresses）。
+#   以前 local_ip_addresses() 每 2 秒解析一次本机主机名、iface_types() 每 20 秒起一个
+#   PowerShell 跑 Get-NetIPAddress/Get-NetAdapter（WMI）。这些周期性 WMI/PowerShell
+#   查询在装了虚拟网卡/VPN/远程控制（例如 UU 远程）的机器上会带来无谓的 CPU/WMI 抖动，
+#   个别环境还会扰动虚拟网卡。这里改为直接调 IP Helper API：纯只读、毫秒级、零子进程；
+#   只有原生调用失败时才回退原来的 PowerShell/主机名解析路径。
+_NATIVE_ADAPTERS: dict[str, Any] = {"tried": False, "api": None}
+_NATIVE_ADAPTERS_LOCK = threading.Lock()
+
+
+def _native_adapters_api() -> Any:
+    """懒加载 GetAdaptersAddresses 的 ctypes 结构；任何失败返回 None。"""
+    with _NATIVE_ADAPTERS_LOCK:
+        if _NATIVE_ADAPTERS["tried"]:
+            return _NATIVE_ADAPTERS["api"]
+        _NATIVE_ADAPTERS["tried"] = True
+        api = None
+        if platform.system().lower() == "windows":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class SOCKET_ADDRESS(ctypes.Structure):
+                    _fields_ = [("lpSockaddr", ctypes.c_void_p),
+                                ("iSockaddrLength", ctypes.c_int)]
+
+                class IP_ADAPTER_UNICAST_ADDRESS(ctypes.Structure):
+                    pass
+
+                IP_ADAPTER_UNICAST_ADDRESS._fields_ = [
+                    ("Length", wintypes.ULONG), ("Flags", wintypes.DWORD),
+                    ("Next", ctypes.POINTER(IP_ADAPTER_UNICAST_ADDRESS)),
+                    ("Address", SOCKET_ADDRESS),
+                    ("PrefixOrigin", ctypes.c_int), ("SuffixOrigin", ctypes.c_int),
+                    ("DadState", ctypes.c_int),
+                    ("ValidLifetime", wintypes.ULONG), ("PreferredLifetime", wintypes.ULONG),
+                    ("LeaseLifetime", wintypes.ULONG),
+                    # ★ 2.54.30：LH 结构这里是 OnLinkPrefixLength（UINT8），前面曾误命名为
+                    #   Dhcpv6State。拿来算真实子网/广播地址，不能再硬编码 /24（用户现场
+                    #   以太网是 172.18.34.232/21，旧代码显示/发送到 172.18.34.255）。
+                    ("OnLinkPrefixLength", ctypes.c_ubyte),
+                ]
+
+                class IP_ADAPTER_ADDRESSES(ctypes.Structure):
+                    pass
+
+                # 注意：Vista+ 结构在 Next 后面还有一个 AdapterName 指针（GUID 字符串），
+                # 少了它后面 Description/FriendlyName/IfType 全部错位（实测会读到垃圾）。
+                IP_ADAPTER_ADDRESSES._fields_ = [
+                    ("Length", wintypes.ULONG), ("IfIndex", wintypes.ULONG),
+                    ("Next", ctypes.POINTER(IP_ADAPTER_ADDRESSES)),
+                    ("AdapterName", ctypes.c_char_p),
+                    ("FirstUnicastAddress", ctypes.POINTER(IP_ADAPTER_UNICAST_ADDRESS)),
+                    ("FirstAnycastAddress", ctypes.c_void_p),
+                    ("FirstMulticastAddress", ctypes.c_void_p),
+                    ("FirstDnsServerAddress", ctypes.c_void_p),
+                    ("DnsSuffix", ctypes.c_wchar_p), ("Description", ctypes.c_wchar_p),
+                    ("FriendlyName", ctypes.c_wchar_p),
+                    ("PhysicalAddress", ctypes.c_ubyte * 8),
+                    ("PhysicalAddressLength", wintypes.ULONG),
+                    ("Flags", wintypes.ULONG), ("Mtu", wintypes.ULONG),
+                    ("IfType", wintypes.ULONG), ("OperStatus", ctypes.c_int),
+                ]
+
+                lib = ctypes.WinDLL("iphlpapi")
+                lib.GetAdaptersAddresses.argtypes = [
+                    wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG)]
+                lib.GetAdaptersAddresses.restype = wintypes.ULONG
+                api = {"ctypes": ctypes, "wintypes": wintypes, "lib": lib,
+                       "Adapter": IP_ADAPTER_ADDRESSES}
+            except Exception:
+                api = None
+        _NATIVE_ADAPTERS["api"] = api
+        return api
+
+
+def _native_ipv4_adapters() -> list[dict[str, Any]] | None:
+    """读本机 IPv4 单播地址与对应网卡；非 Windows / 调用失败返回 None（调用方走旧路径）。"""
+    api = _native_adapters_api()
+    if not api:
+        return None
+    ctypes = api["ctypes"]
+    wintypes = api["wintypes"]
+    lib = api["lib"]
+    flags = 0x2 | 0x4 | 0x8       # SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER
+    try:
+        size = wintypes.ULONG(32 * 1024)
+        buf = ctypes.create_string_buffer(size.value)
+        rc = lib.GetAdaptersAddresses(2, flags, None, buf, ctypes.byref(size))
+        if rc == 111:             # ERROR_BUFFER_OVERFLOW
+            buf = ctypes.create_string_buffer(size.value)
+            rc = lib.GetAdaptersAddresses(2, flags, None, buf, ctypes.byref(size))
+        if rc != 0:
+            return None
+        rows: list[dict[str, Any]] = []
+        p = ctypes.cast(buf, ctypes.POINTER(api["Adapter"]))
+        while p:
+            a = p.contents
+            alias = str(a.FriendlyName or "")
+            desc = str(a.Description or "")
+            iftype = int(a.IfType)
+            u = a.FirstUnicastAddress
+            while u:
+                ua = u.contents
+                try:
+                    length = max(16, int(ua.Address.iSockaddrLength or 16))
+                    raw = ctypes.string_at(ua.Address.lpSockaddr, min(16, length))
+                    if len(raw) >= 8 and int.from_bytes(raw[:2], "little") == 2:
+                        rows.append({
+                            "ip": ".".join(str(b) for b in raw[4:8]),
+                            "alias": alias, "desc": desc, "iftype": iftype,
+                            # ★ 2.54.30：oper / dad / prefix 用于过滤已断开或 Tentative 的
+                            #   地址（如断开的 Netease UU TAP 172.19.163.2），并算真实子网。
+                            "oper": int(a.OperStatus),
+                            "dad": int(ua.DadState),
+                            "prefix": int(ua.OnLinkPrefixLength or 0),
+                        })
+                except Exception:
+                    pass
+                u = ua.Next
+            p = a.Next
+        return rows
+    except Exception:
+        return None
+
+
+def _adapter_row_active(row: dict[str, Any]) -> bool:
+    """★ 2.54.30：只保留“网卡 Up 且地址非 Tentative/Duplicate”的 IPv4 地址。
+
+    用户现场有一块断开的 Netease UU TAP 虚拟网卡残留 172.19.163.2/24（Manual/Tentative），
+    旧代码把它当 LAN 地址展示并探测，误导诊断；这里统一过滤。测试里的假 row 可能没带
+    oper/dad 字段，缺省按可用处理。
+    """
+    oper = row.get("oper")
+    if oper is not None:
+        try:
+            if int(oper) != 1:
+                return False
+        except (TypeError, ValueError):
+            pass
+    dad = row.get("dad")
+    if dad in (1, 2):             # 1=Tentative, 2=Duplicate
+        return False
+    ip = str(row.get("ip") or "").strip()
+    if not ip or ip.startswith("169.254."):
+        return False
+    return True
+
+
 def local_ip_addresses() -> list[str]:
     """Best-effort list of this host's IPv4 addresses (for same-machine detection)."""
     addrs: set[str] = set()
+    native = _native_ipv4_adapters()
+    if native is not None:
+        for row in native:
+            if _adapter_row_active(row):
+                addrs.add(str(row.get("ip") or "").strip())
+        addrs.add("127.0.0.1")
+        return sorted(a for a in addrs if a)
     try:
         host = socket.gethostname()
         for info in socket.getaddrinfo(host, None, socket.AF_INET):
@@ -846,14 +1238,33 @@ def lan_report(refresh_types: bool = False) -> dict[str, Any]:
         #   lan_report，就会变成不停启动 PowerShell 的死循环。
         _kick_iface_probe()
     addrs.update(types.keys())
+    # ★ 2.54.30：真实前缀长度（如校园网 172.18.34.232/21 → 172.18.32.0/21、
+    #   广播 172.18.39.255）；不再一律 /24。原生枚举不可用/测试假地址时按 /24 兜底。
+    prefix_map: dict[str, int] = {}
+    down_ips: set[str] = set()
+    native = _native_ipv4_adapters()
+    if native:
+        for row in native:
+            ip = str(row.get("ip") or "").strip()
+            if _adapter_row_active(row):
+                try:
+                    prefix_map[ip] = int(row.get("prefix") or 24)
+                except (TypeError, ValueError):
+                    pass
+            elif ip:
+                # 断开的网卡/ Tentative 残留地址即使还在旧的 iface_types 缓存里也要剔除。
+                down_ips.add(ip)
     reports: list[dict[str, Any]] = []
     for addr in addrs:
-        if addr.startswith("127."):
+        if addr.startswith("127.") or addr.startswith("169.254.") or addr in down_ips:
             continue
         subnet = ""
         broadcast = ""
         try:
-            iface = ipaddress.ip_interface("%s/24" % addr)
+            prefix = prefix_map.get(addr, 24)
+            if not (1 <= prefix <= 32):
+                prefix = 24
+            iface = ipaddress.ip_interface("%s/%d" % (addr, prefix))
             subnet = str(iface.network)
             broadcast = str(iface.network.broadcast_address)
         except ValueError:
@@ -875,6 +1286,37 @@ def lan_report(refresh_types: bool = False) -> dict[str, Any]:
     # Interface with the primary address first (the `ipaddress` import is used
     # above; keep the ordering stable so the UI does not flicker).
     return {"interfaces": reports, "lan_only": True}
+
+
+def _local_subnet_broadcasts(fallback_ips: list[str] | None = None) -> list[str]:
+    """★ 2.54.30：各块 LAN 网卡的真实定向广播地址（按 OnLinkPrefixLength 计算）。
+
+    原生枚举不可用（非 Windows / 失败）时退回旧的 /24 推算。只对 is_lan_address 为真的
+    地址发（VPN 的 26.x 等公网样式地址不生成广播）。
+    """
+    import ipaddress
+
+    out: set[str] = set()
+    native = _native_ipv4_adapters()
+    if native:
+        for row in native:
+            if not _adapter_row_active(row):
+                continue
+            ip = str(row.get("ip") or "").strip()
+            if not ip or ip.startswith("127.") or not is_lan_address(ip):
+                continue
+            try:
+                prefix = int(row.get("prefix") or 24)
+                if not (1 <= prefix <= 30):
+                    prefix = 24
+                out.add(str(ipaddress.ip_interface("%s/%d" % (ip, prefix)).network.broadcast_address))
+            except (TypeError, ValueError):
+                continue
+        return sorted(out)
+    for ip in (fallback_ips or []):
+        if ip.count(".") == 3 and not ip.startswith("127.") and is_lan_address(ip):
+            out.add("%s.255" % ip.rsplit(".", 1)[0])
+    return sorted(out)
 
 
 # ★ 2.46.4：网卡类型缓存。Get-NetAdapter 要跑 PowerShell（几百毫秒），
@@ -927,6 +1369,22 @@ def iface_types(force: bool = False) -> dict[str, str]:
             return cached
     if platform.system().lower() != "windows":
         return {}
+    # ★ 2.54.28：优先原生 GetAdaptersAddresses（毫秒级、零子进程、不碰 WMI）。
+    native = _native_ipv4_adapters()
+    if native is not None:
+        types: dict[str, str] = {}
+        for row in native:
+            ip = str(row.get("ip") or "").strip()
+            if not ip or ip.startswith("127.") or not _adapter_row_active(row):
+                continue
+            iftype = int(row.get("iftype") or 0)
+            media = "802.11" if iftype == 71 else ("802.3" if iftype == 6 else "")
+            types[ip] = _classify_iface(
+                str(row.get("alias") or ""), str(row.get("desc") or ""), media, "")
+        with _IFACE_TYPES_LOCK:
+            _IFACE_TYPES_CACHE["at"] = now
+            _IFACE_TYPES_CACHE["types"] = dict(types)
+        return types
     import subprocess
 
     script = (
@@ -1037,6 +1495,16 @@ def build_beacon(
     quality: str = "",
     send_mode: int = 0,
     broadcast: bool = False,
+    theme: dict[str, Any] | None = None,
+    phone_version: str = "",
+    update_port: int = 0,
+    zone_state: int = 0,
+    zone_mic: bool = False,
+    zone_server: bool = False,
+    zone_master: str = "",
+    zone_on: bool = False,
+    zone_mode: str = "",
+    zone_vol: float = 1.0,
 ) -> bytes:
     payload = {
         "wl": 1,
@@ -1050,6 +1518,17 @@ def build_beacon(
         "name": name,
         "platform": "%s-%s" % (platform.system() or "?", platform.release() or "?"),
         "version": version,
+        # ★ 2026-12-19：电脑端内嵌的手机安装包版本；手机听到它比本机新就会自动拉 APK。
+        "phone_version": str(phone_version or ""),
+        "zone_on": 1 if zone_on else 0,
+        "zone_mode": str(zone_mode or "").strip().lower(),
+        "zone_state": max(0, min(2, int(zone_state or 0))),
+        "zone_mic": bool(zone_mic),
+        "zone_server": 1 if zone_server else 0,
+        "zone_master": str(zone_master or "").strip(),
+        "zone_vol": round(max(0.0, min(2.0, float(zone_vol or 0.0))), 3) if zone_vol is not None else 1.0,
+        # ★ 2026-12-19：手机端 APK 更新分发口（手机起 HTTP 服务时为端口号；电脑 = web_port）。
+        "update_port": int(update_port or 0),
         "audio_port": audio_port,
         # ★ 2.42.2：广播走独立端口。老版本没有这个键 → 0，新版本不会向它发广播。
         "broadcast_port": int(broadcast_port or 0),
@@ -1074,9 +1553,17 @@ def build_beacon(
         # ★ 扩展段能力位（2026-11-04）：1 = 我能安全解析音频包里多出来的 8 字节
         #   originId/hop。只有这里为 1 的对端才会收到带扩展段的包；老端永远收老包。
         "ext": 1,
+        # ★ 2.50：1 = 我能解**手机发来的 Opus**（电脑端 libopus 解码 + FEC/PLC）。
+        #   手机只有看到目标信标里这一位才改发 Opus（约 16 KB/s），
+        #   老电脑没有这个键 → 手机继续发 PCM16，行为与以前完全一致。
+        #   ★ 必须按"本机真的能解"来报：libopus 没加载成功时仍报 1，
+        #     手机会把声音压成 Opus 发过来，然后整条流被拒收 —— 症状是完全没声音。
+        "opus_rx": 1 if _opus_decode_ready() else 0,
         # ★ 2.42.3：三档性能预算（smooth / balanced / high）。两端不一致时按较低那档
         #   协商生效。老版本没有这个键 → 引擎按「均衡」处理（它确实就是均衡的听感）。
         "quality": str(quality or ""),
+        # ★ 2.52.18：电脑面板主题（手机连接后跟随电脑；老版本忽略这个键）。
+        **({"theme": theme} if isinstance(theme, dict) and theme else {}),
         # 我实际绑定的发现端口（端口被占时可能不是 17830），对端按它发包。
         "disc_port": int(discovery_port or 0),
         "scope": "lan",  # this protocol never leaves the local network
@@ -1106,11 +1593,33 @@ class BeaconService:
         broadcast_port: int = 0,
         quality: str = "",
         state_provider: Callable[[], tuple[int, bool]] | None = None,
+        theme_provider: Callable[[], dict[str, Any]] | None = None,
+        phone_version: str = "",
+        update_port: int = 0,
+        zone_state: int = 0,
+        zone_mic: bool = False,
+        zone_server: bool = False,
+        zone_master: str = "",
+        zone_on: bool = False,
+        zone_mode: str = "",
+        zone_vol: float = 1.0,
     ) -> None:
         self.registry = registry
+        self.phone_version = str(phone_version or "")
+        self.update_port = int(update_port or 0)
+        self.zone_on = bool(zone_on)
+        self.zone_mode = str(zone_mode or "").strip().lower()
+        self.zone_state = max(0, min(2, int(zone_state or 0)))
+        self.zone_mic = bool(zone_mic)
+        self.zone_server = bool(zone_server)
+        self.zone_master = str(zone_master or "").strip()
+        # ★ 2.54.3：本机「域音量」随信标公布，所有域内设备显示/应用同一个值。
+        self.zone_vol = round(max(0.0, min(2.0, float(zone_vol or 0.0))), 3)
         # ★ 2.46.26：每次发信标时现取 (send_mode, broadcast)。用户在面板上切
         #   「收听/广播」后两秒内对端就能看到，不用等重启。
         self.state_provider = state_provider
+        # ★ 2.52.18：电脑当前主题（点一下外观/主题色后，下一条信标里就带上）。
+        self.theme_provider = theme_provider
         self.node_id = node_id
         # ★ 身份层（2026-11-04）：信标里的稳定主键与每次安装标识。
         self.device_id = device_id or node_id
@@ -1234,6 +1743,10 @@ class BeaconService:
             send_mode, broadcast = self.state_provider() if self.state_provider is not None else (0, False)
         except Exception:
             send_mode, broadcast = 0, False
+        try:
+            theme = self.theme_provider() if self.theme_provider is not None else {}
+        except Exception:
+            theme = {}
         return build_beacon(
             self.node_id,
             self.name,
@@ -1252,6 +1765,16 @@ class BeaconService:
             self.quality,
             send_mode,
             broadcast,
+            theme,
+            self.phone_version,
+            self.update_port,
+            self.zone_state,
+            self.zone_mic,
+            self.zone_server,
+            self.zone_master,
+            self.zone_on,
+            self.zone_mode,
+            self.zone_vol,
         )
 
     def send_control(self, body: dict[str, Any], host: str, port: int) -> bool:
@@ -1355,17 +1878,15 @@ class BeaconService:
             ports = [self.port]
             if self.port != PORT_DISCOVERY:
                 ports.append(PORT_DISCOVERY)
+            # ★ 2.54.30：按各网卡真实前缀长度算定向广播地址（如 /21 → 172.18.39.255），
+            #   不再假设 /24；VPN 的 26.x 等非 LAN 地址仍不发（is_lan_address 过滤）。
+            bcasts = _local_subnet_broadcasts(self._local_ips)
             targets = []
             for port in ports:
                 targets.append((self.group, port))
                 targets.append(("255.255.255.255", port))
-                # Also hit each /24 broadcast range we know about, plus manual peers.
-                # Only for real LAN addresses: a VPN adapter's "broadcast" (Radmin hands
-                # out 26.x.x.x with a /8 mask) is not a /24 and the beacon would be sent
-                # to a made-up address instead of the tunnel's actual broadcast.
-                for ip in self._local_ips:
-                    if ip.count(".") == 3 and not ip.startswith("127.") and is_lan_address(ip):
-                        targets.append(("%s.255" % ip.rsplit(".", 1)[0], port))
+                for bcast in bcasts:
+                    targets.append((bcast, port))
             for host_port in self._manual_targets:
                 host, _, port = host_port.partition(":")
                 targets.append((host, int(port or self.port)))
@@ -1452,7 +1973,15 @@ class BeaconService:
                 continue
             self.beacons_received += 1
             local = addr[0] in self._local_ips
-            self.registry.update(payload, addr[0], local=local)
+            # ★ 2026-12-18（深度找 bug）：发现端口是局域网未鉴权的 UDP。一条字段
+            #   形状不对的信标（例如 audio_port:"abc"、sources:5）会让 registry.update
+            #   抛 ValueError/TypeError；这里原来没有任何保护 —— 异常直接杀死
+            #   `_listen_loop` 线程，之后整台电脑再也收不到任何设备信标，直到重启。
+            #   registry.update 内部已做类型容错，这里再兜一层，保证监听线程永远活着。
+            try:
+                self.registry.update(payload, addr[0], local=local)
+            except Exception:
+                continue
 
     # -- mDNS compatibility -------------------------------------------------
     def dns_sd_records(self) -> dict[str, Any]:

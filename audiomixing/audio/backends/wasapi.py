@@ -335,6 +335,10 @@ def _endpoint_devices(data_flow: int, kind: str) -> list[AudioDevice]:
                     dev_id = dev.get_id()
                     name = wc.device_friendly_name(dev) or dev_id
                     info = _mix_format_of(dev)
+                    # ★ 2.54.1：播放端点带 EndpointFormFactor（3=耳机 5=耳麦 1=扬声器…），
+                    #   供「域」判断默认输出是不是耳机（激活=戴耳机才自动播放，否则静音等用户点出声）。
+                    form_factor = (_registry_endpoint_form_factor(dev_id)
+                                   if (data_flow == eRender and kind == KIND_SINK) else -1)
                     detail = "loopback" if kind == KIND_SOURCE and data_flow == eRender else (
                         "capture" if kind == KIND_SOURCE else "render"
                     )
@@ -352,6 +356,7 @@ def _endpoint_devices(data_flow: int, kind: str) -> list[AudioDevice]:
                                 "data_flow": "render" if data_flow == eRender else "capture",
                                 "sample_format": info.get("sample_format", ""),
                                 "bits": info.get("bits", 0),
+                                "form_factor": form_factor,
                             },
                         )
                     )
@@ -375,6 +380,29 @@ def _endpoint_devices(data_flow: int, kind: str) -> list[AudioDevice]:
     finally:
         enum.release()
     return out
+
+
+def _registry_endpoint_form_factor(dev_id: str) -> int:
+    """★ 2.54.1：从注册表读播放端点的 EndpointFormFactor（3=Headphones，5=Headset，1=Speakers）。"""
+    if sys.platform != "win32":
+        return -1
+    try:
+        import re
+        import winreg
+    except ImportError:
+        return -1
+    guids = re.findall(r"\{[0-9a-fA-F\-]+\}", str(dev_id or ""))
+    if not guids:
+        return -1
+    base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+            with winreg.OpenKey(root, guids[-1]) as dev:
+                with winreg.OpenKey(dev, "Properties") as props:
+                    val, _ = winreg.QueryValueEx(props, "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0")
+                    return int(val)
+    except (OSError, ValueError):
+        return -1
 
 
 def _registry_a2dp_capture_endpoints() -> list[tuple[str, str]]:
@@ -772,6 +800,8 @@ class WasapiSource:
         self.name = ""
 
     def start(self) -> None:
+        # ★ 2.54.26：stop() 后再次 start 时清掉停止标记，否则 read() 一进来就返回空块。
+        self._stop.clear()
         _ensure_com()
         self._dev = _find_endpoint(self.device_name, self._data_flow, KIND_SOURCE)
         endpoint_name = wc.device_friendly_name(self._dev)
@@ -914,6 +944,8 @@ class WasapiSink:
         self.target_ms = float(spec.get("target_ms", 40.0))
 
     def start(self) -> None:
+        # ★ 2.54.26：同 WasapiSource.start：允许 stop 后的同一对象重新启动。
+        self._stop.clear()
         _ensure_com()
         self._dev = _find_endpoint(self.device_name, eRender, KIND_SINK)
         endpoint_name = wc.device_friendly_name(self._dev)
@@ -1002,7 +1034,10 @@ class WasapiSink:
             chunk = samples[written * CHANNELS : (written + take) * CHANNELS]
             dev_ch = self._info.get("channels", CHANNELS)
             if dev_ch != CHANNELS:
-                chunk = channel_map(chunk, CHANNELS, dev_ch)
+                # ★ 2.52.9：按端点的 dwChannelMask 找前左/前右真实下标，
+                #   其余声道补 0（5.1 / 7.1 / 空间音频 / LE Audio 都走这里）。
+                chunk = channel_map(chunk, CHANNELS, dev_ch,
+                                    dst_mask=int(self._info.get("channel_mask") or 0))
             try:
                 dst = self._render.get_buffer(take)
                 payload = _encode_device_bytes(chunk, self._info)
@@ -1178,7 +1213,8 @@ class WasapiBackend(BackendBase):
         #   根因就在这里 —— 以前不管 spec 写什么，一律返回 WasapiSource（桌面回环），
         #   `kind: "app"` 被完全忽略，ProcessLoopbackSource 从来没被接上。
         #   现在按 App 采音真的走进程回环；打不开会抛错，由 MultiOut 回落并写明原因。
-        if str(spec.get("kind") or "") == "app":
+        kind = str(spec.get("kind") or "")
+        if kind == "app" or kind == "zone-exclude" or spec.get("exclude_self"):
             from .process_loopback import ProcessLoopbackSource
 
             return ProcessLoopbackSource(spec)

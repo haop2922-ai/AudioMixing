@@ -8,7 +8,7 @@
 于是源码包里的 `start.bat` 第三级回退（没有 exe 时 `python audiomixing_launcher.py`）
 必然失败。这里把"根文件清单"写死，并用一条自检保证启动器和 start.bat 都在包里。
 
-结构与排除清单见 `docs/源码包说明.md`。
+结构与排除清单见 `docs/开发与设计.md`。
 """
 
 from __future__ import annotations

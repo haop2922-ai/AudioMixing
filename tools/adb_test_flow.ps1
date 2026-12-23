@@ -260,7 +260,7 @@ switch ($Action) {
         Do-Dump
         Write-Step '完成'
         Write-Host "产物目录：$OutDir"
-        Write-Host '下一步：在手机上点测试源的「开始播放」，再按 docs\测试App清单.md 的判据记录 vol 序列与峰值。'
+        Write-Host '下一步：在手机上点测试源的「开始播放」，再按 docs\使用说明.md 的「测试 App 清单」判据记录 vol 序列与峰值。'
     }
 }
 

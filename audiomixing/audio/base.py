@@ -190,17 +190,19 @@ def list_all_devices() -> list[AudioDevice]:
     return out
 
 
-def find_device(selector: str) -> AudioDevice | None:
+def find_device(selector: str, devices: list[AudioDevice] | None = None) -> AudioDevice | None:
     """Resolve a device by exact id, name, or case-insensitive substring.
 
     `selector` may be prefixed with a backend name, e.g. ``wasapi:耳机``.
+    ★ 2.52.17：`devices` 可传入调用方手里的设备快照，避免每次解析都重新枚举
+    （Windows 上 `list_all_devices()` 一次约 25ms，面板每 800ms 就会问一次）。
     """
     backend_filter = None
     if ":" in selector:
         head, tail = selector.split(":", 1)
         if head in backends():
             backend_filter, selector = head, tail
-    devs = list_all_devices()
+    devs = list(devices) if devices is not None else list_all_devices()
     if backend_filter:
         devs = [d for d in devs if d.backend == backend_filter]
     low = selector.lower()

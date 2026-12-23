@@ -17,9 +17,15 @@
 抖动缓冲的「起点」就是稳态延迟量级）::
 
     档位    重采样 CPU     抖动缓冲起点   缓冲区间
-    流畅    ≈ 8%          40 ms         20–90 ms
-    均衡    ≈ 18%         40 ms         20–150 ms
-    高音质  ≈ 28%         55 ms         25–200 ms
+    流畅    ≈ 8%          40 ms         40–150 ms
+    均衡    ≈ 18%         50 ms         40–250 ms
+    高音质  ≈ 28%         65 ms         50–300 ms
+
+★ 2.49（参考 SonoBus 的 Auto 抖动缓冲）：上限不是稳态延迟，而是"链路真的卡时最多能
+加深到多少"。Wi-Fi 的空口竞争、DTIM 攒包、蓝牙共存都会让包晚到 100ms 以上，
+旧上限（90/150/200）会被顶满仍然卡；干净链路上目标仍从档位起点起步，延迟不变。
+★ 2.54.16：下限从 20/25ms 提到 40/50ms —— 20ms 一包的流半包余量只有 20ms，
+目标收到底后包间隙里几毫秒抖动就会欠载（极小失音），重采样还会为追深度持续变调。
 
 Opus 码率/复杂度只在 codec=opus 时生效；PCM16 是无损的，码率由采样格式决定，
 所以三档在 PCM 下主要差在帧长（包数）、抖动缓冲与重采样质量。
@@ -44,21 +50,21 @@ PRESETS: dict[str, dict[str, Any]] = {
         "hint": "老机器/低配机器选这个：CPU 占用最低，偶尔网络抖动时宁可音质一般也不卡。",
         "frames_per_packet": 960,      # 20ms @48k，包数减半
         "jitter_start_ms": 40.0,
-        "jitter_min_ms": 20.0,
-        "jitter_max_ms": 90.0,
+        "jitter_min_ms": 40.0,
+        "jitter_max_ms": 150.0,
         "opus_bitrate": 64000,
         "opus_complexity": 2,
         "resample_zero_crossings": 8,  # 重采样抽头更少 = CPU 更低
     },
-    # 默认：10ms 一包，40/20/150 —— 缓冲是上限不是门槛，先开播再按丢包涨。
+    # 默认：10ms 一包，50/40/250 —— 下限保证一个 20ms 包周期的余量，避免包间隙欠载。
     "balanced": {
         "label": "均衡",
         "rank": 1,
         "hint": "默认档，大多数机器用这个：10ms 一包，低延迟优先。",
         "frames_per_packet": 480,
-        "jitter_start_ms": 40.0,
-        "jitter_min_ms": 20.0,
-        "jitter_max_ms": 150.0,
+        "jitter_start_ms": 50.0,
+        "jitter_min_ms": 40.0,
+        "jitter_max_ms": 250.0,
         "opus_bitrate": 128000,
         "opus_complexity": 6,
         "resample_zero_crossings": 16,
@@ -69,9 +75,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "rank": 2,
         "hint": "机器够好选这个：主动吃性能换音质，CPU 占用会上去。",
         "frames_per_packet": 480,
-        "jitter_start_ms": 55.0,
-        "jitter_min_ms": 25.0,
-        "jitter_max_ms": 200.0,
+        "jitter_start_ms": 65.0,
+        "jitter_min_ms": 50.0,
+        "jitter_max_ms": 300.0,
         "opus_bitrate": 192000,
         "opus_complexity": 10,
         "resample_zero_crossings": 24,

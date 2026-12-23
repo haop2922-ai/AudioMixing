@@ -287,7 +287,11 @@ def main() -> int:
             while time.time() < deadline:
                 node_b._handle_peer_requests()
                 got = node_b._peer_send_mode_for("selftest-node-a")
-                if got is not None and bool(got[1]) == bool(broadcast):
+                # ★ 2.52.47：旧状态可能已经是 (0, False)（没在送），只看 broadcast=False
+                #   会立刻误判为“已采纳点对点声明”，后面的 _peer_sends_point_to_point 偶发失败。
+                #   点对点声明必须等到 mode>=1 才算数。
+                if (got is not None and bool(got[1]) == bool(broadcast)
+                        and (bool(broadcast) or int(got[0]) >= 1)):
                     return True
                 time.sleep(0.05)
             return False

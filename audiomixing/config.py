@@ -9,13 +9,14 @@ import socket
 import sys
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from .net.discovery import default_node_id
 from .proto import LEGACY_PORT_DISCOVERY, PORT_BROADCAST, PORT_DISCOVERY
 from . import quality
+from . import automation
 
 CONFIG_VERSION = 1
 # ★ 2026-11-29（审计第 4 轮）：save() 会被引擎线程、HTTP 线程、托盘同时调用，
@@ -203,11 +204,25 @@ class Config:
     #   auto = 有网线 / USB 网络共享时优先走有线；wired/wireless 可强制。
     #   只影响"选哪块网卡的地址/往哪个对端 IP 发"，不改变任何音频参数。
     link_preference: str = "auto"
+    # ★ 2.52.18：电脑面板当前主题（由控制台页面同步上来，随信标发给手机端跟随）。
+    #   {appearance: light/dark, base: green/blue/purple/orange, custom: bool,
+    #    c1: "#rrggbb", c2: "#rrggbb", gradient: bool}；空 = 还没同步过。
+    theme: dict[str, Any] = field(default_factory=dict)
+    # ★ 2026-12-19 用户：自动化（启动/快捷键1-3 → 蓝牙连接 / 点对点送给它 / 点对点收听它的）。
+    #   每条：{id, name, enabled, trigger, action, target}；字段归一在 automation.py。
+    automations: list[dict[str, Any]] = field(default_factory=list)
     # ★ 2.46.5：「插上 USB 自动触发」——像 spacedesk 的 USB 模式一样，插线就自动启动
     #   手机端并尝试打开 USB 网络共享。需要手机开启 USB 调试 + 电脑有 adb.exe；
     #   没有 adb、或那台设备没装我们的手机端时，它什么都不做（只记一条状态）。
     #   默认开：用户要的是"连上直接触发"，不该再让他在设置里找一次开关。
     usb_auto: bool = True
+    # ★ 2026-12-19 用户反馈：v2.52.15 放行防火墙后「整台电脑上网质量变差、三角洲网络异常、
+    #   原神连不上服务器」。排查到 usb_auto 默认会自动执行 adb rndis / tethering 打开手机的
+    #   「USB 网络共享」——那会在电脑上新增一块 RNDIS 网卡并可能抢走默认路由，整机上网改走
+    #   手机流量，游戏就会掉线/连不上服务器。现在拆成两个开关：
+    #     usb_auto  = 插上 USB 自动启动手机 App（默认开，安全）
+    #     usb_tether = 是否允许同时自动开启 USB 网络共享（默认关，会改变整机上网路由，需用户显式勾选）
+    usb_tether: bool = False
     # ① 自动收听（与手机端同名同义）：
     #   smart_link —— ★ 2026-10-18 用户第 6 条：全局总开关换成**每台设备一个「智连」**。
     #     名单里有的那台设备，"它送声音过来"时才自动开始收听它（= 接受它的「送」）；
@@ -218,13 +233,28 @@ class Config:
     smart_link: list[str] = field(default_factory=list)
     # 本机多设备输出：勾选的输出设备（每项含 device/gain/delay_ms）
     multi_out_devices: list[dict[str, Any]] = field(default_factory=list)
-    # ★ Q2 改（2026-11-16 用户）：默认设备改为「直出」，锁默认设备降级为可选，
-    #   所以这里默认空字符串 = 不锁；用户主动选了目标才去改系统默认。
-    multi_lock_device: str = ""
-    # 锁之前用户原本的默认播放设备（{id, name}），用于关闭/退出时还原。
-    multi_lock_original: dict[str, Any] = field(default_factory=dict)
-    # 是否处于「已被我们锁住」的状态；异常退出后靠它提示还原入口。
-    multi_lock_active: bool = False
+    # ★ 2.54：「域」模式（原私域）。每次启动默认关闭 = 完全隐身（不能被加入任何域、不被标记）。
+    #   zone_on       = 域总开关；打开即进公域（所有打开域的设备自动声音互通）；
+    #   zone_mode     = "public" 公域 / "private" 私域（服务端协商专用端口）；
+    #   zone_port     = 私域专用 UDP 端口（会话态，服务端随机选或用户手动指定）；
+    #   zone_port_pref= 用户指定的私域端口（0=每次随机，持久化）；
+    #   zone_state    = 0 未参与 / 1 激活（耳机全双工）/ 2 出声（扬声器外放）；
+    #   zone_server   = 本机承担私域服务端角色；zone_master = 本机所属私域服务端 node_id；
+    #   zone_whitelist/zone_trusted = 私域双向白名单（持久化）。
+    zone_on: bool = False
+    zone_mode: str = ""
+    zone_port: int = 0
+    zone_port_pref: int = 0
+    zone_state: int = 0
+    zone_mic: bool = False
+    zone_server: bool = False
+    zone_master: str = ""
+    zone_whitelist: list[str] = field(default_factory=list)
+    zone_trusted: list[str] = field(default_factory=list)
+    # ★ 2.54.1：域卡片音量 —— zone_volumes = {对端 node_id: 我听它的音量 0~2}（本地混音增益）；
+    #   zone_local_gain = 本机播放域声音的音量 0~2（默认 1.0）。两者持久化、独立于系统音量。
+    zone_volumes: dict[str, float] = field(default_factory=dict)
+    zone_local_gain: float = 1.0
     # Play the channel's sources on *this* machine's output as well. This is what makes
     # "phone over Bluetooth -> this PC -> my headphones" work without any second node.
     local: bool = False
@@ -298,22 +328,44 @@ class Config:
                 cfg.save(p)
             return cfg
         cfg = cls()
+        # ★ 2026-12-19：多耳机「锁定默认播放 / 还原默认播放」整套已删除。
+        #   老配置若还停在「锁住且未还原」状态，记一笔让引擎启动时把系统默认放回原设备；
+        #   配置文件里不再保留 multi_lock_* 字段（旧键会被下面的 known_fields 忽略）。
+        legacy_lock = raw.get("multi_lock_original")
+        if (bool(raw.get("multi_lock_active")) and isinstance(legacy_lock, dict)
+                and str(legacy_lock.get("id") or "").strip()):
+            try:
+                cfg._legacy_restore_default = {
+                    "id": str(legacy_lock.get("id") or ""),
+                    "name": str(legacy_lock.get("name") or ""),
+                }
+            except Exception:
+                pass
+        # ★ 2026-12-18（深度找 bug）：只认真正声明过的配置字段。原来用
+        #   `hasattr(cfg, key)` —— 配置文件里出现 `"save": "x"` 这种键名时会把
+        #   实例方法 save 覆盖成字符串，接下来任何 cfg.save()（含本函数后面的
+        #   身份/默认名迁移）都抛 TypeError: 'str' object is not callable，
+        #   程序直接启动即崩。
+        known_fields = {f.name for f in fields(cfg)}
         for key, value in raw.items():
-            if hasattr(cfg, key):
+            if key in known_fields:
                 setattr(cfg, key, value)
         # ★ 2026-11-29（审计第 4 轮）：容器类型兜底。手工编辑/别的工具写坏时，
         #   `"routes": null` 会让 load() 自己 `for rule in cfg.routes` 抛 TypeError，
         #   同样是启动即崩。这里只修"形状"，不猜语义：非列表→空列表，
         #   列表里非 dict/非字符串的项丢掉。
         for key in ("routes", "manual_peers", "identity_merges",
-                    "relation_merges", "multi_out_devices"):
+                    "relation_merges", "multi_out_devices", "automations"):
             value = getattr(cfg, key, None)
             if not isinstance(value, list):
                 setattr(cfg, key, [])
             else:
                 setattr(cfg, key, [x for x in value if isinstance(x, dict)])
+        # 自动化规则逐条收敛（坏触发/坏路径/空目标丢掉，老配置没有这个键就是空表）。
+        cfg.automations = automation.normalize_rules(getattr(cfg, "automations", []))
         for key in ("alias_ids", "channel_sources", "smart_link", "bt_always",
-                    "broadcast_excluded", "channel_muted"):
+                    "broadcast_excluded", "channel_muted",
+                    "zone_whitelist", "zone_trusted"):
             value = getattr(cfg, key, None)
             if not isinstance(value, list):
                 setattr(cfg, key, [])
@@ -326,8 +378,52 @@ class Config:
         cfg.listen = bool(getattr(cfg, "listen", False))
         if cfg.broadcast and cfg.listen:
             cfg.listen = False
-        if not isinstance(getattr(cfg, "multi_lock_original", None), dict):
-            cfg.multi_lock_original = {}
+        try:
+            cfg.zone_state = max(0, min(2, int(getattr(cfg, "zone_state", 0) or 0)))
+        except (TypeError, ValueError):
+            cfg.zone_state = 0
+        cfg.zone_mic = bool(getattr(cfg, "zone_mic", False))
+        # ★ 2.54：域/私域是会话态功能，每次启动默认关闭（用户原话「私域的默认关闭是指，
+        #   无法被加入任何域的那种，就像是这个模式从来不存在」）。域开关、模式、端口、
+        #   服务端/成员关系、角色一律不跨进程恢复；只保留双向白名单与用户指定的私域端口偏好。
+        cfg.zone_on = False
+        cfg.zone_mode = ""
+        cfg.zone_port = 0
+        cfg.zone_server = False
+        cfg.zone_master = ""
+        cfg.zone_state = 0
+        cfg.zone_mic = False
+        try:
+            pref = int(getattr(cfg, "zone_port_pref", 0) or 0)
+        except (TypeError, ValueError):
+            pref = 0
+        cfg.zone_port_pref = pref if 1024 <= pref <= 65534 else 0
+        # ★ 2.54.1：域卡片音量（对端增益映射 + 本机播放增益）持久化并做边界清洗。
+        try:
+            raw_vols = getattr(cfg, "zone_volumes", None)
+            clean_vols: dict[str, float] = {}
+            if isinstance(raw_vols, dict):
+                for k, v in raw_vols.items():
+                    ks = str(k or "").strip()
+                    if not ks:
+                        continue
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0.0 <= fv <= 2.0 and abs(fv - 1.0) > 0.005:
+                        clean_vols[ks] = round(fv, 3)
+            cfg.zone_volumes = clean_vols
+        except Exception:
+            cfg.zone_volumes = {}
+        try:
+            raw_lg = getattr(cfg, "zone_local_gain", 1.0)
+            lg = 1.0 if raw_lg is None else float(raw_lg)
+        except (TypeError, ValueError):
+            lg = 1.0
+        cfg.zone_local_gain = max(0.0, min(2.0, lg))
+        if not isinstance(getattr(cfg, "theme", None), dict):
+            cfg.theme = {}
         # 端口必须是整数：字符串/None/布尔会让 socket.bind 抛 TypeError，
         # 空字符串 int() 也会抛；非法值回落到默认。
         for key, default in (("discovery_port", cls.discovery_port),
@@ -348,6 +444,9 @@ class Config:
         # ★ 2.46.17：手机麦克风缓冲的旧默认 150ms 没有面板入口，属于内部默认而不是
         #   用户选择。新默认 50ms；老配置里恰好是 150 的按旧默认迁移，否则升级后
         #   手机→电脑仍然白送 150ms 延迟。
+        #   ★ 2.48.1：保持 50ms 起步 —— netmic 自带自适应垫层（_adapt_cushion），
+        #   Wi-Fi 抖动会被实测 gap 抬到 100ms+；直接把初始值抬到 90 反而破坏
+        #   "干净链路保持低延迟"的设计（门禁测试就是这么钉的）。
         if int(getattr(cfg, "netmic_jitter_ms", 50) or 50) == 150:
             cfg.netmic_jitter_ms = 50
             if create:
@@ -502,6 +601,9 @@ class Config:
         if not isinstance(getattr(cfg, "usb_auto", None), bool):
             raw_usb = getattr(cfg, "usb_auto", False)
             cfg.usb_auto = str(raw_usb).strip().lower() in ("1", "true", "yes", "on")
+        if not isinstance(getattr(cfg, "usb_tether", None), bool):
+            raw_tether = getattr(cfg, "usb_tether", False)
+            cfg.usb_tether = str(raw_tether).strip().lower() in ("1", "true", "yes", "on")
             if create:
                 cfg.save(p)
         return cfg
@@ -557,8 +659,13 @@ class Config:
             "listen_quality": self.listen_quality if self.listen_quality in ("saver", "balanced", "quality") else "balanced",
             # ★ 2.46.4：点对点链路偏好（自动 / 有线 / Wi-Fi）。
             "link_preference": self.link_preference if self.link_preference in ("auto", "wired", "wireless") else "auto",
+            # ★ 2.52.18：面板当前主题（手机连接后跟随电脑）。
+            "theme": dict(self.theme or {}),
+            # ★ 2026-12-19：自动化规则（启动 / 快捷键1-3 × 蓝牙 / 点对点）。
+            "automations": automation.normalize_rules(getattr(self, "automations", None) or []),
             # ★ 2.46.5：插上 USB 自动触发（需要 USB 调试 + adb）。
             "usb_auto": bool(self.usb_auto),
+            "usb_tether": bool(getattr(self, "usb_tether", False)),
             "autostart": self.autostart,
             "launch_at_login": self.launch_at_login,
             "autostart_method": self.autostart_method,
@@ -581,9 +688,18 @@ class Config:
             "netmic_jitter_ms": self.netmic_jitter_ms,
             # ★ Q2：多耳机的设备清单之前漏存了（set_multi_out 改完重启就丢），一起补上。
             "multi_out_devices": self.multi_out_devices,
-            "multi_lock_device": self.multi_lock_device,
-            "multi_lock_original": self.multi_lock_original,
-                "multi_lock_active": self.multi_lock_active,
+            "zone_on": bool(getattr(self, "zone_on", False)),
+            "zone_mode": str(getattr(self, "zone_mode", "") or ""),
+            "zone_port": int(getattr(self, "zone_port", 0) or 0),
+            "zone_port_pref": int(getattr(self, "zone_port_pref", 0) or 0),
+            "zone_state": self.zone_state,
+            "zone_mic": self.zone_mic,
+            "zone_server": bool(getattr(self, "zone_server", False)),
+            "zone_master": str(getattr(self, "zone_master", "") or ""),
+            "zone_whitelist": list(getattr(self, "zone_whitelist", []) or []),
+            "zone_trusted": list(getattr(self, "zone_trusted", []) or []),
+            "zone_volumes": dict(getattr(self, "zone_volumes", {}) or {}),
+            "zone_local_gain": float(getattr(self, "zone_local_gain", 1.0) or 0.0),
             }
             # 端口待重启表也必须在同一把锁内应用。
             pending_ports = getattr(self, "_pending_ports", None)
@@ -637,8 +753,13 @@ class Config:
             "listen_quality": self.listen_quality if self.listen_quality in ("saver", "balanced", "quality") else "balanced",
             # ★ 2.46.4：点对点链路偏好（自动 / 有线 / Wi-Fi）。
             "link_preference": self.link_preference if self.link_preference in ("auto", "wired", "wireless") else "auto",
+            # ★ 2.52.18：面板当前主题（手机连接后跟随电脑）。
+            "theme": dict(self.theme or {}),
+            # ★ 2026-12-19：自动化规则（启动 / 快捷键1-3 × 蓝牙 / 点对点）。
+            "automations": automation.normalize_rules(getattr(self, "automations", None) or []),
             # ★ 2.46.5：插上 USB 自动触发（需要 USB 调试 + adb）。
             "usb_auto": bool(self.usb_auto),
+            "usb_tether": bool(getattr(self, "usb_tether", False)),
             "autostart": self.autostart,
             "launch_at_login": self.launch_at_login,
             "autostart_method": self.autostart_method,
@@ -661,8 +782,17 @@ class Config:
             "smart_link": self.smart_link,
             "broadcast_excluded": self.broadcast_excluded,
             "multi_out_devices": self.multi_out_devices,
-            "multi_lock_device": self.multi_lock_device,
-            "multi_lock_original": self.multi_lock_original,
-            "multi_lock_active": self.multi_lock_active,
+            "zone_on": bool(getattr(self, "zone_on", False)),
+            "zone_mode": str(getattr(self, "zone_mode", "") or ""),
+            "zone_port": int(getattr(self, "zone_port", 0) or 0),
+            "zone_port_pref": int(getattr(self, "zone_port_pref", 0) or 0),
+            "zone_state": self.zone_state,
+            "zone_mic": self.zone_mic,
+            "zone_server": bool(getattr(self, "zone_server", False)),
+            "zone_master": str(getattr(self, "zone_master", "") or ""),
+            "zone_whitelist": list(getattr(self, "zone_whitelist", []) or []),
+            "zone_trusted": list(getattr(self, "zone_trusted", []) or []),
+            "zone_volumes": dict(getattr(self, "zone_volumes", {}) or {}),
+            "zone_local_gain": float(getattr(self, "zone_local_gain", 1.0) or 0.0),
             "path": str(config_path()),
         }

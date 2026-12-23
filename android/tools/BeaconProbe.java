@@ -66,8 +66,10 @@ public final class BeaconProbe {
         //   现在它读 BuildConfig.VERSION_NAME（本测试的桩把它定成 "2.12"，对齐 build.gradle）。
         check("★ 信标里的 version 报的是 App 版本，不再是写死的 1.0.0",
                 beacon.contains("\"version\":\"2.12\"") && !beacon.contains("\"version\":\"1.0.0\""));
+        // ★ 2026-12-16：信标字段变多后 320 字预览窗口装不下 sources/sinks，
+        //   断言必须对着完整 JSON（与上面 device_id 的口径一致），不能对预览字符串。
         check("信标里有 sources / sinks（电脑端据此判断对端能力）",
-                beacon.contains("\"sources\":[") && beacon.contains("\"sinks\":["));
+                full.contains("\"sources\":[") && full.contains("\"sinks\":["));
         check("信标里有 ctl=1（对端据此把控制消息发到这一层）", hasNum(full, "ctl", 1));
         check("信标里有 disc_port=17830（对端按它发控制消息）",
                 hasNum(full, "disc_port", 17830));

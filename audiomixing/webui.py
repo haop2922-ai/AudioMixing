@@ -25,6 +25,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -33,6 +34,9 @@ from urllib.parse import parse_qs, quote, urlparse
 from .net import discovery as disc
 from .net import rtpaudio
 from . import bluetooth
+from . import automation
+from . import proto
+from . import updater
 # 解 PowerShell 输出的编码（中文 Windows 上是 GBK）——见 netcheck.decode_powershell 的说明。
 from .netcheck import decode_powershell as _decode_powershell
 
@@ -591,6 +595,12 @@ def _read_lnk_targets() -> dict[str, str]:
     directory = _startup_dir()
     if not directory.is_dir():
         return {}
+    # ★ 2.54.29：启动文件夹里没有 .lnk 时不必起 PowerShell（新用户默认就是空的）。
+    try:
+        if not any(p.is_file() and p.suffix.lower() == ".lnk" for p in directory.iterdir()):
+            return {}
+    except OSError:
+        return {}
     quoted = str(directory).replace("'", "''")
     script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8\n"
               "$w = New-Object -ComObject WScript.Shell\n"
@@ -1022,6 +1032,7 @@ class RawAudioServer(threading.Thread):
 
         name = "手机"
         registered = False
+        stream = None
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             # No read timeout: a phone that is simply not playing anything goes quiet for
@@ -1068,6 +1079,13 @@ class RawAudioServer(threading.Thread):
             if registered:
                 self.clients = max(0, self.clients - 1)
             self._note("手机 %s 的长连接已断开" % name)
+            # ★ 2.54.27：socket.makefile() 持有独立的文件引用；只 close(conn) 时底层 fd
+            #   要等 GC 才真正释放（反复重连的场景下连接/描述符会滞留）。必须先关流。
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
             try:
                 conn.close()
             except OSError:
@@ -1108,8 +1126,960 @@ def open_local_file(path) -> str:
     return ""
 
 
+_THEME_BASES = ("green", "blue", "purple", "orange")
+
+
+def normalize_theme(raw: Any) -> dict[str, Any]:
+    """把主题对象收敛成固定结构（面板 → 服务端 → 信标 → 手机端同一口径）。
+
+    字段：appearance(light/dark) / base(预设底色) / custom / c1 / c2 / gradient。
+    不合法/缺失的值回落到安全默认；自定义必须带合法主色，否则退回预设色。
+    """
+    if not isinstance(raw, dict):
+        raw = {}
+    appearance = str(raw.get("appearance") or raw.get("mode") or "").strip().lower()
+    if appearance not in ("light", "dark"):
+        appearance = "dark"
+    base = str(raw.get("base") or raw.get("accent") or "").strip().lower()
+    if base not in _THEME_BASES:
+        base = "blue"
+
+    def _hex(value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if len(text) == 7 and text.startswith("#"):
+            try:
+                int(text[1:], 16)
+                return text
+            except ValueError:
+                return ""
+        return ""
+
+    c1 = _hex(raw.get("c1") or raw.get("color1"))
+    c2 = _hex(raw.get("c2") or raw.get("color2"))
+    custom = bool(raw.get("custom")) and bool(c1)
+    if not custom:
+        c1 = c2 = ""
+    gradient = bool(raw.get("gradient", True))
+    if custom:
+        c2 = c2 or c1
+        if not gradient:
+            c2 = c1
+    else:
+        gradient = True
+    # ★ 2026-12-19 用户：「主题色要支持流动灯效（可关闭），速度颜色可调节那种」。
+    flow_raw = raw.get("flow", True)
+    if isinstance(flow_raw, str):
+        flow = flow_raw.strip().lower() not in ("0", "false", "off", "no", "")
+    else:
+        flow = bool(flow_raw)
+    try:
+        flow_speed = int(round(float(raw.get("flow_speed", raw.get("flowSpeed", 8)))))
+    except (TypeError, ValueError):
+        flow_speed = 8
+    flow_speed = max(2, min(20, flow_speed))
+    flow_c1 = _hex(raw.get("flow_c1") or raw.get("flowC1"))
+    flow_c2 = _hex(raw.get("flow_c2") or raw.get("flowC2"))
+    flow_c1, flow_c2 = disc.sanitize_flow_colors(appearance, base, custom, c1, c2,
+                                                 flow_c1, flow_c2)
+    return {"appearance": appearance, "base": base, "custom": custom,
+            "c1": c1, "c2": c2, "gradient": gradient,
+            "flow": flow, "flow_speed": flow_speed,
+            "flow_c1": flow_c1, "flow_c2": flow_c2}
+
+
+# ★ 2026-12-19 用户：「我要报官」自动复制群号并弹窗提示。
+REPORT_QQ = "1012968310"
+REPORT_MESSAGE = "QQ群号：1012968310，你的下载里有诊断包发群主。"
+
+
+def _set_clipboard_text(text: str) -> bool:
+    """把一段文本写进 Windows 剪贴板（「我要报官」自动复制 QQ 群号用）。
+
+    不走 PowerShell（启动慢、还要转义）；直接用 Win32 剪贴板 API。失败返回 False，
+    页面再退回 navigator.clipboard。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.CloseClipboard.restype = wintypes.BOOL
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        data = (str(text) + "\0").encode("utf-16-le")
+        if not user32.OpenClipboard(None):
+            return False
+        try:
+            user32.EmptyClipboard()
+            handle = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+            if not handle:
+                return False
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return False
+            try:
+                ctypes.memmove(ptr, data, len(data))
+            finally:
+                kernel32.GlobalUnlock(handle)
+            if not user32.SetClipboardData(13, handle):  # CF_UNICODETEXT
+                return False
+        finally:
+            user32.CloseClipboard()
+        return True
+    except Exception:
+        return False
+
+
+def _downloads_dir() -> Path:
+    """用户「下载」文件夹；测试用 AUDIOMIXING_DOWNLOADS_DIR 重定向到临时目录。"""
+    override = os.environ.get("AUDIOMIXING_DOWNLOADS_DIR")
+    if override:
+        target = Path(override)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    try:
+        candidate = Path.home() / "Downloads"
+        if candidate.is_dir():
+            return candidate
+    except OSError:
+        pass
+    return Path.home()
+
+
+def render_diagnose_html(data: dict[str, Any]) -> str:
+    """把 /api/diagnose 的纯文本报告渲染成清晰的分区诊断面板（原始文本折叠保留）。
+
+    ★ 2026-12-19 第二轮：用户反馈「诊断还是有点丑」。上一版只是把原文一行行塞进卡片，
+    长段落 / 状态行 / 端点列表全挤在一起，告警还经常误标。这一版按内容类型真正结构化：
+      · 顶部概览：健康结论 + 统计 + 元信息 chips + 分区快速跳转；
+      · 蓝牙段：每台设备一张独立状态卡（状态胶囊、布尔事实、端点标签、提示）；
+      · 快速上手：带编号的步骤卡；网络自检：带状态点的清单；
+      · 通用段：键值对两列排版、提示/告警行单独样式、空状态简洁呈现、日志等宽区；
+      · 原始文本仍完整保留在下方折叠区，复制 / 下载诊断包行为不变。
+    """
+    import re
+
+    text = str(data.get("text") or "")
+    lines = text.splitlines()
+    meta_lines: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    cur_title = ""
+    cur_lines: list[str] = []
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith("=====") and s.endswith("=====") and len(s) > 10:
+            if cur_title:
+                sections.append((cur_title, cur_lines))
+            elif cur_lines:
+                meta_lines.extend(cur_lines)
+            cur_title = s.strip("=").strip()
+            cur_lines = []
+        else:
+            cur_lines.append(raw)
+    if cur_title:
+        sections.append((cur_title, cur_lines))
+    elif cur_lines:
+        meta_lines.extend(cur_lines)
+
+    def esc(v: Any) -> str:
+        return _html.escape(str(v if v is not None else ""))
+
+    meta: dict[str, str] = {}
+    extra_meta: list[str] = []
+    for line in meta_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        matched = False
+        for key in ("生成时间", "系统", "程序", "版本"):
+            if stripped.startswith(key + " "):
+                meta.setdefault(key, stripped[len(key):].strip())
+                matched = True
+                break
+        if matched or stripped.startswith("乐桥AUDIO MIXING"):
+            continue
+        extra_meta.append(stripped)
+
+    # ★ 2026-12-19 第三轮：用户现场「后面出现了一个报错，但上面全是显示正常」——
+    #   上一版只认 [失败]/★ 等少数前缀，漏掉了网络自检的「[不通过] 入站规则：当前程序未放行」、
+    #   各段里的「打开失败：…」以及日志里的 `maintenance error: …`。这里统一识别中英文报错，
+    #   同时排除「错误=无 / 失败 0 次 / no errors」这类正常计数，避免误标。
+    NEG_OK = re.compile(
+        r"(?:错误|失败|异常)\s*[=:：]?\s*(?:无|0(?:\s*(?:次|个|条))?|否|none|false)"
+        r"|(?:无|没有|0\s*(?:个|次|条)?)\s*(?:失败|错误|异常)"
+        r"|\b(?:no|0|zero)\s+(?:errors?|failures?)\b", re.I)
+    ERR_RE = re.compile(
+        r"(?:失败|出错|错误|异常|不通过|未放行|未找到|不可用|冲突|断了|超时|拒绝|崩溃"
+        r"|traceback|exception|\berror\b|\bfailed?\b|\bfailure\b)", re.I)
+    WARN_RE = re.compile(r"(?:★|已知问题|不可用|未找到|冲突|断了|超时|拒绝)")
+
+    def line_kind(s: str) -> str:
+        st = str(s or "").strip()
+        if not st:
+            return ""
+        if st.startswith(("[通过]", "已核对", "✔")) or st == "通过":
+            return "ok"
+        if st.startswith(("[不通过]", "不通过", "[失败]", "失败", "错误")):
+            return "err"
+        if st.startswith("引擎 last_error") and not re.search(r"[:：]\s*(None|无)?\s*$", st):
+            return "err"
+        if "★" in st or "已知问题" in st:
+            return "warn"
+        if not NEG_OK.search(st):
+            if ERR_RE.search(st):
+                return "err" if re.search(
+                    r"(?:失败|出错|错误|不通过|未放行|异常|traceback|exception|\berror\b|\bfailed?\b)",
+                    st, re.I) else "warn"
+            if WARN_RE.search(st):
+                return "warn"
+        return ""
+
+    # ── 分区专用渲染 ─────────────────────────────────────────────────────────
+    def render_bluetooth(body_lines: list[str]) -> str:
+        blocks: list[list[Any]] = []
+        stray: list[str] = []
+        for raw in body_lines:
+            if not raw.strip():
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if "｜" in raw and indent == 0:
+                blocks.append([raw.strip(), []])
+            elif blocks:
+                blocks[-1][1].append(raw.strip())
+            else:
+                stray.append(raw.strip())
+        if not blocks:
+            return render_generic(body_lines)
+
+        def endpoint_tags(rest: str) -> str:
+            items = [x.strip() for x in rest.split("；") if x.strip()]
+            out = []
+            for x in items:
+                on = bool(re.search(r"state=1(?![0-9])", x)) or "（active）" in x
+                out.append('<span class="tag%s">%s</span>' % (" tag-on" if on else "", esc(x)))
+            return '<div class="taglist">%s</div>' % "".join(out)
+
+        cards = []
+        for head, details in blocks:
+            cols = [c.strip() for c in head.split("｜") if c.strip()]
+            status = cols[0] if cols else ""
+            name = cols[1] if len(cols) > 1 else ""
+            facts: list[str] = []
+            state_code = ""
+            for col in cols[2:]:
+                m = re.match(r"^([^=]+)=(.+)$", col)
+                if not m:
+                    facts.append('<span class="fact">%s</span>' % esc(col))
+                    continue
+                key, val = m.group(1).strip(), m.group(2).strip()
+                if key.lower() == "state":
+                    state_code = '<code class="bt-state">%s</code>' % esc(col)
+                    continue
+                on = str(val).lower() in ("true", "1", "yes", "是", "active")
+                facts.append('<span class="fact %s"><i></i>%s</span>'
+                             % ("on" if on else "off", esc(key)))
+            if any(x in status for x in ("正在接收", "已连接", "正在发送")):
+                tone = "ok"
+            elif any(x in status for x in ("已打开", "等待", "只连了通话", "接通")):
+                tone = "warn"
+            elif "未连接" in status:
+                tone = "muted"
+            else:
+                tone = "info"
+            detail_html: list[str] = []
+            for d in details:
+                if "：" in d and (d.startswith("MMDevice 端点") or d.startswith("本机所有 A2DP/SNK 端点")):
+                    label, rest = d.split("：", 1)
+                    rest = rest.strip()
+                    if rest.startswith("没找到"):
+                        detail_html.append('<div class="bt-row"><span class="mk">%s</span>'
+                                           '<span class="muted">%s</span></div>'
+                                           % (esc(label), esc(rest)))
+                    else:
+                        detail_html.append('<div class="bt-row"><span class="mk">%s</span>%s</div>'
+                                           % (esc(label), endpoint_tags(rest)))
+                elif d.startswith("蓝牙「打开」："):
+                    val = d.split("：", 1)[1].strip()
+                    on = val.startswith("是")
+                    detail_html.append('<div class="bt-row"><span class="mk">蓝牙「打开」</span>'
+                                       '<span class="fact %s"><i></i>%s</span></div>'
+                                       % ("on" if on else "off", esc("是" if on else "否")))
+                elif d.startswith("听不到声音时："):
+                    detail_html.append('<div class="bt-hint">%s</div>' % esc(d))
+                else:
+                    detail_html.append('<div class="bt-line">%s</div>' % esc(d))
+            cards.append(
+                '<div class="bt-card tone-%s">'
+                '<div class="bt-head"><span class="bt-dot"></span>'
+                '<span class="bt-name">%s</span>'
+                '<span class="bt-status %s">%s</span>%s</div>'
+                '%s%s</div>'
+                % (tone, esc(name or "未知蓝牙设备"), tone, esc(status),
+                   (" " + state_code) if state_code else "",
+                   ('<div class="bt-facts">%s</div>' % "".join(facts)) if facts else "",
+                   "".join(detail_html)))
+        if stray:
+            cards.append('<div class="bt-stray">%s</div>'
+                         % "".join('<div class="p">%s</div>' % esc(x) for x in stray))
+        return '<div class="bt-list">%s</div>' % "".join(cards)
+
+    def render_steps(body_lines: list[str]) -> str:
+        steps: list[dict[str, Any]] = []
+        stray: list[str] = []
+        for raw in body_lines:
+            s = raw.strip()
+            if not s:
+                continue
+            m = re.match(r"^第\s*(\d+)\s*步\s*(.*?)\s*→\s*(.*)$", s)
+            if m:
+                steps.append({"num": m.group(1), "title": m.group(2).strip(),
+                              "text": m.group(3).strip(), "details": []})
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if steps and (indent >= 2 or not re.match(r"^第\s*\d+\s*步", s)):
+                steps[-1]["details"].append(s)
+            else:
+                stray.append(s)
+        if not steps:
+            return render_generic(body_lines)
+        out = []
+        for st in steps:
+            txt = st["text"]
+            if any(k in txt for k in ("还没", "看不到", "听不到", "失败", "未开始")):
+                tone = "warn"
+            elif any(k in txt for k in ("正常", "成功", "可以", "已")):
+                tone = "ok"
+            else:
+                tone = "info"
+            det = "".join('<div class="step-d">%s</div>' % esc(d) for d in st["details"])
+            out.append(
+                '<div class="step tone-%s"><div class="step-n">%s</div>'
+                '<div class="step-b"><div class="step-t">%s</div>'
+                '<div class="step-x">%s</div>%s</div></div>'
+                % (tone, esc(st["num"]), esc(st["title"]), esc(txt), det))
+        if stray:
+            out.append('<div class="p">%s</div>' % "<br>".join(esc(x) for x in stray))
+        return '<div class="steps">%s</div>' % "".join(out)
+
+    def render_checks(body_lines: list[str]) -> str:
+        rows: list[str] = []
+        stray: list[str] = []
+        for raw in body_lines:
+            s = raw.strip()
+            if not s:
+                continue
+            m = re.match(r"^\[([^\]]+)\]\s*(.*)$", s)
+            if not m:
+                stray.append(s)
+                continue
+            tag = m.group(1).strip()
+            rest = m.group(2).strip()
+            if tag in ("通过", "OK", "正常"):
+                tone, show = "ok", tag
+            elif any(k in tag for k in ("失败", "错误", "不通过")):
+                tone, show = "err", tag
+            else:
+                tone, show = "warn", ("提示" if tag in ("?", "？") else tag)
+            if "：" in rest:
+                k, v = rest.split("：", 1)
+                body = '<span class="ck">%s</span><span class="cv">%s</span>' % (esc(k), esc(v))
+            else:
+                body = esc(rest)
+            rows.append('<div class="check-row %s"><span class="check-dot"></span>'
+                        '<span class="check-tag">%s</span><span class="check-body">%s</span></div>'
+                        % (tone, esc(show), body))
+        if not rows:
+            return render_generic(body_lines)
+        extra = "".join('<div class="p">%s</div>' % esc(x) for x in stray)
+        return '<div class="checks">%s</div>%s' % ("".join(rows), extra)
+
+    def render_logs(body_lines: list[str]) -> str:
+        rows = []
+        for raw in body_lines:
+            s = raw.rstrip()
+            if not s.strip():
+                continue
+            k = line_kind(s)
+            rows.append('<div class="logline%s">%s</div>'
+                        % ((" " + k) if k else "", esc(s)))
+        if not rows:
+            return '<div class="empty-state"><div>暂无日志</div></div>'
+        return '<div class="logbox">%s</div>' % "".join(rows)
+
+    PROSE_KEYS = {"说明", "处置", "本工具兜底", "跨终端无声", "听不到声音时",
+                  "已知问题", "这是", "如果", "但", "但是", "所以", "或者",
+                  "当前", "一个", "任何", "最近", "第"}
+
+    def kv_split(s: str) -> tuple[str, str] | None:
+        m = re.match(r"^([^：:]{1,18})[：:]\s*(.+)$", s)
+        if m:
+            key = m.group(1).strip()
+            val = m.group(2).strip()
+            if key and key not in PROSE_KEYS and not any(ch in key for ch in "。，；,."):
+                return key, val
+        m = re.match(r"^(\S{1,10})\s+(.+)$", s)
+        if m:
+            key, val = m.group(1), m.group(2).strip()
+            if (key not in PROSE_KEYS
+                    and not any(ch in key for ch in "。，；,.:：!！?？｜")
+                    and re.match(r"^[\w\u4e00-\u9fff./()（）-]+$", key)
+                    and val and not val.startswith(("=", "→"))):
+                return key, val
+        return None
+
+    def render_generic(body_lines: list[str]) -> str:
+        nonempty = [ln.strip() for ln in body_lines if ln.strip()]
+        empty_markers = ("没有", "没有任何", "一个都没有", "当前没有任何",
+                         "引擎没有给出", "未连接")
+        if (nonempty and len(nonempty) <= 2
+                and all(any(mk in x for mk in empty_markers) for x in nonempty)):
+            return '<div class="empty-state"><div>%s</div></div>' % "<br>".join(
+                esc(x) for x in nonempty)
+        items: list[str] = []
+        i = 0
+        total = len(body_lines)
+        while i < total:
+            raw = body_lines[i]
+            s = raw.strip()
+            if not s:
+                i += 1
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if indent >= 2:
+                group = []
+                while i < total:
+                    cur = body_lines[i]
+                    if not cur.strip():
+                        break
+                    if (len(cur) - len(cur.lstrip(" "))) < 2:
+                        break
+                    group.append(cur.strip())
+                    i += 1
+                items.append('<div class="subnote">%s</div>'
+                             % "".join('<div class="subl">%s</div>' % esc(x) for x in group))
+                continue
+            kind = line_kind(s)
+            src = re.match(r"^\[([^\]]+)\]\s*(.+)$", s)
+            if src and src.group(1) not in ("通过", "?", "？", "失败", "警告"):
+                items.append('<div class="src-row"><span class="src-tag">%s</span>'
+                             '<span class="src-body">%s</span></div>'
+                             % (esc(src.group(1)), esc(src.group(2))))
+            elif s.startswith(("{", "[")):
+                items.append('<pre class="mini-code">%s</pre>' % esc(s))
+            elif kind == "err":
+                items.append('<div class="callout err">%s</div>' % esc(s))
+            elif kind == "warn":
+                items.append('<div class="callout warn">%s</div>' % esc(s))
+            else:
+                kv = kv_split(s)
+                if kv:
+                    items.append('<div class="kvrow"><div class="k">%s</div>'
+                                 '<div class="v">%s</div></div>'
+                                 % (esc(kv[0]), esc(kv[1])))
+                else:
+                    items.append('<div class="p">%s</div>' % esc(s))
+            i += 1
+        return "".join(items) or '<div class="empty-state"><div>（空）</div></div>'
+
+    def render_body(title: str, body_lines: list[str]) -> str:
+        if "蓝牙" in title:
+            return render_bluetooth(body_lines)
+        if "快速上手" in title:
+            return render_steps(body_lines)
+        if "网络自检" in title:
+            return render_checks(body_lines)
+        if "最近日志" in title:
+            return render_logs(body_lines)
+        return render_generic(body_lines)
+
+    ICON_PATHS = {
+        "cpu": '<rect x="4" y="4" width="8" height="8" rx="1.5"/>'
+               '<path d="M6 1v3M10 1v3M6 12v3M10 12v3M1 6h3M1 10h3M12 6h3M12 10h3"/>',
+        "host": '<rect x="1.5" y="2.5" width="13" height="9" rx="1.8"/>'
+                '<path d="M5 14h6M8 11.5V14"/>',
+        "phone": '<rect x="4.5" y="1.5" width="7" height="13" rx="2"/>'
+                 '<path d="M7 12.5h2"/>',
+        "wave": '<path d="M1 8h2l1.5-4 2.5 8 2-6 1.5 4 1.5-2h2"/>',
+        "route": '<circle cx="3.5" cy="4" r="1.7"/><circle cx="12.5" cy="12" r="1.7"/>'
+                 '<path d="M5.2 4H9a2 2 0 0 1 2 2v4.3"/>',
+        "globe": '<circle cx="8" cy="8" r="6"/>'
+                 '<path d="M2 8h12M8 2c2.2 1.8 2.2 10.2 0 12-2.2-1.8-2.2-10.2 0-12z"/>',
+        "log": '<path d="M3 4h10M3 8h10M3 12h7"/>',
+        "doc": '<path d="M4 1.8h5l3 3V14H4z"/><path d="M9 1.8V5h3M6 8h4M6 11h4"/>',
+        "check": '<path d="M3 8.5l3.2 3.2L13 4.8"/>',
+    }
+
+    def section_icon(title: str) -> str:
+        if "进程" in title or "适配" in title or "CPU" in title:
+            key = "cpu"
+        elif "本机" in title:
+            key = "host"
+        elif "对端" in title:
+            key = "phone"
+        elif "控制面" in title or "频道" in title or "音源" in title:
+            key = "wave"
+        elif "路由" in title or "发送端" in title or "接收端" in title or "播放端" in title:
+            key = "route"
+        elif "蓝牙" in title or "声音来源" in title:
+            key = "wave"
+        elif "网络" in title:
+            key = "globe"
+        elif "日志" in title:
+            key = "log"
+        elif "快速上手" in title:
+            key = "check"
+        else:
+            key = "doc"
+        return ('<svg viewBox="0 0 16 16" width="15" height="15" fill="none" '
+                'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" '
+                'stroke-linejoin="round" aria-hidden="true">%s</svg>' % ICON_PATHS[key])
+
+    def fix_action(title: str, body_lines: list[str], sec_warn: int) -> dict[str, str] | None:
+        """★ 2026-12-19：异常分区里条件允许的项，给出「一键修复」动作。
+
+        只接真实存在、且只做安全动作的接口：
+          · 网络自检未放行 → /api/firewall（清理旧规则 + 当前程序放行，会弹管理员确认）；
+          · 播放端/音源出错 → /api/audio/recover（重开所有播放端，等同 Windows 里切一次输出）。
+        其余异常（日志报错、设备缺失等）不做假修复，返回 None。
+        """
+        if not sec_warn:
+            return None
+        joined = "\n".join(body_lines)
+        # ★ 2.54.31：旧判据只要「网络自检」里任意一行含 "入站规则" 就冒出一键修复（哪怕入站规则是通过、
+        #   异常其实是代理/hosts/DNS 或程序路径）→ 点了放行防火墙当然修不好，用户看到的就是「无法一键修复」。
+        # ★ 2.54.32：只认“确实未放行”的失败摘要；「防火墙规则查询失败」（查询本身出错，不是规则缺失）
+        #   不能给放行按钮，否则点了也修不好查询故障。
+        firewall_failed = any(
+            any(k in ln for k in ("当前程序未放行", "规则已被禁用", "没有覆盖当前网络类型",
+                                  "只放行了", "没有任何和本程序有关的入站规则"))
+            for ln in body_lines)
+        if "网络自检" in title and firewall_failed:
+            return {"kind": "firewall", "label": "一键修复",
+                    "hint": "清理旧版本防火墙规则，并为当前程序重建 TCP/UDP 放行（会弹管理员确认）"}
+        if (any(k in title for k in ("播放端", "本机声音来源", "音源状态", "接收端"))
+                and any(k in joined for k in ("打开失败", "自动重开", "出错", "失败", "错误",
+                                              "不可用", "未找到"))):
+            return {"kind": "recover", "label": "一键修复",
+                    "hint": "重开所有播放端（等同在 Windows 声音里切换一次输出）"}
+        return None
+
+    # ── 汇总与卡片 ───────────────────────────────────────────────────────────
+    all_bodies = [body for _title, body in sections]
+    warn_total = sum(1 for body in all_bodies for ln in body if line_kind(ln) in ("warn", "err"))
+    warn_total += sum(1 for ln in extra_meta if line_kind(ln) in ("warn", "err"))
+    ok_total = sum(1 for body in all_bodies for ln in body if line_kind(ln) == "ok")
+
+    cards: list[str] = []
+    toc: list[str] = []
+    for idx, (title, body_lines) in enumerate(sections):
+        body_html = render_body(title, body_lines)
+        sec_warn = sum(1 for ln in body_lines if line_kind(ln) in ("warn", "err"))
+        long_lines = sum(1 for ln in body_lines if len(ln.strip()) > 120)
+        wide = (any(k in title for k in ("蓝牙", "快速上手", "最近日志", "发送端判定依据"))
+                or len(body_lines) > 18 or long_lines >= 3)
+        badge = ('<span class="cnt">%d 项需注意</span>' % sec_warn) if sec_warn else ""
+        sec_fix = fix_action(title, body_lines, sec_warn)
+        fix_btn = ('<button type="button" class="fix-btn" onclick="runFix(\'%s\', this)" '
+                   'title="%s">%s</button>'
+                   % (esc(sec_fix["kind"]), esc(sec_fix["hint"]), esc(sec_fix["label"]))) if sec_fix else ""
+        cards.append(
+            '<section class="sec%s%s" id="sec-%d">'
+            '<div class="sec-h"><span class="sec-ico">%s</span>'
+            '<span class="sec-t">%s</span>%s%s</div>'
+            '<div class="sec-b">%s</div></section>'
+            % (" wide" if wide else "", " tone-warn" if sec_warn else "",
+               idx, section_icon(title), esc(title), fix_btn, badge, body_html))
+        short = title.split("（")[0].strip()
+        if len(short) > 14:
+            short = short[:14] + "…"
+        # ★ 2026-12-19 用户：顶部小按键 = 正常无色、异常黄色；单击显示/隐藏分区，双击跳转。
+        #   异常分区不能单击隐藏（必须一直看得见）；有可修复动作的异常按钮旁边跟一颗「一键修复」。
+        toc_tip = (("此分区有异常（不能隐藏） · " if sec_warn else "")
+                   + "单击：显示/隐藏本分区；双击：跳转到本分区")
+        toc.append('<button type="button" class="toc-btn%s" data-target="sec-%d" '
+                   'aria-pressed="true" title="%s">%s</button>'
+                   % (" abn" if sec_warn else "", idx, esc(toc_tip), esc(short)))
+        if sec_fix:
+            toc.append('<button type="button" class="toc-fix" onclick="runFix(\'%s\', this)" '
+                       'title="%s">%s</button>'
+                       % (esc(sec_fix["kind"]), esc(sec_fix["hint"]), esc(sec_fix["label"])))
+
+    chips = []
+    for key in ("版本", "系统", "生成时间", "程序"):
+        if meta.get(key):
+            chips.append('<div class="chip" title="%s"><span class="ck">%s</span>'
+                         '<span class="cv">%s</span></div>'
+                         % (esc(meta[key]), key, esc(meta[key])))
+    banners = []
+    for line in extra_meta:
+        cls = "banner warn" if line_kind(line) in ("warn", "err") or "更新" in line else "banner"
+        banners.append('<div class="%s">%s</div>' % (cls, esc(line)))
+
+    healthy = warn_total == 0
+    sum_title = "未发现明显异常" if healthy else "发现 %d 项需要注意" % warn_total
+    sum_sub = ("各分区状态正常；顶部小按键单击可显示/隐藏分区，双击可跳转到分区。"
+               if healthy else
+               "异常分区在顶部小按键上标黄（不能隐藏）；可修复项旁有「一键修复」，双击小按键可跳转。")
+    summary = (
+        '<div class="sum-card %s">'
+        '<div class="sum-main"><div class="sum-ico">%s</div>'
+        '<div><div class="sum-t">%s</div><div class="sum-s">%s</div></div></div>'
+        '<div class="sum-stats">'
+        '<div class="stat"><b>%d</b><span>检查分区</span></div>'
+        '<div class="stat %s"><b>%d</b><span>需注意</span></div>'
+        '<div class="stat ok"><b>%d</b><span>已通过</span></div>'
+        '</div></div>'
+        % ("tone-warn" if not healthy else "tone-ok",
+           "!" if not healthy else "✓", esc(sum_title), esc(sum_sub),
+           len(sections), "warn" if warn_total else "", warn_total, ok_total))
+
+    css = r"""
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg,#070b12);color:var(--fg,#eaf1fb);
+  font:13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased}
+a{color:inherit}
+.wrap{max-width:1440px;margin:0 auto;padding:20px 24px 36px}
+.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.brand{display:flex;align-items:center;gap:11px;min-width:210px}
+.logo{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;font-weight:800;font-size:17px;
+  color:var(--on-acc,#04121f);background:linear-gradient(140deg,var(--acc,#38bdf8),var(--acc2,#6366f1));
+  box-shadow:0 8px 22px rgba(var(--acc-rgb,56,189,248),.30);flex:0 0 auto}
+.h1{font-size:17px;font-weight:750;letter-spacing:.2px;line-height:1.25}
+.sub2{font-size:11.5px;color:var(--dim,#8ea0b8);margin-top:2px}
+.nav{display:inline-flex;gap:4px;margin-left:6px}
+.nav a{font-size:12px;text-decoration:none;color:var(--dim,#8ea0b8);padding:4px 10px;border-radius:8px;
+  border:1px solid transparent}
+.nav a:hover{color:var(--fg,#eaf1fb);border-color:var(--line,#283244);background:rgba(var(--surf-rgb,255,255,255),.05)}
+.nav a.on{color:var(--acc-fg,#7dd3fc);background:rgba(var(--acc-rgb,56,189,248),.12);
+  border-color:rgba(var(--acc-rgb,56,189,248),.28);font-weight:600}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:8px 13px;border-radius:11px;
+  border:1px solid var(--line,#283244);background:rgba(var(--surf-rgb,255,255,255),.05);
+  color:var(--fg,#eaf1fb);font:inherit;font-size:12.5px;cursor:pointer;text-decoration:none;
+  transition:border-color .16s,background .16s,transform .16s}
+.btn:hover{border-color:var(--line2,#3a465c);background:rgba(var(--surf-rgb,255,255,255),.09);transform:translateY(-1px)}
+.btn.primary{border:0;background:linear-gradient(140deg,var(--acc,#38bdf8),var(--acc2,#6366f1));
+  color:var(--on-acc,#04121f);font-weight:700;box-shadow:0 6px 16px rgba(var(--acc-rgb,56,189,248),.25)}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.ghost{opacity:.82}
+.rec{font-size:12px;color:var(--dim,#8ea0b8);margin:0 0 12px;min-height:18px}
+.rec.ok{color:var(--ok-fg,#7ee7bd)}
+.rec.err{color:var(--err-fg,#fca5a5)}
+.sum-card{display:flex;align-items:center;gap:16px;flex-wrap:wrap;border:1px solid var(--line,#283244);
+  border-radius:16px;background:var(--card,rgba(255,255,255,.045));padding:14px 16px 14px 18px;
+  margin-bottom:12px;position:relative;overflow:hidden}
+.sum-card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--acc,#38bdf8)}
+.sum-card.tone-ok::before{background:var(--ok,#34d399)}
+.sum-card.tone-warn::before{background:var(--warn,#fbbf24)}
+.sum-main{display:flex;align-items:center;gap:11px;min-width:240px;flex:1 1 300px}
+.sum-ico{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;font-weight:800;
+  font-size:15px;flex:0 0 auto;background:rgba(var(--ok-rgb,52,211,153),.14);color:var(--ok-fg,#7ee7bd)}
+.sum-card.tone-warn .sum-ico{background:rgba(var(--warn-rgb,251,191,36),.14);color:var(--warn-fg,#fcd34d)}
+.sum-t{font-size:14px;font-weight:700}
+.sum-s{font-size:11.5px;color:var(--dim,#8ea0b8);margin-top:1px}
+.sum-stats{display:flex;gap:8px;flex-wrap:wrap}
+.stat{min-width:84px;padding:7px 11px;border-radius:11px;background:rgba(var(--surf-rgb,255,255,255),.04);
+  border:1px solid var(--line,#283244);text-align:center}
+.stat b{display:block;font-size:16px;line-height:1.2}
+.stat span{font-size:10.5px;color:var(--dim,#8ea0b8)}
+.stat.warn b{color:var(--warn-fg,#fcd34d)}
+.stat.ok b{color:var(--ok-fg,#7ee7bd)}
+.meta{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.chip{display:inline-flex;align-items:center;gap:7px;padding:5px 10px;border-radius:10px;
+  background:var(--card,rgba(255,255,255,.045));border:1px solid var(--line,#283244);
+  font-size:11.5px;max-width:100%}
+.chip .ck{color:var(--dim,#8ea0b8);flex:0 0 auto}
+.chip .cv{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:11px;
+  word-break:break-all;color:var(--fg2,#cbd8ea)}
+.banners{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.banner{padding:8px 12px;border-radius:11px;font-size:12px;
+  background:rgba(var(--acc-rgb,56,189,248),.09);border:1px solid rgba(var(--acc-rgb,56,189,248),.25);
+  color:var(--fg2,#cbd8ea)}
+.banner.warn{background:rgba(var(--warn-rgb,251,191,36),.10);
+  border-color:rgba(var(--warn-rgb,251,191,36),.38);color:var(--warn-fg,#fcd34d)}
+.toc{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px}
+/* ★ 2026-12-19：分区小按键 —— 正常无色，异常黄色；单击显示/隐藏，双击跳转 */
+.toc-btn{font:inherit;font-size:11px;line-height:1.4;color:var(--dim,#8ea0b8);
+  background:transparent;border:1px solid transparent;padding:4px 9px;border-radius:8px;
+  cursor:pointer;user-select:none;white-space:nowrap;transition:color .15s,border-color .15s,background .15s,opacity .15s}
+.toc-btn:hover{color:var(--fg,#eaf1fb);border-color:var(--line,#283244);
+  background:rgba(var(--surf-rgb,255,255,255),.06)}
+.toc-btn.abn{color:var(--warn-fg,#fcd34d);font-weight:700;
+  background:rgba(var(--warn-rgb,251,191,36),.13);border-color:rgba(var(--warn-rgb,251,191,36),.5)}
+.toc-btn.abn:hover{color:var(--warn-fg,#fcd34d);
+  background:rgba(var(--warn-rgb,251,191,36),.22);border-color:rgba(var(--warn-rgb,251,191,36),.72)}
+.toc-btn.off{opacity:.42}
+.toc-fix{font:inherit;font-size:11px;line-height:1.4;font-weight:700;color:var(--on-acc,#04121f);
+  background:linear-gradient(140deg,var(--acc,#38bdf8),var(--acc2,#6366f1));border:0;padding:4px 9px;
+  border-radius:8px;cursor:pointer;white-space:nowrap;box-shadow:0 2px 8px rgba(var(--acc-rgb,56,189,248),.22)}
+.toc-fix:hover{filter:brightness(1.07)}
+.toc-fix:disabled,.fix-btn:disabled{opacity:.55;cursor:default;filter:none}
+.fix-btn{font:inherit;font-size:11px;line-height:1.4;font-weight:700;padding:3px 9px;border-radius:8px;
+  border:0;cursor:pointer;white-space:nowrap;color:var(--on-acc,#04121f);
+  background:linear-gradient(140deg,var(--acc,#38bdf8),var(--acc2,#6366f1))}
+.fix-btn:hover{filter:brightness(1.07)}
+.sec.is-hidden{display:none}
+.sec.flash{animation:secFlash 1.2s ease}
+@keyframes secFlash{0%{box-shadow:0 0 0 0 rgba(var(--acc-rgb,56,189,248),.55)}
+  100%{box-shadow:0 0 0 12px rgba(var(--acc-rgb,56,189,248),0)}}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px;align-items:start}
+.sec{background:var(--card,rgba(255,255,255,.045));border:1px solid var(--line,#283244);
+  border-radius:16px;overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.10);
+  scroll-margin-top:12px;min-width:0}
+.sec.wide{grid-column:1/-1}
+.sec-h{display:flex;align-items:center;gap:9px;padding:11px 14px;
+  border-bottom:1px solid var(--line,#283244);background:rgba(var(--surf-rgb,255,255,255),.025)}
+.sec-ico{width:26px;height:26px;border-radius:9px;display:grid;place-items:center;flex:0 0 auto;
+  background:rgba(var(--acc-rgb,56,189,248),.12);color:var(--acc-fg,#7dd3fc);
+  border:1px solid rgba(var(--acc-rgb,56,189,248),.22)}
+.sec.tone-warn .sec-ico{background:rgba(var(--warn-rgb,251,191,36),.12);
+  color:var(--warn-fg,#fcd34d);border-color:rgba(var(--warn-rgb,251,191,36),.30)}
+.sec-t{font-weight:700;font-size:13px;flex:1 1 auto;line-height:1.35;word-break:break-word}
+.cnt{font-size:10.5px;padding:2px 8px;border-radius:999px;color:var(--warn-fg,#fcd34d);
+  background:rgba(var(--warn-rgb,251,191,36),.12);border:1px solid rgba(var(--warn-rgb,251,191,36),.32);
+  white-space:nowrap;flex:0 0 auto}
+.sec-b{padding:11px 14px 13px;font-size:12.5px;line-height:1.68;color:var(--fg2,#cbd8ea)}
+.p{margin:2px 0;white-space:pre-wrap;word-break:break-word}
+.kvrow{display:grid;grid-template-columns:minmax(72px,128px) 1fr;gap:10px;padding:4px 0;
+  border-bottom:1px dashed rgba(var(--surf-rgb,255,255,255),.07)}
+.kvrow:last-child{border-bottom:0}
+.kvrow .k{color:var(--dim,#8ea0b8);font-size:11.5px;word-break:break-word}
+.kvrow .v{color:var(--fg,#eaf1fb);word-break:break-word;white-space:pre-wrap}
+.subnote{margin:4px 0 8px;padding:7px 10px;border-left:2px solid rgba(var(--acc-rgb,56,189,248),.35);
+  background:rgba(var(--surf-rgb,255,255,255),.03);border-radius:0 9px 9px 0}
+.subl{font-size:11.5px;color:var(--dim,#8ea0b8);line-height:1.65;white-space:pre-wrap;word-break:break-word}
+.callout{margin:5px 0;padding:7px 10px;border-radius:9px;font-size:12px;line-height:1.65;
+  white-space:pre-wrap;word-break:break-word}
+.callout.warn{background:rgba(var(--warn-rgb,251,191,36),.08);border-left:2px solid var(--warn,#fbbf24);
+  color:var(--warn-fg,#fcd34d)}
+.callout.err{background:rgba(var(--err-rgb,248,113,113),.09);border-left:2px solid var(--err,#f87171);
+  color:var(--err-fg,#fca5a5)}
+.mini-code{margin:4px 0;padding:8px 10px;border-radius:9px;background:rgba(0,0,0,.16);
+  font-size:11px;line-height:1.55;font-family:ui-monospace,"Cascadia Code",Consolas,monospace;
+  white-space:pre-wrap;word-break:break-all;color:var(--fg2,#cbd8ea)}
+.src-row{display:flex;align-items:flex-start;gap:8px;padding:5px 0;
+  border-bottom:1px dashed rgba(var(--surf-rgb,255,255,255),.07);font-size:12px}
+.src-row:last-child{border-bottom:0}
+.src-tag{flex:0 0 auto;font-size:10.5px;padding:1px 7px;border-radius:6px;font-weight:600;
+  background:rgba(var(--acc-rgb,56,189,248),.12);color:var(--acc-fg,#7dd3fc)}
+.src-body{flex:1 1 auto;white-space:pre-wrap;word-break:break-word}
+.empty-state{display:flex;align-items:flex-start;gap:8px;padding:7px 2px;color:var(--dim,#8ea0b8);
+  font-size:12px;line-height:1.65}
+.empty-state::before{content:"";width:6px;height:6px;border-radius:50%;margin-top:6px;
+  background:var(--dim2,#7a8ba3);flex:0 0 auto;opacity:.55}
+.bt-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:10px}
+.bt-card{border:1px solid var(--line,#283244);border-radius:13px;padding:10px 12px 10px 15px;
+  background:rgba(var(--surf-rgb,255,255,255),.025);position:relative;overflow:hidden;min-width:0}
+.bt-card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--line2,#3a465c)}
+.bt-card.tone-ok::before{background:var(--ok,#34d399)}
+.bt-card.tone-warn::before{background:var(--warn,#fbbf24)}
+.bt-card.tone-info::before{background:var(--acc,#38bdf8)}
+.bt-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.bt-dot{width:8px;height:8px;border-radius:50%;background:var(--dim2,#7a8ba3);flex:0 0 auto}
+.bt-card.tone-ok .bt-dot{background:var(--ok,#34d399);box-shadow:0 0 0 3px rgba(var(--ok-rgb,52,211,153),.15)}
+.bt-card.tone-warn .bt-dot{background:var(--warn,#fbbf24)}
+.bt-name{font-weight:700;font-size:13px;color:var(--fg,#eaf1fb)}
+.bt-status{font-size:10.5px;padding:2px 8px;border-radius:999px;border:1px solid var(--line,#283244);
+  color:var(--dim,#8ea0b8);white-space:nowrap}
+.bt-card.tone-ok .bt-status{color:var(--ok-fg,#7ee7bd);border-color:rgba(var(--ok-rgb,52,211,153),.35);
+  background:rgba(var(--ok-rgb,52,211,153),.10)}
+.bt-card.tone-warn .bt-status{color:var(--warn-fg,#fcd34d);
+  border-color:rgba(var(--warn-rgb,251,191,36),.35);background:rgba(var(--warn-rgb,251,191,36),.10)}
+.bt-state{margin-left:auto;font-size:10px;color:var(--dim2,#7a8ba3);
+  font-family:ui-monospace,"Cascadia Code",Consolas,monospace;word-break:break-all}
+.bt-facts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 2px}
+.fact{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:2px 8px;
+  border-radius:8px;background:rgba(var(--surf-rgb,255,255,255),.04);color:var(--dim,#8ea0b8);
+  border:1px solid var(--line,#283244)}
+.fact i{width:5px;height:5px;border-radius:50%;background:var(--dim2,#7a8ba3);display:inline-block}
+.fact.on{color:var(--ok-fg,#7ee7bd);border-color:rgba(var(--ok-rgb,52,211,153),.25)}
+.fact.on i{background:var(--ok,#34d399)}
+.fact.off{color:var(--dim2,#7a8ba3)}
+.fact.off i{background:var(--dim2,#7a8ba3);opacity:.6}
+.bt-row{display:flex;align-items:flex-start;gap:8px;margin-top:7px;font-size:11.5px}
+.bt-row .mk{flex:0 0 auto;color:var(--dim,#8ea0b8);min-width:74px}
+.taglist{display:flex;flex-wrap:wrap;gap:5px;min-width:0}
+.tag{font-size:10.5px;padding:2px 7px;border-radius:7px;word-break:break-all;
+  background:rgba(var(--surf-rgb,255,255,255),.04);border:1px solid var(--line,#283244);
+  color:var(--dim,#8ea0b8);font-family:ui-monospace,"Cascadia Code",Consolas,monospace}
+.tag.tag-on{color:var(--ok-fg,#7ee7bd);border-color:rgba(var(--ok-rgb,52,211,153),.30);
+  background:rgba(var(--ok-rgb,52,211,153),.07)}
+.muted{color:var(--dim2,#7a8ba3)}
+.bt-hint{margin-top:8px;padding:6px 9px;border-radius:8px;font-size:11px;line-height:1.6;
+  background:rgba(var(--surf-rgb,255,255,255),.03);color:var(--dim,#8ea0b8)}
+.bt-line{margin-top:5px;font-size:11.5px;color:var(--dim,#8ea0b8);white-space:pre-wrap;word-break:break-word}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:9px}
+.step{display:flex;gap:10px;padding:10px 11px;border-radius:12px;border:1px solid var(--line,#283244);
+  background:rgba(var(--surf-rgb,255,255,255),.025)}
+.step.tone-warn{border-color:rgba(var(--warn-rgb,251,191,36),.25);
+  background:rgba(var(--warn-rgb,251,191,36),.045)}
+.step.tone-ok{border-color:rgba(var(--ok-rgb,52,211,153),.25)}
+.step-n{width:24px;height:24px;border-radius:8px;display:grid;place-items:center;font-size:11px;
+  font-weight:800;flex:0 0 auto;background:rgba(var(--acc-rgb,56,189,248),.14);color:var(--acc-fg,#7dd3fc)}
+.step.tone-warn .step-n{background:rgba(var(--warn-rgb,251,191,36),.16);color:var(--warn-fg,#fcd34d)}
+.step.tone-ok .step-n{background:rgba(var(--ok-rgb,52,211,153),.15);color:var(--ok-fg,#7ee7bd)}
+.step-b{min-width:0;flex:1 1 auto}
+.step-t{font-size:12px;font-weight:700;color:var(--fg,#eaf1fb)}
+.step-x{font-size:11.5px;color:var(--fg2,#cbd8ea);margin-top:2px;line-height:1.65}
+.step-d{font-size:11px;color:var(--dim,#8ea0b8);margin-top:4px;line-height:1.6}
+.checks{display:flex;flex-direction:column;gap:6px}
+.check-row{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:10px;
+  border:1px solid var(--line,#283244);background:rgba(var(--surf-rgb,255,255,255),.025);font-size:12px}
+.check-dot{width:7px;height:7px;border-radius:50%;margin-top:5px;flex:0 0 auto;background:var(--dim2,#7a8ba3)}
+.check-row.ok .check-dot{background:var(--ok,#34d399)}
+.check-row.warn .check-dot{background:var(--warn,#fbbf24)}
+.check-row.err .check-dot{background:var(--err,#f87171)}
+.check-tag{flex:0 0 auto;font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:6px;
+  background:rgba(var(--surf-rgb,255,255,255),.05);color:var(--dim,#8ea0b8)}
+.check-row.ok .check-tag{color:var(--ok-fg,#7ee7bd);background:rgba(var(--ok-rgb,52,211,153),.10)}
+.check-row.warn .check-tag{color:var(--warn-fg,#fcd34d);background:rgba(var(--warn-rgb,251,191,36),.10)}
+.check-row.err .check-tag{color:var(--err-fg,#fca5a5);background:rgba(var(--err-rgb,248,113,113),.10)}
+.check-body{min-width:0;flex:1 1 auto;word-break:break-word;line-height:1.6}
+.check-body .ck{color:var(--dim,#8ea0b8);margin-right:7px}
+.check-body .cv{color:var(--fg,#eaf1fb)}
+.logbox{max-height:360px;overflow:auto;border-radius:11px;border:1px solid var(--line,#283244);
+  background:rgba(0,0,0,.16);padding:8px 10px;font-family:ui-monospace,"Cascadia Code",Consolas,monospace;
+  font-size:11px;line-height:1.7;color:var(--fg2,#cbd8ea)}
+.logline{white-space:pre-wrap;word-break:break-word;padding:0 2px}
+.logline.warn{color:var(--warn-fg,#fcd34d)}
+.logline.err{color:var(--err-fg,#fca5a5)}
+.raw{margin-top:14px;background:var(--card,rgba(255,255,255,.045));
+  border:1px solid var(--line,#283244);border-radius:14px;padding:10px 14px}
+.raw summary{cursor:pointer;font-size:12.5px;color:var(--dim,#8ea0b8);font-weight:600}
+.raw pre{margin:10px 0 0;padding:11px;border-radius:10px;background:rgba(0,0,0,.16);color:var(--fg,#eaf1fb);
+  font-size:11px;line-height:1.65;white-space:pre-wrap;word-break:break-all;max-height:460px;overflow:auto;
+  font-family:ui-monospace,"Cascadia Code",Consolas,monospace}
+html.embed body{background:transparent}
+html.embed .wrap{padding:2px 2px 8px;max-width:none}
+html.embed .brand,html.embed .nav{display:none}
+html.embed .top{margin-bottom:10px}
+html.embed .top .acts{margin-left:0;width:100%;justify-content:flex-end}
+html.embed .rec{margin-bottom:8px}
+@media(max-width:700px){
+  .wrap{padding:12px}
+  .grid{grid-template-columns:1fr}
+  .bt-list{grid-template-columns:1fr}
+  .sum-stats{width:100%}
+  .sum-stats .stat{flex:1 1 0}
+}
+"""
+    body = (
+        '<div class="wrap">'
+        '<header class="top">'
+        '<div class="brand"><span class="logo">A</span><div>'
+        '<div class="h1">系统诊断</div>'
+        '<div class="sub2">乐桥AUDIO MIXING · 设备 / 链路 / 音频 / 网络快照</div></div></div>'
+        '<nav class="nav"><a href="/">控制台</a><a href="/?pane=monitor">监控</a>'
+        '<a class="on" href="/?pane=diagnose">诊断</a></nav>'
+        '<div class="acts">'
+        '<a class="btn primary" href="/api/diagnose/bundle" download>⬇ 下载诊断包</a>'
+        '<button class="btn" type="button" onclick="copyReport()">复制报告</button>'
+        '<button class="btn" type="button" onclick="recoverAudio()">恢复声音</button>'
+        '<button class="btn ghost" type="button" onclick="location.reload()">重新生成</button>'
+        '</div></header>'
+        '%s'
+        '%s'
+        '<div class="rec" id="rec">诊断已就绪：下载 zip 直接发回，不用再全选复制</div>'
+        '%s%s'
+        '<div class="grid">%s</div>'
+        '<details class="raw"><summary>查看原始诊断文本（可全选复制）</summary>'
+        '<pre id="rawText">%s</pre></details>'
+        '</div>'
+        '<script>'
+        'function say(t,ok){var b=document.getElementById("rec");'
+        'b.textContent=t;b.className="rec"+(ok===true?" ok":(ok===false?" err":""));}'
+        'async function copyReport(){try{var t=document.getElementById("rawText").textContent;'
+        'if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(t);}'
+        'else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);'
+        'a.select();document.execCommand("copy");a.remove();}say("已复制诊断报告到剪贴板",true);}'
+        'catch(e){say("复制失败："+e.message,false);}}'
+        'async function recoverAudio(){say("正在重开播放端…");'
+        'try{var r=await fetch("/api/audio/recover",{method:"POST"});var d=await r.json();'
+        'say(d.ok?("已重开 "+d.restarted+" 路播放端"):("失败："+(d.error||"未知")),!!d.ok);}'
+        'catch(e){say("失败："+e.message,false);}}'
+        'async function runFix(kind,btn){if(!btn)return;btn.disabled=true;'
+        'function done(ok,msg){say(msg,ok);if(!ok){btn.disabled=false;}}'
+        'try{'
+        'if(kind==="firewall"){say("正在请求管理员权限放行防火墙…");'
+        'var r=await fetch("/api/firewall",{method:"POST"});var d=null;try{d=await r.json();}catch(e){}'
+        'if(!r.ok||(d&&d.ok===false)){done(false,"放行失败："+((d&&d.error)||("HTTP "+r.status)));return;}'
+        'say("已弹出管理员确认窗口：请点「是」，等待放行完成…");'
+        'for(var i=0;i<80;i++){await new Promise(function(res){setTimeout(res,1500);});'
+        'var rd=null;try{var rr=await fetch("/api/firewall/result",{cache:"no-store"});rd=await rr.json();}catch(e){}'
+        'if(rd&&rd.state==="ok"){'
+        'var nc=null;try{var nr=await fetch("/api/netcheck",{cache:"no-store"});nc=await nr.json();}catch(e){}'
+        'var row=null;try{var cs=(nc&&nc.checks)||[];for(var j=0;j<cs.length;j++){if(cs[j].name==="入站规则（当前程序）"){row=cs[j];break;}}}catch(e){}'
+        'if(row&&row.ok===false){done(false,"放行脚本已执行，但自检仍未通过："+(row.summary||row.detail||"未知"));return;}'
+        'done(true,"放行完成，正在刷新诊断…");setTimeout(function(){location.reload();},700);return;}'
+        'if(rd&&rd.state==="fail"){done(false,"放行失败："+(rd.detail||"未知")+"；可右键以管理员运行 "+((d&&d.bat)||"防火墙脚本"));return;}'
+        '}'
+        'done(false,"等待管理员放行超时：请确认弹窗后点「重新生成」复查，或右键以管理员运行 "+((d&&d.bat)||"防火墙脚本"));return;}'
+        'if(kind==="recover"){say("正在重开播放端…");'
+        'var r2=await fetch("/api/audio/recover",{method:"POST"});var d2=await r2.json();'
+        'if(d2&&d2.ok){done(true,"已重开 "+(d2.restarted||0)+" 路播放端，正在刷新诊断…");'
+        'setTimeout(function(){location.reload();},900);return;}'
+        'done(false,"恢复失败："+((d2&&d2.error)||"未知"));return;}'
+        'done(false,"这个异常暂时没有可用的自动修复动作");'
+        '}catch(e){done(false,"修复失败："+(e.message||e));}}'
+        '(function(){'
+        'var pending=null,pendingBtn=null;'
+        'function target(btn){return document.getElementById(btn.getAttribute("data-target"));}'
+        'function toggle(btn){var sec=target(btn);if(!sec)return;'
+        'if(btn.classList.contains("abn")){say("此分区有异常，不能隐藏；双击可跳转到该分区",false);return;}'
+        'var hidden=sec.classList.toggle("is-hidden");'
+        'btn.classList.toggle("off",hidden);btn.setAttribute("aria-pressed",hidden?"false":"true");}'
+        'function jump(btn){var sec=target(btn);if(!sec)return;'
+        'sec.classList.remove("is-hidden");btn.classList.remove("off");'
+        'btn.setAttribute("aria-pressed","true");'
+        'try{sec.scrollIntoView({behavior:"smooth",block:"start"});}catch(e){sec.scrollIntoView();}'
+        'sec.classList.remove("flash");void sec.offsetWidth;sec.classList.add("flash");'
+        'setTimeout(function(){sec.classList.remove("flash");},1400);}'
+        'Array.prototype.forEach.call(document.querySelectorAll(".toc-btn"),function(btn){'
+        'btn.addEventListener("click",function(){'
+        'if(pending){clearTimeout(pending);pending=null;pendingBtn=null;return;}'
+        'pendingBtn=btn;'
+        'pending=setTimeout(function(){pending=null;var b=pendingBtn;pendingBtn=null;if(b)toggle(b);},230);'
+        '});'
+        'btn.addEventListener("dblclick",function(ev){ev.preventDefault();'
+        'if(pending){clearTimeout(pending);pending=null;pendingBtn=null;}'
+        'jump(btn);});'
+        '});'
+        '})();'
+        '</script>'
+    ) % (
+        summary,
+        ('<div class="meta">%s</div>' % "".join(chips)) if chips else "",
+        ('<div class="banners">%s</div>' % "".join(banners)) if banners else "",
+        ('<nav class="toc">%s</nav>' % "".join(toc)) if toc else "",
+        "".join(cards),
+        esc(text),
+    )
+    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>乐桥AUDIO MIXING 诊断</title>'
+            '<script>if(location.search.indexOf("embed=1")>=0)document.documentElement.classList.add("embed")</script>'
+            '<script src="/ui/kit.js"></script><style>' + css + '</style></head><body>'
+            + body + '</body></html>')
+
 class AudioMixingApi:
     """Thin logic layer; the HTTP handler only parses and serialises."""
+
+    # ★ 2.54.37（用户第 3 条）：「我要报官」每点一次就重新打包诊断包；加时间判定防止连点反复触发，
+    #   短时间内复用上次生成的诊断包（写入下载文件夹那份仍在且未过期时）。
+    REPORT_REUSE_WINDOW_S = 60.0
 
     def __init__(self, node, *, web=None, on_routes_changed: Callable[..., None] | None = None,
                  restart_argv: list[str] | None = None) -> None:
@@ -1119,6 +2089,12 @@ class AudioMixingApi:
         #   smart_link）。HTTP 服务是多线程的，并发点两张设备卡曾互相覆盖，
         #   8 个并发静音更新最终一条都不剩。所有 set_settings 串行执行。
         self._settings_lock = threading.RLock()
+        # ★ 2026-12-19「我要报官」：记住刚生成的诊断包路径，供「打开文件位置」按钮使用（不接受前端传路径）。
+        self._last_report_path = ""
+        # ★ 2.54.37：报官防连点——记录上次生成时间与完整结果，窗口内直接复用。
+        self._last_report_at = 0.0
+        self._last_report_result: dict[str, Any] | None = None
+        self._report_lock = threading.RLock()
         # ★ 2.46.29：端口保存后运行中的 config 会恢复旧值，但磁盘上是等待重启的
         #   新值。普通设置保存必须继续写待重启值，否则一次无关的频道/音量修改就会
         #   把新端口覆盖回旧值。None 表示当前没有待重启差异。
@@ -1128,12 +2104,186 @@ class AudioMixingApi:
         self.on_routes_changed = on_routes_changed
         # ★ 2026-11-01 用户：「修改端口号后自动重启」。
         #   这里存的是**重启时该带的命令行参数**：
-        #     · 桌面形态（启动器）→ []（无参数，启动器自己读配置、开面板）
+        #     · 桌面形态（启动器）→ []（启动器自己读配置、开面板）
         #     · exe serve          → ["serve", "--host", ...]（去掉端口参数，改读新配置）
         #     · 单元测试 / 双节点自检 → None（绝不允许自动重启，否则会把测试进程杀掉）
         self.restart_argv = None if restart_argv is None else [str(x) for x in restart_argv]
+        # ★ 2026-12-19 用户方案：高版本电脑自动把安装包给低版本；低版本收到后在版本号处
+        #   提示、由用户手动确认安装。package_provider 让高版本直接把当前 exe 作为安装包。
+        self.update_manager = updater.UpdateManager(
+            node, package_provider=self._frozen_exe_path,
+            phone_apk_provider=lambda: apk_path())
+        self._update_exit_scheduled = False
 
     # -- GET ---------------------------------------------------------------
+    def theme(self) -> dict[str, Any]:
+        """当前电脑主题（手机连接后按它跟随）；带 ts（最后一次改主题的时间）。"""
+        raw = getattr(self.node.config, "theme", None)
+        if not raw:
+            return {"theme": {}}
+        out = normalize_theme(raw)
+        try:
+            out["ts"] = int(raw.get("ts") or 0) if isinstance(raw, dict) else 0
+        except (TypeError, ValueError):
+            out["ts"] = 0
+        return {"theme": out}
+
+    def set_theme(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """控制台页面把当前主题同步上来（保存进配置，随后随信标发给手机）。
+
+        ★ 2.54.4：多电脑主题同步 —— 主题真的变了才刷新 ts（毫秒），没变保留原 ts，
+        手机/别的电脑按「最后一次主题颜色设置」的 ts 决定跟随谁。
+        """
+        theme = normalize_theme(payload)
+        raw_old = getattr(self.node.config, "theme", None)
+        old_ts = 0
+        old_norm: dict[str, Any] = {}
+        if isinstance(raw_old, dict) and raw_old:
+            try:
+                old_ts = int(raw_old.get("ts") or 0)
+            except (TypeError, ValueError):
+                old_ts = 0
+            old_norm = normalize_theme(raw_old)
+        ts = old_ts
+        if theme != old_norm:
+            ts = max(int(time.time() * 1000), old_ts + 1)
+        theme["ts"] = ts
+        self.node.config.theme = theme
+        try:
+            self.node.config.save()
+        except OSError as exc:
+            raise ApiError("保存主题失败：%s" % exc, 500)
+        return {"ok": True, "theme": theme}
+
+    # -- 自动化（★ 2026-12-19）--------------------------------------------
+    def automations(self, with_devices: bool = True) -> dict[str, Any]:
+        """自动化规则 + 一级/二级卡片选项 + 最近执行记录 + 当前真实可选设备卡片。"""
+        node = self.node
+        rules = automation.normalize_rules(getattr(node.config, "automations", None) or [])
+        empty_devices = {"bt": [], "p2p": [], "broadcast": [], "zones": [],
+                         "multi": {"outputs": [], "sources": []}}
+        try:
+            devices = (node.automation_live_devices(
+                need_bt=True, need_p2p=True, need_broadcast=True, need_multi=True, need_zone=True)
+                if with_devices else dict(empty_devices))
+        except Exception:
+            devices = dict(empty_devices)
+        try:
+            runs = node.automation_runs()
+        except Exception:
+            runs = []
+        try:
+            shortcuts = node.automation_shortcut_states()
+        except Exception:
+            shortcuts = {"shortcut1": False, "shortcut2": False, "shortcut3": False}
+        return {"automations": rules, "choices": automation.choices(),
+                "runs": runs, "devices": devices, "shortcuts": shortcuts}
+
+    def set_automations(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw = payload.get("automations")
+        if raw is None:
+            raw = []
+        try:
+            # ★ 2026-12-19：保存前校验每张设备卡片都必须是当前真实已连接/在线的设备。
+            rules = self.node.validate_automation_targets(raw)
+        except ValueError as exc:
+            raise ApiError(str(exc), 400)
+        self.node.config.automations = rules
+        try:
+            self.node.config.save(strict=True)
+        except OSError as exc:
+            raise ApiError("保存自动化失败：%s" % exc, 500)
+        # ★ 2.53：保存后让 WiFi 环境触发器立刻按当前连接状态重新求值（新规则马上生效）。
+        try:
+            self.node._env_wifi_last = None
+            self.node._env_wifi_poll_at = 0.0
+        except Exception:
+            pass
+        self.node.note("自动化已保存（%d 条）" % len(rules))
+        out = self.automations()
+        out["ok"] = True
+        return out
+
+    def run_automations(self, payload: dict[str, Any]) -> dict[str, Any]:
+        trigger = str(payload.get("trigger") or "").strip().lower()
+        if trigger not in ("startup", "shortcut1", "shortcut2", "shortcut3"):
+            raise ApiError("trigger 只能是 startup / shortcut1 / shortcut2 / shortcut3", 400)
+        try:
+            return self.node.run_automations(trigger, wait=False)
+        except ValueError as exc:
+            raise ApiError(str(exc), 400)
+
+    def share_automation_to_phone(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """把电脑端编辑好的一条自动化复制给在线手机（★ 2.54.17，用户第 7 条）。"""
+        node = self.node
+        rule_id = str(payload.get("rule_id") or "").strip()
+        rules = automation.normalize_rules(getattr(node.config, "automations", None) or [])
+        rule = next((r for r in rules if str(r.get("id") or "") == rule_id), None)
+        if rule is None:
+            raise ApiError("找不到这条自动化（可能已被删除）", 404)
+        phone_rule = automation.to_phone_rule(rule)
+        if phone_rule is None:
+            raise ApiError("这条自动化没有手机端能执行的步骤；手机支持：启动/WiFi 触发 + 点对点/广播/域动作", 400)
+        node_id = str(payload.get("node_id") or "").strip()
+        host = str(payload.get("host") or "").strip()
+        peer = None
+        try:
+            registry = getattr(node, "registry", None)
+            if registry is not None:
+                peer = registry.get(node_id) if node_id else None
+                if peer is None and host:
+                    peer = registry.resolve(host)
+        except Exception:
+            peer = None
+        online = getattr(peer, "online", True)
+        if callable(online):
+            online = online()
+        if peer is None or not bool(online):
+            raise ApiError("目标手机不在线", 404)
+        try:
+            platform = str(getattr(peer, "platform", "") or "").lower()
+            if not platform.startswith("android"):
+                raise ApiError("目标不是手机端（只能复制给手机）", 400)
+            target_id = str(getattr(peer, "node_id", "") or node_id)
+            target_host = str(getattr(peer, "host", "") or host)
+            target_name = str(getattr(peer, "name", "") or target_id or "手机")
+            audio_port = int(getattr(peer, "audio_port", 0) or proto.PORT_AUDIO)
+            share_id = uuid.uuid4().hex[:16]
+            # ★ 2.54.34：带目标 node_id（to）与 share_id/from_port —— 手机校验目标、单播回执、重试去重。
+            body = {
+                "t": "automation_share",
+                "share_id": share_id,
+                "to": target_id,
+                "from": str(getattr(node, "node_id", "") or ""),
+                "from_name": str(getattr(node, "name", "") or "电脑"),
+                "from_port": int(getattr(node.config, "discovery_port", 0)
+                                 or proto.PORT_DISCOVERY),
+                "ts": int(time.time() * 1000),
+                "rules": [phone_rule],
+            }
+            node.start_automation_share(share_id, target_id, target_name, target_host,
+                                        audio_port, body, str(rule.get("name") or ""))
+            try:
+                node.note("已向手机「%s」发送自动化「%s」，等待手机确认"
+                          % (target_name, rule.get("name") or rule_id))
+            except Exception:
+                pass
+            return {"ok": True, "sent": True, "rules": 1, "share_id": share_id,
+                    "target": target_name,
+                    "skipped_steps": max(0, len(rule.get("steps") or [])
+                                         - len(phone_rule.get("steps") or []))}
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise ApiError("发送失败：%s" % exc, 500)
+
+    def automation_share_status(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """★ 2.54.34：查询发到手机的自动化是否已被接收（手机回执自动化分享结果）。"""
+        share_id = str(payload.get("share_id") or "").strip()
+        if not share_id:
+            raise ApiError("缺少 share_id", 400)
+        return self.node.automation_share_status(share_id)
+
     def page_rev(self) -> str:
         """A fingerprint of the page being served right now.
 
@@ -1141,10 +2291,17 @@ class AudioMixingApi:
         so a fix could be invisible for hours with nothing on screen to say why. Each
         status response carries this, and the page reloads itself when it changes.
         """
+        cached = getattr(self, "_page_rev_cache", None)
+        if cached is not None:
+            return cached
         try:
-            return hashlib.sha1(index_html().encode("utf-8")).hexdigest()[:10]
+            # ★ 2.52.17：页面字符串在进程内是同一份，指纹只算一次即可；
+            #   原来每次 /api/status（面板每 800ms 一次）都对 28 万字符做一次 sha1。
+            cached = hashlib.sha1(index_html().encode("utf-8")).hexdigest()[:10]
         except Exception:
-            return ""
+            cached = ""
+        self._page_rev_cache = cached
+        return cached
 
     def status(self) -> dict[str, Any]:
         data = self.node.status()
@@ -1158,6 +2315,12 @@ class AudioMixingApi:
         # 版本号 + 构建时间必须每次刷新都带上：用户上次就是拿一个 7 小时前的旧 exe
         # 测了一整天，而面板上没有任何地方能让他发现这件事。
         data["build"] = self.build_info()
+        # ★ 2026-12-19 修：顶部快捷键高亮必须与实际启停一致 —— 每次轮询都带上真实状态，
+        #   前端据此同步（异步蓝牙失败回滚 / 另一个标签页点击也能立即反映）。
+        try:
+            data["shortcuts"] = self.node.automation_shortcut_states()
+        except Exception:
+            data["shortcuts"] = {"shortcut1": False, "shortcut2": False, "shortcut3": False}
         web = getattr(self, "web", None)
         raw = getattr(web, "raw", None) if web is not None else None
         data["raw_audio"] = raw.stats() if raw is not None else {
@@ -1305,6 +2468,13 @@ class AudioMixingApi:
                         "built_at": datetime.fromtimestamp(item.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
                     }
         text = "乐桥AUDIO MIXING v%s · %s · 构建于 %s" % (__version__, channel, build_time or "未知")
+        update = {}
+        try:
+            mgr = getattr(self, "update_manager", None)
+            if mgr is not None:
+                update = mgr.status()
+        except Exception:
+            update = {}
         return {
             "version": __version__,
             "channel": channel,
@@ -1312,7 +2482,70 @@ class AudioMixingApi:
             "path": str(path),
             "text": text,
             "newer": newer,
+            "update": update,
         }
+
+    # -- 局域网自动更新（★ 2026-12-19）-------------------------------------
+    def update_manifest(self) -> dict[str, Any]:
+        """高版本电脑提供给低版本电脑的更新清单（只读，不含本机路径）。"""
+        mgr = getattr(self, "update_manager", None)
+        if mgr is None:
+            return {"ok": False, "package_ready": False, "error": "更新管理器未初始化"}
+        return mgr.manifest()
+
+    def update_package_path(self) -> Path | None:
+        mgr = getattr(self, "update_manager", None)
+        return mgr.serving_package_path() if mgr is not None else None
+
+    def update_apk_path(self) -> Path | None:
+        """★ 2026-12-19：提供给手机（和缓存新版的其它电脑）的 APK 路径。"""
+        mgr = getattr(self, "update_manager", None)
+        return mgr.serving_apk_path() if mgr is not None else None
+
+    def update_phone_apk_info(self) -> dict[str, Any]:
+        mgr = getattr(self, "update_manager", None)
+        return mgr.phone_apk_info() if mgr is not None else {"ok": False, "package_ready": False}
+
+    def update_status(self) -> dict[str, Any]:
+        mgr = getattr(self, "update_manager", None)
+        return mgr.status() if mgr is not None else {"state": "idle", "available": False}
+
+    def _schedule_update_exit(self) -> None:
+        """更新助手已启动：让这次 HTTP 响应发完，然后退出，让助手替换 exe 并重启。"""
+        if self._update_exit_scheduled:
+            return
+        self._update_exit_scheduled = True
+
+        def exit_soon() -> None:
+            time.sleep(1.0)
+            os._exit(0)
+
+        threading.Thread(target=exit_soon, name="audiomixing-update-exit", daemon=True).start()
+
+    def install_update(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """用户在版本号区域点「确认安装并重启」后调用：校验并启动独立更新助手。"""
+        mgr = getattr(self, "update_manager", None)
+        if mgr is None:
+            return {"ok": False, "error": "更新管理器未初始化"}
+        if mgr.pending() is None:
+            raise ApiError("还没有收到更新包，请等待局域网里的高版本设备传过来", 400)
+        if sys.platform != "win32":
+            return {"ok": False, "error": "自动安装只支持 Windows 电脑"}
+        if not self._is_frozen():
+            return {"ok": False, "error": "当前是源码运行，不能自动替换程序；请手动安装更新包"}
+        target = self._frozen_exe_path()
+        if target is None or not target.is_file():
+            return {"ok": False, "error": "找不到当前程序 exe 的位置，无法自动替换"}
+        args: list[str] = []
+        if self.restart_argv:
+            args = self._strip_port_args(list(self.restart_argv))
+            if args and args[0] != "serve":
+                args = []
+        out = mgr.install_pending(target_exe=target, pid=os.getpid(),
+                                  relaunch_args=args, cwd=str(target.parent))
+        if out.get("ok"):
+            self._schedule_update_exit()
+        return out
 
     def guide(self) -> dict[str, Any]:
         """「🚀 快速上手」四步自检：每步给结论 + 一键修。
@@ -1328,29 +2561,28 @@ class AudioMixingApi:
         local = st.get("local") or {}
         steps: list[dict[str, Any]] = []
 
-        # ---- 第 1 步：采集源到底有没有声音？ ----
+        # ---- 第 1 步：电脑能采到声音吗？ ----
         live = [s for s in cap["sources"] if s["state"] == "ok"]
         stalled = cap["stalled"]
         candidates = cap["candidates"]
         actions: list[dict[str, Any]] = []
         if live:
             worst_age = max((s.get("last_data_age_s") or 0.0) for s in live)
-            text = "正在采集：%s —— %.1f 秒前还有数据 ✓" % (
-                "、".join(s["name"] for s in live), worst_age)
+            text = "电脑能采到声音：%s ✓" % "、".join(s["name"] for s in live)
             detail = ""
             # 有数据 ≠ 有声音：真声卡的环回在没人放声音时也会一直给静音块。
             # 所以再报一句电平，用户才知道"现在到底有没有声音在走这条路"。
             playing = bool(local.get("enabled")) and not local.get("error") \
                 and int(local.get("frames") or 0) > 0
             if playing and not float(local.get("peak") or 0.0):
-                detail = ("不过电平一直是 0 —— 如果你的游戏/音乐正在放，说明声音走的是另一块设备，"
-                          "把系统的输出设备也切到这块，或在「频道」的「音源」里改选声音真正在走的那一块。")
-            steps.append({"id": "capture", "n": 1, "title": "采集源到底有没有声音？",
+                detail = ("不过现在是静音：如果电脑正在放歌/视频，说明声音从另一块设备出来了 —— "
+                          "在「广播」页的音源里换成正在出声的那一块。")
+            steps.append({"id": "capture", "n": 1, "title": "电脑能采到声音吗？",
                           "state": "ok", "text": text, "detail": detail, "actions": []})
         elif stalled:
             worst = max(stalled, key=lambda s: float(s.get("last_data_age_s") or 999.0))
             text = ("采不到声音：「%s」%s。" % (worst["name"], worst.get("reason") or "现在没有数据")
-                    + "虚拟声卡空转时就是采不到 —— 换成一块真有声音的设备。")
+                    + "换一块真有声音的设备就行。")
             actions.append({"label": "🔧 一键换到有声音的设备", "api": "/api/guide/fix",
                             "payload": {"action": "fix_broadcast"}, "kind": "primary"})
             for cand in candidates[:6]:
@@ -1365,10 +2597,9 @@ class AudioMixingApi:
                 actions.insert(1, {"label": "先验一下候选设备（每块 2 秒）",
                                    "api": "/api/guide/fix",
                                    "payload": {"action": "probe_all"}, "kind": "ghost"})
-            steps.append({"id": "capture", "n": 1, "title": "采集源到底有没有声音？",
+            steps.append({"id": "capture", "n": 1, "title": "电脑能采到声音吗？",
                           "state": "bad", "text": text,
-                          "detail": ("试采候选设备要 2 秒左右；标「未验证」的可以先换过去，"
-                                     "换完这一步会自己重新判定。"),
+                          "detail": "不想挑就点第一个按钮，会自动换到有声音的那块并重新检查。",
                           "actions": actions})
         else:
             # 没在采集：分开说"还没打开"和"开了但设备还没起来"，否则用户会以为是自己没开。
@@ -1381,18 +2612,18 @@ class AudioMixingApi:
                 sw = cap.get("switch") or {}
                 if sw and float(sw.get("age_s") or 9999) < 20:
                     # 刚刚自动换过设备：这时候"还没起来"是正常的，直接说清发生了什么。
-                    text = ("刚刚自动把音源从「%s」换成了「%s」（%s）—— 正在重新开始采集，"
-                            "两秒后点「重新检查」看结果。" % (
-                                sw.get("from") or "?", sw.get("to") or "?", sw.get("why") or ""))
-                    detail = "这次切换已经写进配置，下次启动不会再走那块坏设备。"
+                    text = ("刚自动把音源从「%s」换成了「%s」，正在重新开始采集 —— "
+                            "等两秒点「重新检查」。" % (
+                                sw.get("from") or "?", sw.get("to") or "?"))
+                    detail = "这次切换已经记进配置，下次不会再走那块没声音的设备。"
                 else:
-                    text = ("「%s」已经开着，但采集设备还没起来 —— 等两秒再点「重新检查」；"
-                            "如果一直是这样，看第 2 步的音源是不是配错了。" % "、".join(wanted))
+                    text = ("「%s」开着，但声音还没采到 —— 等两秒点「重新检查」；"
+                            "一直这样就点亮下面按钮修一下。" % "、".join(wanted))
                     detail = ""
             else:
-                text = "现在没有在采集任何设备（「广播我的声音」和「本机广播监听」都没开）。"
-                detail = "开了之后这一台电脑的声音才有东西可发。"
-            steps.append({"id": "capture", "n": 1, "title": "采集源到底有没有声音？",
+                text = "还没开始采声音 —— 点下面按钮就会打开广播并开始采集电脑声音。"
+                detail = ""
+            steps.append({"id": "capture", "n": 1, "title": "电脑能采到声音吗？",
                           "state": "warn", "text": text, "detail": detail,
                           "actions": [{"label": "打开广播并开始采集", "api": "/api/guide/fix",
                                        "payload": {"action": "fix_broadcast"}, "kind": "primary"}]})
@@ -1401,28 +2632,27 @@ class AudioMixingApi:
         name = str((st.get("node") or {}).get("name") or "本机")
         warnings = [w for w in (channel.get("warnings") or []) if w.get("scope") != "capture"]
         if not channel.get("broadcast"):
-            steps.append({"id": "send", "n": 2, "title": "声音发得出去吗？", "state": "bad",
-                          "text": "「广播我的声音」没开 —— 这台电脑的声音不会发给任何人。",
+            steps.append({"id": "send", "n": 2, "title": "声音发给手机了吗？", "state": "bad",
+                          "text": "电脑还没开始广播 —— 手机听不到电脑的声音。",
                           "detail": "", "actions": [{"label": "一键打开广播", "api": "/api/guide/fix",
                                                      "payload": {"action": "fix_broadcast"},
                                                      "kind": "primary"}]})
         elif channel.get("will_send"):
             who = "、".join(channel.get("live") or []) or "?"
             if int(channel.get("receivers") or 0):
-                steps.append({"id": "send", "n": 2, "title": "声音发得出去吗？", "state": "ok",
-                              "text": "广播正在发出声音（采的是「%s」），局域网里有 %d 台设备能收到 ✓"
+                steps.append({"id": "send", "n": 2, "title": "声音发给手机了吗？", "state": "ok",
+                              "text": "电脑声音正在广播（采的是「%s」），有 %d 台设备在线能收到 ✓"
                                       % (who, int(channel.get("receivers") or 0)),
                               "detail": "", "actions": []})
             else:
-                steps.append({"id": "send", "n": 2, "title": "声音发得出去吗？", "state": "warn",
-                              "text": "广播正在发出声音（采的是「%s」），但局域网上现在 0 台设备在线 —— "
-                                      "还没有人听得到。" % who,
-                              "detail": "声音这一半已经好了；下一步解决「谁来收」：两台设备要互相看得见（第 3 步）。",
+                steps.append({"id": "send", "n": 2, "title": "声音发给手机了吗？", "state": "warn",
+                              "text": "电脑声音已经准备好了，但现在没看到手机在线 —— 看第 3 步。",
+                              "detail": "手机上点「📻 听广播」就能收到电脑的声音。",
                               "actions": []})
         elif not int(channel.get("receivers") or 0) and channel.get("live"):
-            steps.append({"id": "send", "n": 2, "title": "声音发得出去吗？", "state": "bad",
-                          "text": "就算有音源也没有可发的对象：局域网上现在 0 台设备在线。",
-                          "detail": "先看第 3 步 —— 两台设备要互相看得见才谈得上发声音。",
+            steps.append({"id": "send", "n": 2, "title": "声音发给手机了吗？", "state": "bad",
+                          "text": "还没有手机在线，声音暂时没处可发。",
+                          "detail": "先看第 3 步：让手机和电脑互相看得见。",
                           "actions": []})
         else:
             # 注意优先级：没有音源比"没有听众"更根本，先说这一条。
@@ -1434,13 +2664,13 @@ class AudioMixingApi:
                 reasons = "；".join("「%s」%s" % (e.get("name"), e.get("reason") or "现在不可用")
                                    for e in broken)
             elif not (channel.get("live") or []):
-                reasons = "现在配置的音源一块都没在出声音（也可能是采集设备还没起来）"
+                reasons = "现在选的音源没有声音（采集设备可能还没起来）"
             else:
-                reasons = "现在配置的音源一个都用不了"
-            detail = "点下面的按钮：清掉用不了的音源、换到本机默认输出、并打开广播。"
+                reasons = "现在选的音源一个都用不了"
+            detail = "点下面的按钮：自动清掉用不了的音源、换成电脑默认声卡并打开广播。"
             if not int(channel.get("receivers") or 0):
-                detail += "另外，局域网上现在 0 台设备在线 —— 修好音源之后还需要有人能收到（看第 3 步）。"
-            steps.append({"id": "send", "n": 2, "title": "声音发得出去吗？", "state": "bad",
+                detail += "另外现在还没有手机在线（看第 3 步）。"
+            steps.append({"id": "send", "n": 2, "title": "声音发给手机了吗？", "state": "bad",
                           "text": "广播没有音源，一个字节都不会发。" + reasons,
                           "detail": detail,
                           "actions": [{"label": "🔧 一键修广播", "api": "/api/guide/fix",
@@ -1450,21 +2680,19 @@ class AudioMixingApi:
         peers = [p for p in (st.get("peers") or [])
                  if p.get("online") and not p.get("local") and p.get("node_id") != (st.get("node") or {}).get("id")]
         if peers:
-            steps.append({"id": "lan", "n": 3, "title": "局域网里能看到别的设备吗？", "state": "ok",
-                          "text": "看到 %d 台：%s ✓" % (
+            steps.append({"id": "lan", "n": 3, "title": "能看到手机吗？", "state": "ok",
+                          "text": "已经看到 %d 台设备：%s ✓" % (
                               len(peers),
                               "、".join("%s（%s）" % (p.get("name"), p.get("host")) for p in peers[:6])),
                           "detail": "", "actions": []})
         else:
             steps.append({
-                "id": "lan", "n": 3, "title": "局域网里能看到别的设备吗？", "state": "bad",
-                "text": "一台都没看到 —— 两台设备互相看不见时，声音一定发不过去。",
-                "detail": ("按可能性从高到低排查：① 两台设备不在同一个 Wi-Fi（手机连了 4G/5G 或访客网络）；"
-                           "② 路由器开了「AP 隔离 / 客户端隔离」；③ 电脑防火墙拦了入站 UDP（发现广播收不到）；"
-                           "④ 手机上的 App 没打开（只打开网页的手机不是一个节点，永远不会出现在这里）；"
-                           "⑤ 这台电脑有多个网卡/VPN，发现广播走错了网卡。"),
+                "id": "lan", "n": 3, "title": "能看到手机吗？", "state": "bad",
+                "text": "还没看到手机 —— 检查这 3 点：① 手机和电脑连同一个 Wi-Fi；② 手机打开乐桥 App；③ 电脑防火墙放行。",
+                "detail": ("如果手机只是开了网页，那不算一台设备，要打开 App。"
+                           "还是看不到就点下面「防火墙自检」，按提示放行。"),
                 "actions": [
-                    {"label": "🧱 本机防火墙自检（约 5 秒）", "api": "/api/netcheck", "kind": "ghost"},
+                    {"label": "🧱 检查防火墙（约 5 秒）", "api": "/api/netcheck", "kind": "ghost"},
                     {"label": "放行并清理旧规则（需管理员）", "api": "/api/firewall", "kind": "ghost"},
                 ]})
 
@@ -1486,11 +2714,10 @@ class AudioMixingApi:
         where = ("从「%s」采出去" % tone_device) if tone_device else "走本机默认输出"
         url = self.phone_listen_url()
         steps.append({
-            "id": "tone", "n": 4, "title": "放一段测试音，让人耳确认", "state": "manual",
-            "text": ("点下面的按钮：这台电脑会响 2 秒 440Hz 蜂鸣（%s），同时把它送给正在收听的人。" % where),
-            "detail": ("手机上点「📻 听广播」，或者手机浏览器打开 %s 也能听到（不用装 App）—— "
-                       "听到了说明整条链路是通的 ✓。没听到：先看手机端的「🩺 诊断」，"
-                       "再回来确认第 1 步（电脑这边到底采到声音没有）。" % (url or "这个页面的地址 + /listen")),
+            "id": "tone", "n": 4, "title": "听一下测试音", "state": "manual",
+            "text": "点一下播放 2 秒测试音，手机或耳机里能听到就说明整条链路通了。",
+            "detail": ("手机上点「📻 听广播」；不想装 App 就用手机浏览器打开 %s 也能听。"
+                       "没听到就回第 1 步看电脑有没有采到声音。" % (url or "面板上的网址 + /listen")),
             "actions": [{"label": "🔔 播放测试音（2 秒）", "api": "/api/test-tone",
                          "payload": payload, "kind": "primary"}]})
 
@@ -1500,7 +2727,7 @@ class AudioMixingApi:
         if ready:
             summary = ("可以用了 ✓ 手机上点「📻 听广播」，或点「🎧 收听 %s」。" % name)
         else:
-            summary = "还有 %d 步没过 —— 按上面的按钮修一下，再点「重新检查」。" % len(problems)
+            summary = ("还有 %d 步没过 —— 点对应的按钮修一下，再点「重新检查」。" % len(problems))
         return {
             "steps": steps,
             "summary": summary,
@@ -1737,7 +2964,8 @@ class AudioMixingApi:
         #   规则绑的程序路径里根本没有 "avelink" 这串字（连 "AudioMixing" 都不含它），
         #   所以**一条规则都匹配不到**，现场就是「入站 TCP 放行 ✗ / 入站 UDP 放行 ✗」
         #   永远红着，用户点多少次「放行防火墙」都不会变。
-        #   现在按**规则名**取（新版 乐桥AUDIO MIXING* / 旧版 WaveLink*），并把绑定的
+        #   现在按**规则名**取（新版 乐桥AUDIO MIXING* / 旧版 WaveLink* / Windows 自动规则
+        #   audiomixing-*.exe），并把绑定的
         #   程序路径一起读回来 —— 只有这样才能回答"覆盖的是不是当前这份 exe"。
         #
         # ★ 2026-10-27 用户：「用户如果和我一样拥有大量近似版本，应该也会这样子」。
@@ -1754,23 +2982,34 @@ class AudioMixingApi:
             real = ""
         is_exe = real.lower().endswith(".exe")
 
-        rules = ps(
-            "Get-NetFirewallRule -DisplayName 'Audio Mixing*','WaveLink*' "
-            "-ErrorAction SilentlyContinue | ForEach-Object { "
-            "$p = $_ | Get-NetFirewallPortFilter; "
-            "$a = $_ | Get-NetFirewallApplicationFilter; "
-            "$prog = ''; if ($a) { $prog = [string]$a.Program }; "
-            "if ($_.Direction -eq 'Inbound') { "
-            "$_.DisplayName + '|' + $prog + '|' + $p.Protocol + '|' + "
-            "$_.Action + '|' + $_.Enabled + '|' + $_.Profile } }")
-        parsed: list[dict[str, str]] = []
-        for raw in rules.splitlines():
-            parts = [part.strip() for part in raw.split("|")]
-            if len(parts) >= 5:
-                parsed.append({"name": parts[0], "program": parts[1], "protocol": parts[2],
-                               "action": parts[3], "enabled": parts[4],
-                               "profile": parts[5] if len(parts) > 5 else ""})
-        allowed = [r for r in parsed if r["action"].lower() == "allow"]
+        # ★ 2.54.18：规则一多（现场 46 条）逐条 `$_ | Get-NetFirewallPortFilter` 要 ~18 秒，
+        #   把 /diagnose 拖过 20 秒。
+        # ★ 2.54.30：把 'audiomixing*'（Windows 弹窗自动规则）也纳入，并按 ApplicationFilter /
+        #   PortFilter 取 Program/Protocol。
+        # ★ 2.54.32：现场（Windows 10 测试机）一键修复后批处理确认规则已建，但本查询整表建哈希
+        #   在 Win10/非管理员下可能无输出/报错，旧代码丢弃 stderr 把它当成“0 条规则”。
+        #   改走 netcheck.firewall_rules_snapshot()：PowerShell 逐条 try/catch + QUERY_ERROR 标记 +
+        #   netsh 全量入站文本兜底；两者都失败时明确报“查询失败”，不再误报“没有任何规则”。
+        from .netcheck import firewall_rules_snapshot
+
+        snap = firewall_rules_snapshot()
+        parsed: list[dict[str, str]] = [dict(r) for r in (snap.get("rules") or [])]
+        query_error = str(snap.get("error") or "")
+        rules_source = str(snap.get("source") or "")
+
+        def _action_allow(value: str) -> bool:
+            text = str(value or "").strip().lower()
+            return text in ("allow", "2") or "allow" in text or "允许" in text
+
+        def _proto_norm(value: str) -> str:
+            text = str(value or "").strip().upper()
+            if text in ("6", "TCP") or "TCP" in text:
+                return "TCP"
+            if text in ("17", "UDP") or "UDP" in text:
+                return "UDP"
+            return text
+
+        allowed = [r for r in parsed if _action_allow(r.get("action") or "")]
 
         # 当前的网络类型（Public / Private / Domain）。规则只覆盖 Domain 时不等于
         # 在公用 Wi-Fi 上放行；以前完全没看 Profile。
@@ -1785,13 +3024,21 @@ class AudioMixingApi:
                 current_profiles.add(category)
 
         def rule_enabled(rule: dict[str, str]) -> bool:
-            return str(rule.get("enabled") or "").strip().lower() in ("true", "1", "yes")
+            text = str(rule.get("enabled") or "").strip().lower()
+            return text in ("true", "1", "yes", "是") or "yes" in text
 
         def rule_profile_covers(rule: dict[str, str]) -> bool:
             text = str(rule.get("profile") or "").strip().lower()
-            if not text or text == "any" or not current_profiles:
+            if not text or text in ("any", "任何", "所有", "0", "2147483647") or not current_profiles:
                 return True
-            parts = {part for part in text.replace(",", " ").split() if part}
+            if text.isdigit():
+                # 个别系统把 Profile 枚举输出成位掩码（Domain=1 / Private=2 / Public=4）
+                bits = int(text)
+                parts = {name for bit, name in ((1, "domain"), (2, "private"), (4, "public"))
+                         if bits & bit}
+            else:
+                norm = text.replace("域", "domain").replace("专用", "private").replace("公用", "public")
+                parts = {part for part in norm.replace(",", " ").split() if part}
             return bool(parts & current_profiles)
 
         def norm_program(value: str) -> str:
@@ -1811,9 +3058,9 @@ class AudioMixingApi:
 
         current_rules = [r for r in allowed if is_current(r)]
         current_enabled = [r for r in current_rules if rule_enabled(r)]
-        tcp = any(r["protocol"].upper() == "TCP" and rule_profile_covers(r)
+        tcp = any(_proto_norm(r.get("protocol") or "") == "TCP" and rule_profile_covers(r)
                   for r in current_enabled)
-        udp = any(r["protocol"].upper() == "UDP" and rule_profile_covers(r)
+        udp = any(_proto_norm(r.get("protocol") or "") == "UDP" and rule_profile_covers(r)
                   for r in current_enabled)
 
         # 历史规则：当前路径以外的全部规则。只保留计数 + 最多 5 条示例，
@@ -1850,7 +3097,10 @@ class AudioMixingApi:
 
         profile_cn = {"public": "公用", "private": "专用", "domain": "域"}
         profile_text = "、".join(profile_cn.get(p, p) for p in sorted(current_profiles)) or "当前网络"
-        if not is_exe:
+        if not parsed and query_error:
+            rule_ok = False
+            summary = "防火墙规则查询失败：%s" % query_error
+        elif not is_exe:
             rule_ok: bool | None = None
             summary = "脚本方式启动（不是 exe），防火墙规则只对 exe 有意义"
         elif tcp and udp:
@@ -1879,7 +3129,7 @@ class AudioMixingApi:
             history_text = "；历史规则 %d 条（%d 个路径，%d 个文件已不存在）" % (
                 len(historical), len(history_paths), missing_files)
         detail = summary + history_text
-        if rule_ok is False:
+        if rule_ok is False and not query_error:
             detail += ("。点「放行防火墙」会清理旧版本规则，并为当前程序重建 TCP/UDP；"
                        "也可以右键托盘图标 →「放行防火墙（需管理员）」")
         add("入站规则（当前程序）", rule_ok, detail, summary=summary, meta={
@@ -1888,6 +3138,8 @@ class AudioMixingApi:
             "covered": {"tcp": tcp, "udp": udp},
             "profiles": sorted(current_profiles),
             "rules_seen": len(parsed),
+            "query_source": rules_source,
+            "query_error": query_error,
             "current_rules": [
                 {"name": r["name"], "protocol": r["protocol"],
                  "profile": r["profile"], "enabled": rule_enabled(r)}
@@ -1914,6 +3166,18 @@ class AudioMixingApi:
                 "脚本方式启动（不是 exe）：%s —— 防火墙规则只对 exe 有意义" % real)
         else:
             add("当前程序路径", False, "读不到")
+
+        # ★ 2.54.31：把默认路由/跃点、系统代理、hosts、DNS 也列进网络自检（只读）。
+        #   用户怀疑「网络调度」导致游戏/其他软件连不上时，先看这里是不是外部
+        #   VPN/加速器/代理/自定义 hosts 在左右选路；本程序不修改这些系统设置。
+        try:
+            from .netcheck import network_schedule_checks
+
+            for row in network_schedule_checks():
+                add(str(row.get("name") or "网络调度"), row.get("ok"),
+                    str(row.get("detail") or ""))
+        except Exception as exc:
+            add("网络调度（默认路由/代理/hosts）", None, "读取失败：%s" % exc)
 
         out["ok"] = all(c["ok"] for c in out["checks"] if c["ok"] is not None)
         return out
@@ -1959,15 +3223,32 @@ class AudioMixingApi:
             node.config.save(strict=True)
         except OSError as exc:
             raise ApiError("保存「常开」名单失败：%s" % exc, 500)
+        def _bt_reset(with_guard: bool) -> None:
+            # ★ 2.54：让引擎停掉旧 A2DP 峰值表/心跳并挂保护窗，避免这次重启被引擎的
+            #   「手机重连自动重启」再拆一次（用户反馈重启后仍一顿一顿的另一半原因）。
+            fn = getattr(node, "bt_runtime_reset", None)
+            if callable(fn):
+                try:
+                    fn(device_id, guard_s=30.0 if with_guard else 0.0)
+                except Exception:
+                    pass
+
         if restart:
             # 先真正断开并等旧助手退出，再按「打开」的链路重新挂一个。
             # always_off 现在会给 WinRT conn.Close() 留时间；旧进程仍活着时绝不能
             # 再启动一个助手，否则两个 A2DP 连接会继续互相抢占。
+            _bt_reset(True)
             stopped = bluetooth.always_off(device_id)
             if not stopped.get("ok", False):
                 return {"ok": False, "restarted": False,
                         "state": stopped.get("state") or "busy",
                         "error": stopped.get("error") or "旧蓝牙连接尚未退出"}
+            # ★ 2.54：重启要等价于「关闭再打开」——等旧链路真正释放再重挂，
+            #   不要刚关 0.8 秒就 Open（真机表现：重启无效，手动关闭再打开才恢复）。
+            try:
+                bluetooth.wait_link_released(device_id)
+            except Exception:
+                pass
             result = bluetooth.always_on(device_id)
             result["restarted"] = True
             if result.get("ok"):
@@ -1976,7 +3257,9 @@ class AudioMixingApi:
                 "重启后没能挂上常驻接收端：%s" % (result.get("state") or "未知原因"))
             return result
         if not on:
+            _bt_reset(False)
             return dict(bluetooth.always_off(device_id), ok=True)
+        _bt_reset(True)
         result = bluetooth.always_on(device_id)
         if result.get("ok"):
             return result
@@ -1999,6 +3282,12 @@ class AudioMixingApi:
           的端点；这个接口是用户可点的兜底，作用等同手动切换一次输出。
         """
         return self.node.recover_audio()
+
+    def firewall_result(self) -> dict[str, str]:
+        """★ 2.54.31：一键修复放行防火墙的完成状态（供诊断页轮询后自动刷新）。"""
+        from .tray import firewall_result_state
+
+        return firewall_result_state()
 
     def diagnose(self) -> dict[str, Any]:
         """把所有和"传不了声音"有关的状态汇成一份纯文本报告。
@@ -2039,6 +3328,17 @@ class AudioMixingApi:
                              "请关掉现在这个，双击新的那个" % (
                                  build["newer"]["name"], build["newer"]["built_at"],
                                  build.get("version")))
+            upd = build.get("update") or {}
+            if upd.get("available"):
+                lines.append("★ 已收到局域网更新包：v%s（来自「%s」，SHA256 已校验，%s 字节）"
+                             "—— 请在「设置 → 版本与运行」点「确认安装并重启」" % (
+                                 upd.get("version") or "?",
+                                 upd.get("source_name") or "局域网设备",
+                                 upd.get("size") or 0))
+            elif upd.get("state") == "downloading":
+                lines.append("正在接收局域网更新包：v%s（来自「%s」，%s%%）" % (
+                    upd.get("version") or "?", upd.get("source_name") or "局域网设备",
+                    upd.get("progress") or 0))
         except Exception as exc:
             lines.append("版本读取失败: %s: %s" % (type(exc).__name__, exc))
 
@@ -2670,6 +3970,94 @@ class AudioMixingApi:
                         "不包含任何音频内容。\n")
         return buf.getvalue(), "AudioMixing-诊断包-%s.zip" % stamp
 
+    def report_package(self) -> dict[str, Any]:
+        """「我要报官」：自动打包诊断包写入系统「下载」文件夹 + 剪贴板写入 QQ 群号。
+
+        ★ 2.54.37：短时间内（REPORT_REUSE_WINDOW_S，默认 60 秒）重复点击不再重新打包，
+        直接复用上次生成且仍存在的诊断包；用户删掉文件或超过窗口才重新生成。
+        """
+        now = time.monotonic()
+        with self._report_lock:
+            last_path = str(getattr(self, "_last_report_path", "") or "")
+            last_result = getattr(self, "_last_report_result", None)
+            last_age = now - float(getattr(self, "_last_report_at", 0.0) or 0.0)
+            window = float(getattr(self, "REPORT_REUSE_WINDOW_S", 60.0) or 0.0)
+            if (last_path and os.path.isfile(last_path) and last_result is not None
+                    and 0.0 <= last_age <= window):
+                result = dict(last_result)
+                result["reused"] = True
+                result["age_s"] = round(last_age, 1)
+                copied = False
+                try:
+                    copied = _set_clipboard_text(REPORT_QQ)
+                except Exception:
+                    copied = False
+                result["copied"] = bool(copied)
+                result["path"] = last_path
+                result["filename"] = Path(last_path).name
+                return result
+            data, name = self.diagnose_bundle()
+            saved_path = ""
+            save_err = ""
+            try:
+                folder = _downloads_dir()
+                target = folder / name
+                if target.exists():
+                    stem, suffix = target.stem, target.suffix
+                    for idx in range(2, 100):
+                        alt = folder / ("%s-%d%s" % (stem, idx, suffix))
+                        if not alt.exists():
+                            target = alt
+                            break
+                target.write_bytes(data)
+                saved_path = str(target)
+            except Exception as exc:
+                save_err = str(exc)
+            copied = False
+            try:
+                copied = _set_clipboard_text(REPORT_QQ)
+            except Exception:
+                copied = False
+            if saved_path:
+                self._last_report_path = saved_path
+            result = {
+                "ok": bool(saved_path),
+                "filename": Path(saved_path).name if saved_path else name,
+                "path": saved_path,
+                "bytes": len(data),
+                "copied": bool(copied),
+                "clip_text": REPORT_QQ,
+                "message": REPORT_MESSAGE,
+                "reused": False,
+                "age_s": 0.0,
+            }
+            if save_err:
+                result["error"] = "保存诊断包失败：%s" % save_err
+            if result.get("ok"):
+                self._last_report_at = now
+                self._last_report_result = dict(result)
+            return result
+
+    def open_last_report(self) -> dict[str, Any]:
+        """「我要报官」弹窗里的「打开文件位置」：在资源管理器里定位刚生成的诊断包。"""
+        path = str(getattr(self, "_last_report_path", "") or "")
+        if not path or not os.path.isfile(path):
+            return {"ok": False, "error": "还没有生成诊断包，请先点「我要报官」重新打包"}
+        try:
+            if sys.platform == "win32":
+                import subprocess
+
+                subprocess.Popen(["explorer.exe", "/select,%s" % os.path.normpath(path)])
+                return {"ok": True, "path": path}
+            folder = os.path.dirname(path)
+            opener = getattr(os, "startfile", None)
+            if callable(opener):
+                opener(folder)
+                return {"ok": True, "path": path}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "path": path}
+        return {"ok": False, "error": "当前系统不支持自动打开文件夹", "path": path}
+
     def monitor(self) -> dict[str, Any]:
         """一条一条的流向：谁给谁，走哪个通道，多少数据，延迟多少。
 
@@ -2681,6 +4069,12 @@ class AudioMixingApi:
         node = self.node
         status = self.status()
         flows: list[dict[str, Any]] = []
+        try:
+            zone_active = bool(node._zone_active())
+            zone_mode = str(node._zone_mode() or "")
+        except Exception:
+            zone_active, zone_mode = False, ""
+        zone_label = ("私域" if zone_mode == "private" else "公域") if zone_active else ""
 
         # 手机经 Wi-Fi 送进来，播放到本机。
         # 数据量来自网络音源自己的计数，速率用它和上一次采样的差值算。
@@ -2809,6 +4203,9 @@ class AudioMixingApi:
             # 把广播显示成点对点，而真正的广播流一条都不显示。
             is_channel = str(rid).startswith("channel") or str(
                 info.get("route_id") or "").startswith("channel")
+            # ★ 2.54.17（用户第 9 条）：域开启后点对点/广播已禁用；旧点对点残留发送端不显示。
+            if zone_active and not is_channel:
+                continue
             raw_state = str(info.get("state") or "")
             target = str(info.get("target") or info.get("peer") or "")
             host = str(info.get("host") or "")
@@ -2839,6 +4236,20 @@ class AudioMixingApi:
             route_key = str(rid).split("|", 1)[0]
             stale = bool(live_ids) and not is_channel and route_key not in live_ids
             if is_channel:
+                if zone_active:
+                    # ★ 2.75（用户第 6 条）：域里的全双工发送不是广播，通道列写「域」。
+                    flows.append({
+                        "from": source_label,
+                        "to": ("%s内设备（%s）" % (zone_label, target)) if zone_label else "域内设备",
+                        "channel": "域",
+                        "state": "正在域内发声",
+                        "bytes": amount,
+                        "rate_kbps": rate,
+                        "latency_ms": None,
+                        "detail": ("%s内全双工自动互通" % (zone_label or "域"))
+                                  + (("，" + where) if where else ""),
+                    })
+                    continue
                 flows.append({
                     "disconnect": "broadcast",
                     "hint": "停止广播",
@@ -2928,6 +4339,8 @@ class AudioMixingApi:
             #   route_id 可能是 "a,b" 这种多路由拼接，所以按逗号拆开再挑具名的那条。
             stream_routes = [x for x in str(stream.get("route_id") or "").split(",") if x]
             named_routes = [x for x in stream_routes if not x.startswith("channel")]
+            zone_stream = bool(zone_active and not named_routes
+                               and any(x.startswith("channel") for x in stream_routes))
             row: dict[str, Any] = {
                 "from": str(stream.get("node_name") or stream.get("source") or "其它电脑"),
                 "to": "本机",
@@ -2938,7 +4351,8 @@ class AudioMixingApi:
                 #   老注释说"协议里不带这个信息所以不猜"，其实**归属已经算出来了**（上面 named_routes）：
                 #   命中的是具名路由 = 点对点；只落进频道（通配）那条 = 广播。
                 #   一律写"点对点/广播"只会让用户以为把点对点当成广播处理了。
-                "channel": "点对点" if named_routes else "广播",
+                # ★ 2.75（用户第 6 条）：域内全双工流写「域」，不再写成广播。
+                "channel": ("域" if zone_stream else ("点对点" if named_routes else "广播")),
                 # ★ 2026-11-03（图3）：状态原来写死"正在接收"，只要缓冲区对象还在就是
                 #   正在接收，哪怕已经 N 秒没有新包。改成由"最近一次真实收到音频的时间"决定。
                 "state": ("正在接收" if stream.get("receiving")
@@ -2951,7 +4365,9 @@ class AudioMixingApi:
                 "detail": "　".join(bits) or "丢包 %s 晚到包 %s" % (
                     stream.get("lost", 0), stream.get("late", 0)),
             }
-            if named_routes:
+            if zone_stream:
+                row["detail"] = ("%s内全双工自动互通　" % (zone_label or "域")) + row["detail"]
+            elif named_routes:
                 row["disconnect"] = "route"
                 row["disconnect_id"] = named_routes[0]
                 row["hint"] = "删掉这条路由：本机不再播放这台设备送来的声音"
@@ -3018,6 +4434,9 @@ class AudioMixingApi:
                     online_peers[canonical] = p
             repair_peer = next(iter(online_peers.values())) if len(online_peers) == 1 else None
             for rule in (node.routes or []):
+                # ★ 2.54.17（用户第 9 条）：开启域时监控只反映域通道，不再显示残留点对点路由行。
+                if zone_active:
+                    continue
                 rid = str(rule.get("id") or "")
                 if not rid or rid in shown:
                     continue
@@ -3300,6 +4719,17 @@ class AudioMixingApi:
         route = payload.get("route") or payload
         if not isinstance(route, dict):
             raise ApiError("expected a route object")
+        # ★ 2.75（用户第 2 条）：开启域或私域的设备都不支持点对点；加入域的设备在点对点不可见。
+        if self.node._zone_in_domain():
+            raise ApiError("本机在域中：点对点与广播不可用，请在「域」里互通", 409)
+        end_ids = [str(x) for x in (list(route.get("from") or []) + list(route.get("to") or []))]
+        zone_names = []
+        for p in self.node.registry.all():
+            if self.node._zone_peer_declares_zone(p) and (
+                    p.node_id in end_ids or (p.name and p.name in end_ids)):
+                zone_names.append(p.name or p.node_id)
+        if zone_names:
+            raise ApiError("「%s」已开启域：点对点与广播不可用，请在「域」里互通" % "、".join(zone_names), 409)
         # Edit only *our* routes. The rest of the table belongs to other nodes and
         # is re-merged by the engine, so adding a route here can never delete a
         # route somebody else created on their own machine.
@@ -3578,18 +5008,6 @@ class AudioMixingApi:
         self.node.note("端口已保存：正在自动重启 乐桥AUDIO MIXING（等待本进程退出后由辅助进程拉起）")
         return True, ""
 
-    def repair(self) -> dict[str, Any]:
-        """重新枚举设备并重建路由。
-
-        不重启接收端：重启会打断正在播放的所有流，误伤面太大。
-        这里只做两件安全的事——强制刷新设备、按当前配置重新应用路由，
-        用来拉回“设备换了/路由卡住但配置还在”的场景。
-        """
-        with self._settings_lock:
-            self.node.refresh_devices(force=True)
-            self.node.apply_routes()
-        return {"ok": True, "actions": ["refresh_devices", "apply_routes"]}
-
     def rotate_access_token(self) -> str:
         """换一个新的局域网写操作令牌；旧令牌立即失效。"""
         self.access_token = secrets.token_urlsafe(9)
@@ -3843,6 +5261,10 @@ class AudioMixingApi:
             # ★ 2.46.8：把原值交给 set_usb_auto 归一（字符串 "false" 不能变成开）。
             node.set_usb_auto(payload["usb_auto"])
             changed.append("usb_auto")
+        if "usb_tether" in payload:
+            # ★ 2026-12-19：是否允许自动开 USB 网络共享（默认关，避免改整机路由）。
+            node.set_usb_tether(payload["usb_tether"])
+            changed.append("usb_tether")
         if "channel_sources" in payload:
             raw = payload["channel_sources"]
             if isinstance(raw, str):
@@ -3858,7 +5280,8 @@ class AudioMixingApi:
                 local = node._local_capture_names()
             except Exception:
                 local = set()
-            bad = [name for name in wanted if name.lower() not in local]
+            bad = [name for name in wanted if name.lower() not in local
+                   and not node._is_system_sound_token(name)]
             if bad:
                 reasons = node._explain_selectors(bad)
                 raise ApiError(
@@ -4235,6 +5658,11 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     server_version = "AudioMixing"
     sys_version = ""
+    # ★ 2.54.29：启用 HTTP/1.1 keep-alive。原来默认 HTTP/1.0 —— 面板每 800ms 拉几次接口
+    #   都要新建/关闭 TCP 连接，本机 127.0.0.1 瞬间堆几百个 TIME_WAIT 临时端口（实测约 90~450），
+    #   既占系统动态端口（UU远程等 P2P 软件也在这段范围大量绑定端口）又白白耗 CPU。
+    #   现在浏览器复用同一批连接；有请求体但没读完就提前拒绝的分支会显式 close_connection。
+    protocol_version = "HTTP/1.1"
     api: AudioMixingApi
     quiet = True
     # 给每个连接的请求/响应一个上限：慢连接（Slowloris）不能永远占着一个线程。
@@ -4304,6 +5732,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
+        if self.close_connection:
+            # ★ 2.54.29：提前拒绝且请求体没读时连接必须断开；显式告诉客户端别复用。
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -4332,6 +5763,84 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def _send_update_apk(self) -> None:
+        """★ 2026-12-19：把手机安装包流给低版本手机 / 需要缓存新 APK 的电脑。"""
+        try:
+            pkg = self.api.update_apk_path()
+        except Exception:
+            pkg = None
+        if pkg is None:
+            self._json(404, {"error": "这台电脑没有可提供的手机安装包"})
+            return
+        try:
+            size = pkg.stat().st_size
+            fh = open(pkg, "rb")
+        except OSError as exc:
+            self._json(500, {"error": "读取手机安装包失败: %s" % exc})
+            return
+        try:
+            info = self.api.update_phone_apk_info()
+            name = str(info.get("filename") or updater.apk_filename(info.get("version") or ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", content_disposition(name))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def _send_update_package(self) -> None:
+        """★ 2026-12-19：把当前打包好的 exe 流给低版本电脑（只读，供自动更新拉取）。"""
+        try:
+            pkg = self.api.update_package_path()
+        except Exception:
+            pkg = None
+        if pkg is None:
+            self._json(404, {"error": "这台电脑没有可提供的更新包（源码运行或找不到 exe）"})
+            return
+        try:
+            size = pkg.stat().st_size
+            fh = open(pkg, "rb")
+        except OSError as exc:
+            self._json(500, {"error": "读取安装包失败: %s" % exc})
+            return
+        try:
+            manifest = self.api.update_manifest()
+            name = str(manifest.get("filename") or updater.package_filename(manifest.get("version") or ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", content_disposition(name))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
     def _mic_stream(self, parsed) -> None:
         """Accept a block of PCM16 mono from a phone and queue it as a capture device.
 
@@ -4350,6 +5859,7 @@ class _Handler(BaseHTTPRequestHandler):
             rate = 48000
         if not 8000 <= rate <= 192000:
             # 采样率决定重采样器的比例；让远端随手填个天文数字没有意义。
+            self.close_connection = True       # ★ 2.54.29：请求体未读，不能复用连接
             self._json(400, {"error": "rate 必须在 8000–192000 之间"})
             return
         try:
@@ -4357,6 +5867,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         if length <= 0 or length > 4_000_000 or length % 2:
+            self.close_connection = True       # ★ 2.54.29：请求体未读，直接断开连接
             self._json(400, {"error": "expected a PCM16 body with an even byte count"})
             return
         body = self.rfile.read(length)
@@ -4533,10 +6044,12 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
+            self.close_connection = True   # ★ 2.54.29：长度不明，不能继续复用连接
             raise ApiError("invalid Content-Length")
         if length <= 0:
             return {}
         if length > MAX_BODY:
+            self.close_connection = True   # ★ 2.54.29：请求体没读就拒收，必须断开
             raise ApiError("request too large", 413)
         raw = self.rfile.read(length)
         try:
@@ -4617,17 +6130,31 @@ class _Handler(BaseHTTPRequestHandler):
                         refresh = False
                     else:
                         _LAST_FORCED_BT = now
-                devices = bluetooth.list_devices_cached(force=refresh)
+                # ★ 2026-12-18 用户：「蓝牙模块老是进去的很慢」——除了枚举脚本从 4.5 秒
+                #   压到约 0.4 秒，这里再避免无谓的重枚举：
+                #   · 握着连接时枚举会扰动正在保持的 A2DP 连接，缓存放长到 600 秒；
+                #   · 平时 20 秒（与引擎后台刷新同频），面板每 2.5 秒的轮询基本都命中缓存。
+                # ★ 2.54.29：只有点「刷新」(force) 才同步起 PowerShell 枚举；其余轮询
+                #   立即回上次缓存（毫秒级）并在后台刷新（60 秒一次 / 握着连接 600 秒），
+                #   避免每 20 秒把 HTTP 线程和系统卡住 0.4~3 秒。
+                bt_max_age = 600.0 if bluetooth.held_count() else 60.0
+                if refresh:
+                    devices = bluetooth.list_devices_cached(max_age=bt_max_age, force=True)
+                else:
+                    bluetooth.request_refresh_async(max_age=bt_max_age)
+                    devices = bluetooth.cached_devices()
+                pending = not bluetooth.cache_ready()
                 # ★ 2026-11-04（第 3 条）：配对列表为空时，原因由**服务端按真实状态**
                 #   算好（无适配器 / 蓝牙关闭 / 已打开但未配对），前端只负责显示。
                 #   这样文案不会再把"蓝牙没开"说成"没配对"。
                 try:
-                    radio = bluetooth.radio_state()
-                    empty_reason = "" if devices else bluetooth.empty_reason()
+                    radio = bluetooth.radio_state(force=refresh)
+                    empty_reason = "" if (devices or pending) else bluetooth.empty_reason()
                 except Exception:
                     radio, empty_reason = {}, ""
                 self._json(200, {
                     "available": bluetooth.available(),
+                    "pending": pending,
                     "devices": devices,
                     "radio": radio,
                     "empty_reason": empty_reason,
@@ -4735,6 +6262,25 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 self._json(200, self.api.status())
                 return
+            if path == "/api/theme":
+                self._json(200, self.api.theme())
+                return
+            if path == "/api/update/manifest":
+                self._json(200, self.api.update_manifest())
+                return
+            if path == "/api/update/status":
+                self._json(200, self.api.update_status())
+                return
+            if path == "/api/update/package":
+                self._send_update_package()
+                return
+            if path == "/api/update/apk":
+                self._send_update_apk()
+                return
+            if path == "/api/automations":
+                want_dev = str((parse_qs(parsed.query).get("devices") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+                self._json(200, self.api.automations(with_devices=want_dev))
+                return
             if path == "/api/guide":
                 # 「快速上手」四步自检：结论 + 一键修。判定全部复用引擎里已有的口径。
                 self._json(200, self.api.guide())
@@ -4762,36 +6308,15 @@ class _Handler(BaseHTTPRequestHandler):
                 #   就能弹 UAC。现在只允许 POST（页面按钮本来就是 POST）。
                 self._json(405, {"error": "放行防火墙只能用 POST"})
                 return
+            if path == "/api/firewall/result":
+                # ★ 2.54.31：一键修复放行脚本的完成状态（只读结果文件）。
+                self._json(200, self.api.firewall_result())
+                return
             if path in ("/diagnose", "/diagnose.html"):
                 # 单独一页，纯文本放在 pre 里，附一个返回监控的入口。
                 # 不用新窗口链接（应用窗口会把它拦掉，点了没反应），也不依赖脚本。
                 data = self.api.diagnose()
-                body = ("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
-                        "<title>乐桥AUDIO MIXING 诊断</title><style>"
-                        "body{margin:0;background:#0e1116;color:#e8edf5;"
-                        "font:13px/1.6 'Microsoft YaHei UI',system-ui,sans-serif}"
-                        "header{display:flex;align-items:center;gap:8px;padding:14px 20px}"
-                        "a.tab,button.tab{padding:4px 12px;border-radius:8px;background:#1d2634;"
-                        "color:#e8edf5;text-decoration:none;font-size:13px;border:0;cursor:pointer}"
-                        "a.tab.on{background:#2f81f7;color:#06121f;font-weight:600}"
-                        "pre{margin:0 20px 24px;padding:14px;background:#171c24;"
-                        "border:1px solid #242c38;border-radius:10px;white-space:pre-wrap;"
-                        "word-break:break-all}</style></head><body><header>"
-                        "<b>乐桥AUDIO MIXING</b>"
-                        "<a class=\"tab\" href=\"/monitor\">监控</a>"
-                        "<a class=\"tab\" href=\"/\">控制台</a>"
-                        "<a class=\"tab on\" href=\"/diagnose\">诊断</a>"
-                        "<a class=\"tab\" href=\"/api/diagnose/bundle\" download>下载诊断包</a>"
-                        "<button class=\"tab\" onclick=\"recoverAudio()\">恢复声音</button>"
-                        "<span id=\"rec\" style=\"color:#8b97a8\">"
-                        "下载 zip 直接发回，不用再全选复制</span>"
-                        "</header><pre>" + _html.escape(data["text"]) + "</pre>"
-                        "<script>async function recoverAudio(){"
-                        "var b=document.getElementById('rec');b.textContent='正在重开播放端…';"
-                        "try{var r=await fetch('/api/audio/recover',{method:'POST'});"
-                        "var d=await r.json();b.textContent=d.ok?('已重开 '+d.restarted+' 路播放端'):"
-                        "('失败：'+(d.error||'未知'));}catch(e){b.textContent='失败：'+e.message;}}"
-                        "</script></body></html>")
+                body = render_diagnose_html(data)
                 self._send(200, body.encode("utf-8"), "text/html; charset=utf-8")
                 return
             if path == "/api/diagnose/bundle":
@@ -4804,6 +6329,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(data)
+                return
+            if path == "/api/zone":
+                # ★ 2026-12-20「私域」：GET 返回本机档位 + 在线设备卡片档位。
+                self._json(200, self.api.node.zone_status())
                 return
             if path == "/api/audio/recover":
                 # 会重开播放端，属于写操作：只允许 POST（页面和托盘都用 POST）。
@@ -4852,7 +6381,7 @@ class _Handler(BaseHTTPRequestHandler):
                 #   （available / endpoints / lock 各一次），每次枚举都会打开所有端点
                 #   （包括蓝牙）读混音格式。这里只枚举一次，三处共用。
                 # ★ 2.46.11：默认走 refresh_devices() 的 4 秒缓存，别再每秒枚举；
-                #   多耳机页的「刷新设备」按钮显式带 ?refresh=1 才强制重扫。
+                #   声音总控页的「刷新设备」按钮显式带 ?refresh=1 才强制重扫。
                 devices_now: list = []
                 try:
                     devices_now = node.refresh_devices(
@@ -4864,17 +6393,8 @@ class _Handler(BaseHTTPRequestHandler):
                 #   用户勾上就是"同一路声音被播两遍"——老 BUG「一选默认耳机就炸」。
                 out["available"] = node.multi_out.available_devices(devices=devices_now)
                 out = _multi_view(node, out)
-                # ★ Q2：画布页要的"真实状态" —— 系统默认设备、锁没锁、还剩哪些端点。
-                try:
-                    from .audio import defaultdev
-
-                    out["lock"] = node.multi_lock_status(devices=devices_now)
-                    out["endpoints"] = defaultdev.list_render_endpoints(devices_now)
-                except Exception as exc:
-                    out["lock"] = {"error": "读不到系统默认播放设备：%s" % exc}
-                    out["endpoints"] = []
-                out["definition"] = ("「正在使用」= 已勾选且成功打开的多路输出设备；"
-                                     "其余真实播放端点算「未使用」。")
+                # ★ 2026-12-19：锁默认播放 / 还原默认播放 / 重新应用路由整套已移除；
+                #   GET 不再计算 lock / endpoints（页面从来没有展示 endpoints，锁控件也删了）。
                 # ★ 2026-11-16 按 App 采音：这一段就是详细档左列「APP」的真实数据源。
                 try:
                     from .audio import apps as app_mod
@@ -4892,6 +6412,28 @@ class _Handler(BaseHTTPRequestHandler):
                     }
                 except Exception:
                     out["capture"] = {}
+                # ★ 2.76：声音总控「采音设备」组需要本机麦克风列表（wasapi 非回环采集端点）。
+                mics: list[dict[str, str]] = []
+                seen_mics: set[str] = set()
+                try:
+                    for d in devices_now or []:
+                        try:
+                            if (str(getattr(d, "kind", "")) != "source"
+                                    or str(getattr(d, "backend", "")) != "wasapi"):
+                                continue
+                            detail = str(getattr(d, "kind_detail", "") or "").lower()
+                            if detail in ("loopback", "file", "generated", ""):
+                                continue
+                            name = str(getattr(d, "name", "") or "").strip()
+                            if not name or name.lower() in seen_mics:
+                                continue
+                            seen_mics.add(name.lower())
+                            mics.append({"name": name, "kind_detail": detail})
+                        except Exception:
+                            continue
+                except Exception:
+                    mics = []
+                out["mics"] = mics
                 self._json(200, out)
                 return
             if path == "/api/apps":
@@ -4908,6 +6450,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, self.api.monitor())
                 return
             if path in ("/monitor", "/monitor.html"):
+                # ★ 2026-12-19 用户：「这个老的监控界面还是会被激活」——
+                #   独立的老监控页不再作为入口；只有控制台 iframe 里的 ?embed=1 才直接渲染内容，
+                #   直接访问 /monitor 一律 302 到新控制台的「监控」页（/?pane=monitor）。
+                query = parse_qs(parsed.query)
+                if str((query.get("embed") or [""])[0]).strip().lower() not in ("1", "true", "yes"):
+                    self.send_response(302)
+                    self.send_header("Location", "/?pane=monitor")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
                 self._send(200, monitor_html().encode("utf-8"), "text/html; charset=utf-8")
                 return
             if path == "/api/config":
@@ -4945,16 +6498,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         if self._bad_host():
+            self.close_connection = True
             return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
         if not self._origin_ok():
             # 别的网站发来的写操作一律拒绝（读操作没这个限制，但也不再给 ACAO *）。
+            self.close_connection = True       # ★ 2.54.29：请求体未读，断开避免 keep-alive 错位
             self._json(403, {"error": "跨站请求被拒绝（只接受同源）"})
             return
         # ★ 2.46.23：局域网写操作要令牌；手机麦克风推流（/api/mic/stream）是媒体通道，
         #   手机页面上没有地方保存令牌，保持开放（它也改不了任何设置）。
         if path != "/api/mic/stream" and not self._write_allowed(parsed):
+            self.close_connection = True
             self._json(403, {
                 "error": "局域网写操作需要访问令牌：请在运行本程序的电脑上打开面板，"
                          "到「设置 → 局域网写操作令牌」查看，然后在当前页面填入。",
@@ -4974,102 +6530,30 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 self._json(200, {"access_token": self.api.rotate_access_token()})
                 return
-            if path == "/api/repair":
-                # 重新枚举设备 + 重建路由；不重启接收端，避免打断正在播放的流。
-                self._json(200, self.api.repair())
-                return
-            if path == "/api/multiout/restore_default":
-                # ★ Q2：异常退出后系统默认还钉在目标设备上时，点一下还原。
-                self._json(200, self.api.node.restore_multi_default())
-                return
             if path == "/api/multiout":
                 # 本机多设备输出：勾选几个输出设备就同时响几个。
                 # 这里用 body（POST 分支里请求体叫 body，只有 GET 分支叫 payload，
                 # 上次照 GET 抄成 payload 就 NameError 了）。
-                raw = body.get("devices")
-                items: list[dict] = []
-                if isinstance(raw, list):
-                    for entry in raw:
-                        if not isinstance(entry, dict):
-                            continue
-                        name = str(entry.get("device") or "").strip()
-                        if not name:
-                            continue
-                        try:
-                            gain = float(entry.get("gain", 1.0))
-                        except (TypeError, ValueError):
-                            gain = 1.0
-                        try:
-                            delay = float(entry.get("delay_ms", 0.0))
-                        except (TypeError, ValueError):
-                            delay = 0.0
-                        try:
-                            app_pid = int(entry.get("app_pid") or 0)
-                        except (TypeError, ValueError):
-                            app_pid = 0
-                        item = {"device": name,
-                                "gain": max(0.0, min(4.0, gain)),
-                                "delay_ms": max(0.0, min(2000.0, delay))}
-                        # ★ 2.42.1：每路可以接多个音源。显式 sources 列表（哪怕是空）
-                        #   必须原样保留 —— 空列表代表"这一路没有音源、静音"，
-                        #   绝不能当成"没选 App 就采桌面混音"。
-                        if isinstance(entry.get("sources"), list):
-                            parsed: list[dict] = []
-                            for src in entry["sources"][:8]:
-                                if not isinstance(src, dict):
-                                    continue
-                                kind = str(src.get("kind") or "").strip().lower()
-                                if kind == "desktop":
-                                    parsed.append({"kind": "desktop"})
-                                    continue
-                                if kind != "app":
-                                    continue
-                                try:
-                                    pid = int(src.get("pid") or 0)
-                                except (TypeError, ValueError):
-                                    pid = 0
-                                if pid > 0:
-                                    parsed.append({"kind": "app", "pid": pid,
-                                                   "name": str(src.get("name") or "")[:80]})
-                            item["sources"] = parsed
-                        else:
-                            # 旧版请求只有 app_pid：归成一条 App 音源。
-                            if app_pid > 0:
-                                item["app_pid"] = app_pid
-                                item["app_name"] = str(entry.get("app_name") or "")[:80]
-                        items.append(item)
-                # ★ Q2：页面可以改「锁到哪块设备」；空字符串 = 不锁（默认推荐），
-                #   所以必须允许把它改回空，否则用户永远取消不了锁定。
-                # ★ 2.46.9：拖音量滑杆的请求（?gain=1）走快速路径：只合并增益，
-                #   不碰锁、不写配置，否则每 180ms 一次会反复枚举端点 + 写盘。
+                items = parse_multi_out_devices(body.get("devices"))
+                # ★ 2.46.9：拖音量滑杆的请求（?gain=1）走快速路径：只合并增益、不写配置，
+                #   否则每 180ms 一次会反复枚举端点 + 写盘。
                 gain_only = "gain=1" in self.path
-                if not gain_only and "lock_device" in body:
-                    self.api.node.config.multi_lock_device = str(body.get("lock_device") or "").strip()
                 self.api.node.set_multi_out(items, gain_only=gain_only)
                 out = self.api.node.multi_out.stats()
                 out = _multi_view(self.api.node, out)
-                if gain_only:
-                    # 拖动滑杆的纯增益请求：不读锁、不再枚举端点。
-                    # 否则每 160ms 一次会反复打开所有端点（含蓝牙）。
-                    out["lock"] = {}
-                    out["endpoints"] = []
-                else:
-                    try:
-                        from .audio import defaultdev
-
-                        out["lock"] = self.api.node.multi_lock_status()
-                        out["endpoints"] = defaultdev.list_render_endpoints()
-                    except Exception as exc:
-                        out["lock"] = {"error": str(exc)}
-                        out["endpoints"] = []
                 self._json(200, out)
                 return
             if path == "/api/firewall":
                 # 放行防火墙。这条必须放在 POST 分支里，因为页面用的是 POST；
                 # 之前只写进了 GET 分支，页面点按钮只会拿到 404。
-                from .tray import add_firewall_rules
+                # ★ 2.54.31：启动管理员批处理失败（如用户取消 UAC / 无管理员权限 / 系统不允许）
+                #   必须如实回错，不能假装成功；成功则由批处理写结果文件，诊断页轮询 /api/firewall/result。
+                from .tray import FirewallError, add_firewall_rules
 
-                bat = add_firewall_rules()
+                try:
+                    bat = add_firewall_rules(strict=True)
+                except FirewallError as exc:
+                    raise ApiError(str(exc), 500)
                 self._json(200, {"ok": True, "bat": bat,
                                  "note": "已请求以管理员身份放行：会先清理旧版本规则，"
                                          "再为当前程序重建 TCP/UDP。若没看到管理员确认窗口，"
@@ -5117,6 +6601,33 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, self.api.relation_split(body))
             elif path == "/api/settings":
                 self._json(200, self.api.set_settings(body))
+            elif path == "/api/theme":
+                self._json(200, self.api.set_theme(body))
+            elif path == "/api/automations":
+                self._json(200, self.api.set_automations(body))
+            elif path == "/api/automations/run":
+                self._json(200, self.api.run_automations(body))
+            elif path == "/api/automations/share":
+                self._json(200, self.api.share_automation_to_phone(body))
+            elif path == "/api/automations/share/status":
+                self._json(200, self.api.automation_share_status(body))
+            elif path == "/api/report":
+                # ★ 2026-12-19「我要报官」：只允许运行本程序的这台电脑自己触发
+                #   （写本机下载文件夹 + 写本机剪贴板，不能让局域网别的设备远程写）。
+                if not _is_local_client(self.client_address[0]):
+                    raise ApiError("「我要报官」只能在运行本程序的电脑上使用", 403)
+                self._json(200, self.api.report_package())
+            elif path == "/api/report/open":
+                # 打开刚生成的诊断包所在位置（只打开服务端记住的那份，不接受任意路径）。
+                if not _is_local_client(self.client_address[0]):
+                    raise ApiError("「打开文件位置」只能在运行本程序的电脑上使用", 403)
+                self._json(200, self.api.open_last_report())
+            elif path == "/api/update/install":
+                # ★ 2026-12-19：收到高版本安装包后必须由本机用户点确认才允许替换 exe；
+                #   局域网里的别的设备/浏览器不能远程触发安装。
+                if not _is_local_client(self.client_address[0]):
+                    raise ApiError("「确认安装并重启」只能在运行本程序的电脑上使用", 403)
+                self._json(200, self.api.install_update(body))
             elif path == "/api/guide/fix":
                 # 「快速上手」里的"一键修"：换设备 / 试采 / 修广播。一次只做用户点的那一件。
                 self._json(200, self.api.guide_fix(body))
@@ -5152,6 +6663,17 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == "/api/bluetooth/always":
                 # ★ v2.41.3「常开」：长期放行（只 StartAsync，不 Open），名单单独持久化。
                 self._json(200, self.api.bluetooth_always(body))
+            elif path == "/api/zone":
+                # ★ 2026-12-20「私域」服务端模式：
+                #   action = server_on/server_off/set_role/leave/invite/cancel_invite/
+                #            respond_invite/apply/cancel_apply/respond_apply/kick/
+                #            whitelist_add/remove/clear/trust_add/remove/clear；
+                #   仍兼容旧的 {state:0/1/2, mic} 写法。
+                try:
+                    result = self.api.node.zone_action(body)
+                except ValueError as exc:
+                    raise ApiError(str(exc), 400)
+                self._json(200, result)
             elif path == "/api/audio/recover":
                 # 「恢复声音」：重开全部播放端 + 本机广播监听（等同在 Windows 声音里切一次输出）。
                 self._json(200, self.api.recover_audio())
@@ -5274,8 +6796,6 @@ class WebUI:
         gone = [str(x) for x in (removed or [])]
 
         def run() -> None:
-            from . import proto
-
             for peer in self.node.registry.online(include_local=True):
                 if not peer.audio_port:
                     continue
@@ -5341,6 +6861,12 @@ class WebUI:
         self.node.config.web_port = self.bound_port
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="audiomixing-web", daemon=True)
         self.thread.start()
+        # ★ 2026-12-19：后台检查局域网里有没有更高版本的 Windows 电脑；有就自动把它的
+        #   安装包拉到本地并校验（只下载，不安装；安装必须由用户在版本号处确认）。
+        try:
+            self.api.update_manager.start()
+        except Exception as exc:
+            self.node.note("启动自动更新检查失败：%s" % exc)
         # The phone's audio arrives on its own plain TCP port, next to the panel. One
         # connection, raw PCM, no request/response per block.
         try:
@@ -5354,6 +6880,10 @@ class WebUI:
         return self.bound_port
 
     def stop(self) -> None:
+        try:
+            self.api.update_manager.stop()
+        except Exception:
+            pass
         # ★ 2026-11-29（审计第 3 轮）：RawAudioServer 是独立线程、单独占着
         #   bound_port+1，原来 WebUI.stop() 只关 HTTP 服务器，长连接端口一直
         #   留在旧线程手里。同进程重启（面板"重启"/测试/自检）时新实例绑不上，
@@ -5430,8 +6960,79 @@ def index_html() -> str:
     return _INDEX_CACHE
 
 
+def parse_multi_out_devices(raw: Any) -> list[dict]:
+    """把 POST /api/multiout 的 devices 列表归一成引擎配置。
+
+    ★ 2.42.1：每路可以接多个音源。显式 sources 列表（哪怕是空）必须原样保留 ——
+      空列表代表"这一路没有音源、静音"，绝不能当成"没选 App 就采桌面混音"。
+    ★ 2.76：新增麦克风（kind=mic）和域接收（kind=zone）两类音源；输出设备名
+      可以是虚拟节点 @zone。
+    """
+    items: list[dict] = []
+    if not isinstance(raw, list):
+        return items
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("device") or "").strip()
+        if not name:
+            continue
+        try:
+            gain = float(entry.get("gain", 1.0))
+        except (TypeError, ValueError):
+            gain = 1.0
+        try:
+            delay = float(entry.get("delay_ms", 0.0))
+        except (TypeError, ValueError):
+            delay = 0.0
+        try:
+            app_pid = int(entry.get("app_pid") or 0)
+        except (TypeError, ValueError):
+            app_pid = 0
+        item = {"device": name,
+                "gain": max(0.0, min(4.0, gain)),
+                "delay_ms": max(0.0, min(2000.0, delay))}
+        if isinstance(entry.get("sources"), list):
+            parsed: list[dict] = []
+            for src in entry["sources"][:8]:
+                if not isinstance(src, dict):
+                    continue
+                kind = str(src.get("kind") or "").strip().lower()
+                if kind == "desktop":
+                    parsed.append({"kind": "desktop"})
+                    continue
+                if kind in ("mic", "capture", "device"):
+                    device = str(src.get("device") or src.get("name") or "").strip()[:160]
+                    if device:
+                        parsed.append({
+                            "kind": "mic", "device": device,
+                            "name": str(src.get("name") or device)[:120],
+                        })
+                    continue
+                if kind == "zone":
+                    parsed.append({"kind": "zone"})
+                    continue
+                if kind != "app":
+                    continue
+                try:
+                    pid = int(src.get("pid") or 0)
+                except (TypeError, ValueError):
+                    pid = 0
+                if pid > 0:
+                    parsed.append({"kind": "app", "pid": pid,
+                                   "name": str(src.get("name") or "")[:80]})
+            item["sources"] = parsed
+        else:
+            # 旧版请求只有 app_pid：归成一条 App 音源。
+            if app_pid > 0:
+                item["app_pid"] = app_pid
+                item["app_name"] = str(entry.get("app_name") or "")[:80]
+        items.append(item)
+    return items
+
+
 def _multi_view(node: Any, out: dict[str, Any]) -> dict[str, Any]:
-    """把多耳机状态整理成页面要的形状。
+    """把声音总控状态整理成页面要的形状。
 
     ★ Q2 改（2026-11-16 用户）：系统默认播放设备永远在列表里、永远算「在听」，
       但它是**直出**（系统自己放，我们不复制），所以：
@@ -5871,6 +7472,7 @@ def monitor_html() -> str:
     return """<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
 <title>乐桥AUDIO MIXING 监控</title>
+<script>if(location.search.indexOf('embed=1')>=0)document.documentElement.classList.add('embed')</script>
 <!-- ★ favicon：2026-10-17 用户（图2）反馈监控窗「logo 不显示」。和主页面同款内联 SVG
      （蓝色渐变圆角方块 + 白 A），不引外部文件 —— 局域网里外链图片加载不出来，
      tools/check_ui_syntax.py 也会把 http(s) 外链判为不合格。 -->
@@ -5903,11 +7505,17 @@ def monitor_html() -> str:
  .wifi{background:rgba(var(--acc-rgb),.18);color:var(--acc-fg)}
  .bt{background:rgba(var(--ok-rgb),.16);color:var(--ok-fg)}
  .p2p{background:rgba(var(--warn-rgb),.16);color:var(--warn-fg)}
+ .zchip{background:rgba(var(--acc-rgb),.18);color:var(--acc-fg)}
  .num{font-family:Consolas,monospace}
  .disc{padding:2px 10px;border-radius:6px;border:1px solid rgba(var(--err-rgb),.45);background:rgba(var(--err-rgb),.12);
        color:var(--err-fg);cursor:pointer;font-size:12px}
  .empty{padding:30px 20px;color:var(--dim)}
  footer{padding:14px 20px;color:var(--dim);font-size:12px}
+ /* ★ 2026-12-18：嵌进控制台同一个壳（/monitor?embed=1）时只留内容，不再带自己的头/脚。 */
+ html.embed,html.embed body{background:transparent}
+ html.embed header,html.embed footer,html.embed details.kitdet{display:none}
+ html.embed table{margin-top:10px}
+ html.embed #checks{margin-bottom:14px}
 </style>
 <script src="/ui/kit-dict.js"></script>
 <script src="/ui/kit-dict-extra.js"></script>
@@ -5917,12 +7525,12 @@ def monitor_html() -> str:
 <header>
   <h1><span class="mark">A</span>乐桥AUDIO MIXING</h1>
   <nav class="tabs">
-    <a class="tab on" href="/monitor">监控</a>
+    <a class="tab on" href="/?pane=monitor">监控</a>
     <a class="tab" href="/">控制台</a>
   </nav>
   <span class="dim" id="who"></span>
   <span class="dim" id="listenQ" style="font-size:12px"></span>
-  <a id="dgLink" href="/diagnose"
+  <a id="dgLink" href="/?pane=diagnose"
      title="诊断报告页：可一键下载诊断包（zip），不用再全选复制"
      style="padding:4px 12px;border-radius:8px;background:rgba(var(--surf-rgb),.06);color:var(--fg);
             text-decoration:none">诊断</a>
@@ -5932,16 +7540,16 @@ def monitor_html() -> str:
        下次打开还是你上次选的那个）。 -->
   <button id="localOnly"
           title="只看和本机有关的设备：打开后只显示本机收发的那几路，并隐藏时钟通道（关掉则显示整屏）"
-          style="padding:4px 12px;border-radius:8px;border:0;background:#1d2634;color:#e8edf5;
+          style="padding:4px 12px;border-radius:8px;border:0;background:rgba(var(--surf-rgb),.08);color:var(--fg);
                  cursor:pointer">本机</button>
   <span style="margin-left:auto;display:flex;gap:8px">
     <button id="recover"
             title="蓝牙/WiFi 连上后没声音时点这里：重开所有播放端，等同在 Windows 声音里切换一次输出"
             style="padding:4px 12px;border-radius:8px;border:0;
-                   background:#1d2634;color:#e8edf5;cursor:pointer">恢复声音</button>
+                   background:rgba(var(--surf-rgb),.08);color:var(--fg);cursor:pointer">恢复声音</button>
     <button id="fw" title="点对点或广播不通时，多半是本机防火墙挡了入站。点这里清理旧版本规则，并为当前程序放行。"
             style="padding:4px 12px;border-radius:8px;border:0;
-                   background:#1d2634;color:#e8edf5;cursor:pointer">放行防火墙</button>
+                   background:rgba(var(--surf-rgb),.08);color:var(--fg);cursor:pointer">放行防火墙</button>
   </span>
   <span class="dim" id="when"></span>
 </header>
@@ -5957,7 +7565,7 @@ def monitor_html() -> str:
   <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
     <b style="font-size:13px">网络自检</b>
     <button id="runChk" style="padding:3px 10px;border-radius:6px;border:0;
-            background:#1d2634;color:#e8edf5;cursor:pointer">检查</button>
+            background:rgba(var(--surf-rgb),.08);color:var(--fg);cursor:pointer">检查</button>
     <span class="dim" id="chkNote"></span>
   </div>
   <div style="display:none">
@@ -5977,15 +7585,15 @@ function fmtBytes(n){
   if(n < 1073741824) return (n/1048576).toFixed(1) + ' MB';
   return (n/1073741824).toFixed(2) + ' GB';
 }
-function cls(ch){ return ch === '蓝牙' ? 'bt' : (ch === '点对点' ? 'p2p' : 'wifi'); }
+function cls(ch){ return ch === '蓝牙' ? 'bt' : (ch === '域' ? 'zchip' : (ch === '点对点' ? 'p2p' : 'wifi')); }
 /* ★ 2026-10-20：「本机」这颗开关 —— 打开后只看和本机有关的那几路，并隐藏时钟通道。 */
 var localOnly = (localStorage.getItem('am.monitor.localOnly') === '1');
 function paintLocalOnly(){
   var b = document.getElementById('localOnly');
   b.className = localOnly ? 'on' : '';
   b.textContent = localOnly ? '✓ 本机' : '本机';
-  b.style.background = localOnly ? 'var(--accent)' : '#1d2634';
-  b.style.color = localOnly ? '#06121f' : '#e8edf5';
+  b.style.background = localOnly ? 'var(--accent)' : 'rgba(var(--surf-rgb),.08)';
+  b.style.color = localOnly ? 'var(--on-acc)' : 'var(--fg)';
   b.style.fontWeight = localOnly ? '600' : '400';
 }
 document.getElementById('localOnly').onclick = function(){

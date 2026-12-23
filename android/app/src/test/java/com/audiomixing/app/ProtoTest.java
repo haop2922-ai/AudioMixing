@@ -126,6 +126,37 @@ public final class ProtoTest {
             check(ok, "往返一致: " + LABELS[i]);
         }
 
+        System.out.println("== encodeInto（2.50：复用缓冲，逐字节必须和 encode 一致）==");
+        for (int i = 0; i < ps.length; i++) {
+            byte[] want = Proto.encode(ps[i]);
+            byte[] buf = new byte[want.length];
+            int n = Proto.encodeInto(ps[i], buf);
+            check(n == want.length && java.util.Arrays.equals(buf, want),
+                    "encodeInto 与 encode 一致: " + LABELS[i]);
+        }
+        // Opus 包只填前缀：payloadLen 必须把多余的那一段挡掉，同时长度字段如实写。
+        Pkt opus = new Pkt(Proto.T_AUDIO);
+        opus.codec = Proto.CODEC_OPUS;
+        opus.seq = 9;
+        opus.ssrc = 0x55667788;
+        opus.samples = 480;
+        opus.tsNs = 42L;
+        opus.payload = ramp(160);
+        opus.payloadLen = 100;
+        byte[] opusRaw = Proto.encode(opus);
+        Pkt opusBack = Proto.decode(opusRaw);
+        check(opusRaw.length == Proto.HEADER_SIZE + 100, "payloadLen 决定实际发出的字节数");
+        check(opusBack != null && opusBack.payload.length == 100 && opusBack.codec == Proto.CODEC_OPUS,
+                "payloadLen 截断后仍能按 Opus 解析");
+        // 扩展段 + payloadLen 同时存在时，扩展段必须原样保留。
+        opus.originId = 0x01020304;
+        opus.hop = 3;
+        byte[] extRaw = Proto.encode(opus);
+        Pkt extBack = Proto.decode(extRaw);
+        check(extBack != null && extBack.originId == 0x01020304 && extBack.hop == 3
+                        && extBack.payload.length == 100,
+                "扩展段与 payloadLen 可以同时使用");
+
         System.out.println("== 边界 ==");
         check(Proto.decode(new byte[10]) == null, "太短的包返回 null");
         byte[] bad = Proto.encode(new Pkt(Proto.T_AUDIO));

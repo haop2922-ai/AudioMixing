@@ -91,32 +91,45 @@ $coll = [Windows.Devices.Enumeration.DeviceInformationCollection, Windows.Device
 
 # Windows PowerShell 5.1's ConvertTo-Json has no -AsArray, and it renders a
 # single-element array as a bare object - the caller accepts both shapes.
+#
+# ★ 2026-12-18 用户：「蓝牙模块老是进去的很慢」。实测整次枚举 4.5 秒，其中
+#   `Get-PnpDevice -Class AudioEndpoint` 一个人就占 **4.0 秒**（脚本里其余部分
+#   Add-Type 45ms + FindAllAsync 130ms + TryCreateFromId 1~9ms）。它只用来算
+#   endpoint / hfp 两个布尔值，而这两样在 MMDevices 注册表里几毫秒就能读到
+#   （见 `_endpoint_flags`）。所以这里删掉 PnP 查询，只留 WinRT 那一步。
 _LIST_SCRIPT = _AWAIT + r"""
 $sel = $apcT::GetDeviceSelector()
 $devs = Await ($diT::FindAllAsync($sel)) $coll
-$endpoints = @()
-try { $endpoints = Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue } catch { }
 $out = @()
 foreach ($d in $devs) {
   $state = "Unknown"
   try { $c = $apcT::TryCreateFromId($d.Id); if ($c) { $state = $c.State.ToString() } } catch { }
-  $active = $false
-  $hfp = $false
-  # ★ v2.26 第 3 条：原来用 "*名字*" 做子串匹配 —— 短名字 A 会把
-  #   "A的平板 A2DP SNK" 也认成自己的端点，于是一张卡下挂了好几个
-  #   别的设备的端点（用户诊断包里的"端点交叉命名"）。改成**按词边界**匹配：
-  #   名字前面必须是开头/空格/左括号，后面必须是空格/右括号/结尾。
-  #   "麦克风 (A A2DP SNK)" 仍然命中；"A的平板..." 因为后面是"的"而不再命中。
-  $pattern = '(^|\s|\()' + [regex]::Escape([string]$d.Name) + '(\s|\)|$)'
-  foreach ($e in $endpoints) {
-    if ($e.FriendlyName -match $pattern -and $e.Status -eq "OK") {
-      if ($e.FriendlyName -like "*A2DP*") { $active = $true }
-      if ($e.FriendlyName -like "*Hands-Free*") { $hfp = $true }
-    }
-  }
-  $out += [pscustomobject]@{ id = $d.Id; name = $d.Name; state = $state; endpoint = $active; hfp = $hfp }
+  $out += [pscustomobject]@{ id = $d.Id; name = $d.Name; state = $state }
 }
 if ($out.Count -eq 0) { Write-Output "[]" } else { Write-Output ($out | ConvertTo-Json -Compress) }
+"""
+
+# 蓝牙开关状态：`Radio.GetRadiosAsync()` 是 WinRT 异步方法，必须像上面那样用
+# AsTask 等它完成。★ 2026-12-18：旧实现靠轮询原始 `$op.Status`（在 PowerShell
+# 里永远不会变成 Completed）再调 `$op.GetResults()`，于是每次都要干等 3.15 秒
+# 最后报错 → 永远返回 unknown，还白白拖慢 `/api/bluetooth` 3.5 秒。
+# 现在用 AsTask 等结果，实测 30ms 就拿到（state=On/Off），脚本里不写中文。
+_RADIO_SCRIPT = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+  $m = [System.WindowsRuntimeSystemExtensions].GetMethods() |
+       Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and
+                      $_.GetParameters()[0].ParameterType.Name -eq "IAsyncOperation``1" } |
+       Select-Object -First 1
+  $null = [Windows.Devices.Radios.Radio,Windows.Devices.Radios,ContentType=WindowsRuntime]
+  $op = [Windows.Devices.Radios.Radio]::GetRadiosAsync()
+  $t = $m.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null, @($op))
+  if (-not $t.Wait(3000)) { Write-Output "Unknown"; exit }
+  $radios = $t.Result
+  $bt = $radios | Where-Object { "$($_.Kind)" -eq 'Bluetooth' } | Select-Object -First 1
+  if ($bt) { Write-Output "$($bt.State)" } else { Write-Output "None" }
+} catch { Write-Output "Unknown" }
 """
 
 # NOTE: `param()` is not used on purpose - it has to be the very first statement in a
@@ -419,6 +432,9 @@ def _run(script: str, timeout: float = 25.0) -> str:
 
 
 _RADIO_CACHE: dict[str, Any] = {"at": 0.0, "present": False, "state": "unknown", "name": ""}
+# ★ 2.54.29：蓝牙开关状态很少变；以前 30 秒缓存 → 面板每 30 秒起一次 PowerShell/WinRT
+#   （radio 查询脚本）。放到 5 分钟，用户点刷新/开关蓝牙时 force=True 仍立即重查。
+_RADIO_TTL_S = 300.0
 
 
 def radio_state(force: bool = False) -> dict[str, Any]:
@@ -436,27 +452,14 @@ def radio_state(force: bool = False) -> dict[str, Any]:
     with _LOCK:
         now = time.monotonic()
         cached = dict(_RADIO_CACHE)
-        if not force and now - float(cached.get("at") or 0.0) < 30.0 and cached.get("at"):
+        if not force and now - float(cached.get("at") or 0.0) < _RADIO_TTL_S and cached.get("at"):
             return cached
     name = radio_name()
     present = bool(name)
     state_text = "unknown"
     if present and available():
-        # 只取状态；脚本里不写中文（PowerShell 5.1 无 BOM 时会把中文解析坏）。
-        script = r"""
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-try {
-  $null = [Windows.Devices.Radios.Radio,Windows.Devices.Radios,ContentType=WindowsRuntime]
-  $op = [Windows.Devices.Radios.Radio]::GetRadiosAsync()
-  $n = 0
-  while ($op.Status -ne 1 -and $n -lt 200) { Start-Sleep -Milliseconds 10; $n++ }
-  $radios = $op.GetResults()
-  $bt = $radios | Where-Object { "$($_.Kind)" -eq 'Bluetooth' } | Select-Object -First 1
-  if ($bt) { "$($bt.State)" } else { "None" }
-} catch { "Unknown" }
-"""
         try:
-            state_text = (_run(script, timeout=8) or "").strip() or "unknown"
+            state_text = (_run(_RADIO_SCRIPT, timeout=8) or "").strip() or "unknown"
         except Exception:
             state_text = "unknown"
         low = state_text.lower()
@@ -507,6 +510,9 @@ def list_devices() -> list[dict[str, Any]]:
         return []
     if isinstance(data, dict):
         data = [data]
+    # ★ 2026-12-18：端点状态（A2DP / Hands-Free）改从 MMDevices 注册表读（约 3 毫秒），
+    #   不再在 PowerShell 里跑 `Get-PnpDevice`（实测 4 秒，是枚举慢的主因）。
+    endpoint_rows = _mmdevice_rows()
     out = []
     for item in data:
         if not isinstance(item, dict) or not item.get("id"):
@@ -534,8 +540,11 @@ def list_devices() -> list[dict[str, Any]]:
         # PC receives nothing while the connection still reads Opened. That is what
         # made the panel promise "正在接收手机声音" with no audio, so the two profiles
         # are reported separately and honestly.
-        hfp = bool(item.get("hfp"))
-        endpoint_active = bool(item.get("endpoint"))
+        # 脚本返回的 endpoint/hfp（旧协议/测试用）优先保留；没有就用注册表实测值。
+        device_name = str(item.get("name") or "未知设备")
+        reg_endpoint, reg_hfp = _endpoint_flags(device_name, endpoint_rows)
+        hfp = bool(item.get("hfp")) or reg_hfp
+        endpoint_active = bool(item.get("endpoint")) or reg_endpoint
         always = state.startswith("always:")
         if state.startswith("error:") or state.startswith("always:error:"):
             link = "error"
@@ -694,6 +703,226 @@ def device_address(instance_id: str) -> str:
     if len(hexs) != 12:
         return ""
     return ":".join(hexs[i:i + 2] for i in range(0, 12, 2)).upper()
+
+
+# ────────────────────────── ★ 2026-12-19：Windows 蓝牙物理连接状态 ──────────────────────────
+# 为什么需要它：蓝牙「打开」用的 WinRT AudioPlaybackConnection 在手机断链后不一定离开
+# Opened（旧连接对象被回连沿用），表现为「手机蓝牙明明连回电脑了，但电脑实际没有手机声音」，
+# 只有重启接收端（always_off + always_on）才能恢复。
+# 手机的 A2DP 端点/助手状态会被这个旧对象干扰，所以这里直接问 Windows：
+# 这台已配对蓝牙设备当前是否物理连接（fConnected）。
+# 走 ctypes 调 bthprops.cpl 的 BluetoothFindFirstRadio / BluetoothFindFirstDevice：
+#   · 只枚举本机已配对（remembered/authenticated）设备，fIssueInquiry=False（不发 inquiry）；
+#   · 不碰音频端点、不枚举 WinRT 连接对象、不扰动正在保持的 A2DP 链路；
+#   · 实测毫秒级，可以被维护循环每秒调用；
+#   · 非 Windows / 没有适配器 / 调用失败返回空表，调用方据此不做任何猜测动作。
+_BT_WINAPI: Any = False
+_BT_WINAPI_LOCK = threading.Lock()
+
+
+def _bluetooth_winapi() -> dict[str, Any] | None:
+    """加载并缓存 bthprops.cpl 的函数原型与结构体（只加载一次）。"""
+    global _BT_WINAPI
+    if _BT_WINAPI is not False:
+        return _BT_WINAPI
+    with _BT_WINAPI_LOCK:
+        if _BT_WINAPI is not False:
+            return _BT_WINAPI
+        api: dict[str, Any] | None = None
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class BtAddress(ctypes.Structure):
+                    _fields_ = [("ullLong", ctypes.c_ulonglong)]
+
+                class SystemTime(ctypes.Structure):
+                    _fields_ = [
+                        ("wYear", wintypes.WORD), ("wMonth", wintypes.WORD),
+                        ("wDayOfWeek", wintypes.WORD), ("wDay", wintypes.WORD),
+                        ("wHour", wintypes.WORD), ("wMinute", wintypes.WORD),
+                        ("wSecond", wintypes.WORD), ("wMilliseconds", wintypes.WORD),
+                    ]
+
+                class BtDeviceInfo(ctypes.Structure):
+                    _fields_ = [
+                        ("dwSize", wintypes.DWORD),
+                        ("Address", BtAddress),
+                        ("ulClassofDevice", wintypes.ULONG),
+                        ("fConnected", wintypes.BOOL),
+                        ("fRemembered", wintypes.BOOL),
+                        ("fAuthenticated", wintypes.BOOL),
+                        ("stLastSeen", SystemTime),
+                        ("stLastUsed", SystemTime),
+                        ("szName", wintypes.WCHAR * 248),
+                    ]
+
+                class FindRadioParams(ctypes.Structure):
+                    _fields_ = [("dwSize", wintypes.DWORD)]
+
+                class DeviceSearchParams(ctypes.Structure):
+                    _fields_ = [
+                        ("dwSize", wintypes.DWORD),
+                        ("fReturnAuthenticated", wintypes.BOOL),
+                        ("fReturnRemembered", wintypes.BOOL),
+                        ("fReturnUnknown", wintypes.BOOL),
+                        ("fReturnConnected", wintypes.BOOL),
+                        ("fIssueInquiry", wintypes.BOOL),
+                        ("cTimeoutMultiplier", ctypes.c_ubyte),
+                        ("hRadio", wintypes.HANDLE),
+                    ]
+
+                lib = ctypes.WinDLL("bthprops.cpl")
+                lib.BluetoothFindFirstRadio.argtypes = [
+                    ctypes.POINTER(FindRadioParams), ctypes.POINTER(wintypes.HANDLE)]
+                lib.BluetoothFindFirstRadio.restype = ctypes.c_void_p
+                lib.BluetoothFindNextRadio.argtypes = [
+                    ctypes.c_void_p, ctypes.POINTER(wintypes.HANDLE)]
+                lib.BluetoothFindNextRadio.restype = wintypes.BOOL
+                lib.BluetoothFindRadioClose.argtypes = [ctypes.c_void_p]
+                lib.BluetoothFindRadioClose.restype = wintypes.BOOL
+                lib.BluetoothFindFirstDevice.argtypes = [
+                    ctypes.POINTER(DeviceSearchParams), ctypes.POINTER(BtDeviceInfo)]
+                lib.BluetoothFindFirstDevice.restype = ctypes.c_void_p
+                lib.BluetoothFindNextDevice.argtypes = [
+                    ctypes.c_void_p, ctypes.POINTER(BtDeviceInfo)]
+                lib.BluetoothFindNextDevice.restype = wintypes.BOOL
+                lib.BluetoothFindDeviceClose.argtypes = [ctypes.c_void_p]
+                lib.BluetoothFindDeviceClose.restype = wintypes.BOOL
+                kernel32 = ctypes.windll.kernel32
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                api = {
+                    "ctypes": ctypes, "wintypes": wintypes, "lib": lib,
+                    "BtDeviceInfo": BtDeviceInfo, "FindRadioParams": FindRadioParams,
+                    "DeviceSearchParams": DeviceSearchParams,
+                    "CloseHandle": kernel32.CloseHandle,
+                }
+            except Exception:
+                api = None
+        _BT_WINAPI = api
+        return api
+
+
+def physical_bluetooth_devices() -> list[dict[str, Any]]:
+    """本机已配对蓝牙设备的物理连接状态（只读、毫秒级、不发 inquiry）。
+
+    每项 ``{"mac": "5CA06CCA0A6E", "address": "5C:A0:6C:CA:0A:6E",
+    "name": "...", "connected": bool}``；非 Windows / 没有适配器 / 调用失败返回空表。
+    """
+    api = _bluetooth_winapi()
+    if not api:
+        return []
+    ctypes = api["ctypes"]
+    wintypes = api["wintypes"]
+    lib = api["lib"]
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        frp = api["FindRadioParams"](dwSize=ctypes.sizeof(api["FindRadioParams"]))
+        hradio = wintypes.HANDLE()
+        hfind = lib.BluetoothFindFirstRadio(ctypes.byref(frp), ctypes.byref(hradio))
+        if not hfind:
+            return []
+        try:
+            while True:
+                try:
+                    sp = api["DeviceSearchParams"]()
+                    sp.dwSize = ctypes.sizeof(api["DeviceSearchParams"])
+                    sp.fReturnAuthenticated = True
+                    sp.fReturnRemembered = True
+                    sp.fReturnUnknown = False
+                    sp.fReturnConnected = True
+                    sp.fIssueInquiry = False
+                    sp.cTimeoutMultiplier = 0
+                    sp.hRadio = hradio
+                    info = api["BtDeviceInfo"]()
+                    info.dwSize = ctypes.sizeof(api["BtDeviceInfo"])
+                    hdev = lib.BluetoothFindFirstDevice(ctypes.byref(sp), ctypes.byref(info))
+                    if hdev:
+                        try:
+                            while True:
+                                try:
+                                    mac = "%012X" % (int(info.Address.ullLong) & 0xFFFFFFFFFFFF)
+                                    address = ":".join(mac[i:i + 2] for i in range(0, 12, 2))
+                                    name = str(info.szName or "").strip()
+                                    connected = bool(info.fConnected)
+                                    row = found.get(mac)
+                                    if row is None:
+                                        found[mac] = {"mac": mac, "address": address,
+                                                      "name": name, "connected": connected}
+                                    else:
+                                        row["connected"] = bool(row["connected"]) or connected
+                                        if not row["name"] and name:
+                                            row["name"] = name
+                                except Exception:
+                                    pass
+                                nxt = api["BtDeviceInfo"]()
+                                nxt.dwSize = ctypes.sizeof(api["BtDeviceInfo"])
+                                if not lib.BluetoothFindNextDevice(hdev, ctypes.byref(nxt)):
+                                    break
+                                info = nxt
+                        finally:
+                            try:
+                                lib.BluetoothFindDeviceClose(hdev)
+                            except Exception:
+                                pass
+                finally:
+                    # ★ 2.54.28：BluetoothFindFirstRadio/NextRadio 在 hRadio 里返回的是
+                    #   蓝牙射频句柄（内核 HANDLE，CloseHandle 释放）；BluetoothFindRadioClose
+                    #   只关查找句柄。以前从没关过 hRadio —— 维护循环每秒调一次，
+                    #   每秒泄漏 1 个内核句柄，长跑后系统资源/蓝牙射频一直被占着。
+                    try:
+                        api["CloseHandle"](hradio)
+                    except Exception:
+                        pass
+                nxt_radio = wintypes.HANDLE()
+                if not lib.BluetoothFindNextRadio(hfind, ctypes.byref(nxt_radio)):
+                    break
+                hradio = nxt_radio
+        finally:
+            try:
+                lib.BluetoothFindRadioClose(hfind)
+            except Exception:
+                pass
+    except Exception:
+        return []
+    return list(found.values())
+
+
+def physical_connection_map() -> dict[str, dict[str, Any]]:
+    """归一化 MAC（12 位十六进制大写）→ 连接信息；维护循环一次取全表用。"""
+    out: dict[str, dict[str, Any]] = {}
+    for item in physical_bluetooth_devices():
+        mac = str(item.get("mac") or "").strip().upper()
+        if mac:
+            out[mac] = item
+    return out
+
+
+def _normalize_mac(value: str) -> str:
+    return "".join(ch for ch in str(value or "") if ch.isalnum()).upper()
+
+
+def device_physical_state(device_id: str, *, name: str = "",
+                          map_data: dict[str, dict[str, Any]] | None = None) -> bool | None:
+    """这张蓝牙卡片对应的 Windows 蓝牙设备是否物理连着（True/False/None=判断不了）。
+
+    优先按设备实例 ID 里的蓝牙地址（与 Windows 配对记录同一个地址）精确匹配；
+    地址解析不出来时才按设备名（去空白、忽略大小写）兜底。未知返回 None，调用方不做动作。
+    """
+    if not map_data:
+        return None
+    mac = _normalize_mac(device_address(device_id))
+    if mac and mac in map_data:
+        return bool(map_data[mac].get("connected"))
+    want = _norm_device_text(name)
+    if want:
+        matched = [bool(v.get("connected")) for v in map_data.values()
+                   if _norm_device_text(v.get("name")) == want]
+        if matched:
+            return any(matched)
+    return None
 
 
 def _key(device_id: str) -> str:
@@ -1040,6 +1269,38 @@ def always_off(device_id: str) -> dict[str, Any]:
     return {"ok": True, "state": "off"}
 
 
+def wait_link_released(device_id: str, *, timeout_s: float = 4.0,
+                       poll_s: float = 0.25, settle_s: float = 0.9) -> dict[str, Any]:
+    """★ 2.54：等这台手机的旧蓝牙链路真正释放后再重新挂接收端。
+
+    用户反馈：「手机传输蓝牙声音一顿一顿。点击重启依旧存在问题，关闭再打开问题消失」——
+    「重启」在助手退出后 0.8 秒就立刻重新 Open，手机/Windows 侧旧 A2DP 链路可能还没拆干净；
+    「关闭再打开」中间隔着人手的几秒，所以能恢复。这里用 Windows 蓝牙物理连接表
+    （bthprops，只读、毫秒级）轮询 `fConnected`，确认断开后再多等一小段让音频端点释放。
+    拿不到物理状态（非 Windows / 无适配器 / 解析不出设备）时只等 settle_s，不猜也不报错。
+    """
+    t0 = time.monotonic()
+    deadline = t0 + max(0.0, float(timeout_s))
+    released = False
+    while True:
+        try:
+            state = device_physical_state(device_id, map_data=physical_connection_map())
+        except Exception:
+            state = None
+        if state is not True:
+            released = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(max(0.05, float(poll_s)))
+    try:
+        time.sleep(max(0.0, float(settle_s)))
+    except Exception:
+        pass
+    return {"ok": True, "released": released,
+            "waited_s": round(time.monotonic() - t0, 2)}
+
+
 def always_status(device_id: str) -> str:
     """常开接收端的实时状态：只读助手写的状态文件，**不做任何设备枚举**。"""
     text = status(device_id)
@@ -1247,12 +1508,12 @@ def _norm_device_text(text: object) -> str:
     return "".join(str(text or "").split()).lower()
 
 
-def mmdevice_endpoints(name: str = "") -> list[dict[str, Any]]:
-    """列出 MMDevices 里和设备名有关的音频端点（Capture + Render 都看）。
+def _mmdevice_rows() -> list[dict[str, Any]]:
+    """从 MMDevices 注册表读出**全部**音频端点（Capture + Render，含未激活的旧记录）。
 
-    `name` 为空时返回所有带 A2DP/SNK 字样的端点（诊断用）；给了名字就只返回
-    名字包含它的端点。每项带 `flow`（Capture/Render）、`name`、`state`、`active`。
-    只读注册表，几毫秒，不碰蓝牙连接。
+    只读注册表、约 3 毫秒。★ 2026-12-18：蓝牙枚举原来在 PowerShell 里跑
+    `Get-PnpDevice -Class AudioEndpoint`（实测 4 秒），现在 endpoint / hfp 判定
+    与 `mmdevice_endpoints` 都从这里取，不再碰 PnP/WMI。
     """
     if sys.platform != "win32":
         return []
@@ -1260,7 +1521,6 @@ def mmdevice_endpoints(name: str = "") -> list[dict[str, Any]]:
         import winreg
     except ImportError:
         return []
-    want = _norm_device_text(name)
     out: list[dict[str, Any]] = []
     for flow in ("Capture", "Render"):
         base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\%s" % flow
@@ -1297,10 +1557,6 @@ def mmdevice_endpoints(name: str = "") -> list[dict[str, Any]]:
                         continue
                     norm = _norm_device_text(text)
                     bluetooth = ("a2dp" in norm) or ("snk" in norm)
-                    if not bluetooth and not want:
-                        continue
-                    if want and want not in norm:
-                        continue
                     try:
                         state_value = int(state) if state is not None else None
                     except (TypeError, ValueError):
@@ -1319,6 +1575,67 @@ def mmdevice_endpoints(name: str = "") -> list[dict[str, Any]]:
                     })
         except OSError:
             continue
+    return out
+
+
+def _endpoint_name_matches(device_name: str, friendly: str) -> bool:
+    """设备名按**词边界**命中端点名（和旧 PowerShell 正则 `(^|\\s|\\()` 同一口径）。
+
+    短名字 `A` 不能把 `A的平板 A2DP SNK` 认成自己的端点 —— 名字前面必须是
+    开头/空白/左括号，后面必须是空白/右括号/结尾。
+    """
+    import re
+
+    if not device_name:
+        return False
+    pattern = r"(^|\s|\()" + re.escape(str(device_name)) + r"(\s|\)|$)"
+    return re.search(pattern, str(friendly or ""), re.IGNORECASE) is not None
+
+
+def _endpoint_flags(device_name: str,
+                    rows: list[dict[str, Any]] | None = None) -> tuple[bool, bool]:
+    """这台设备的 (A2DP 媒体端点 active, Hands-Free 通话端点 active)。
+
+    ★ 2026-12-18：判定口径沿用旧 PowerShell 列表脚本 —— 端点必须 active
+    （注册表 DeviceState==1）、设备名按词边界命中；A2DP/SNK 算媒体端点，
+    Hands-Free 算通话端点。区别只在于数据源换成了毫秒级的注册表。
+    """
+    if not device_name:
+        return False, False
+    if rows is None:
+        rows = _mmdevice_rows()
+    active = False
+    hfp = False
+    for row in rows:
+        if not row.get("active"):
+            continue
+        friendly = str(row.get("name") or "")
+        if not _endpoint_name_matches(device_name, friendly):
+            continue
+        norm = _norm_device_text(friendly)
+        if "a2dp" in norm or "snk" in norm:
+            active = True
+        if "hands-free" in norm or "handsfree" in norm:
+            hfp = True
+    return active, hfp
+
+
+def mmdevice_endpoints(name: str = "") -> list[dict[str, Any]]:
+    """列出 MMDevices 里和设备名有关的音频端点（Capture + Render 都看）。
+
+    `name` 为空时返回所有带 A2DP/SNK 字样的端点（诊断用）；给了名字就只返回
+    名字包含它的端点。每项带 `flow`（Capture/Render）、`name`、`state`、`active`。
+    只读注册表，几毫秒，不碰蓝牙连接。
+    """
+    want = _norm_device_text(name)
+    out: list[dict[str, Any]] = []
+    for item in _mmdevice_rows():
+        norm = _norm_device_text(item.get("name"))
+        if not item.get("bluetooth") and not want:
+            continue
+        if want and want not in norm:
+            continue
+        out.append(item)
     return out
 
 
@@ -1472,3 +1789,52 @@ def cached_devices() -> list[dict]:
 def invalidate_cache() -> None:
     with _CACHE_LOCK:
         _CACHE["at"] = 0.0
+
+
+def cache_ready() -> bool:
+    """是否已经成功枚举过至少一次（哪怕是空表）。"""
+    with _CACHE_LOCK:
+        return bool(_CACHE.get("at"))
+
+
+def request_refresh_async(max_age: float = 60.0) -> bool:
+    """缓存过期时在后台线程刷新，调用方立刻返回（拿上次结果）。
+
+    ★ 2.54.29：用户现场（诊断包）：只运行默认配置、没有任何路由/蓝牙常开，
+    引擎 reconcile 每 20 秒仍会同步调 `list_devices_cached()` 起 PowerShell WinRT
+    枚举（0.4~3 秒）阻塞音频线程；面板也会同步等它。现在这些自动轮询改为
+    “立刻返回缓存 + 最多一个后台刷新线程”，枚举周期也放长（默认 60 秒/握着连接时
+    600 秒）；只有用户点「刷新」才同步强制枚举。
+    """
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if _CACHE["at"] and now - float(_CACHE["at"]) < max_age:
+            return False
+        if _CACHE.get("refreshing"):
+            return False
+        _CACHE["refreshing"] = True
+
+    def runner() -> None:
+        try:
+            with _CACHE_REFRESH_LOCK:
+                with _CACHE_LOCK:
+                    fresh = bool(_CACHE["at"]) and \
+                        (time.monotonic() - float(_CACHE["at"]) < max_age)
+                if not fresh:
+                    devices = list_devices()
+                    with _CACHE_LOCK:
+                        _CACHE["at"] = time.monotonic()
+                        _CACHE["devices"] = list(devices)
+        except Exception:
+            pass
+        finally:
+            with _CACHE_LOCK:
+                _CACHE["refreshing"] = False
+
+    try:
+        threading.Thread(target=runner, name="audiomixing-bt-refresh", daemon=True).start()
+    except Exception:
+        with _CACHE_LOCK:
+            _CACHE["refreshing"] = False
+        return False
+    return True

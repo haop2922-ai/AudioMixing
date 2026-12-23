@@ -196,7 +196,7 @@ def audit_environment() -> None:
 
     # 3. firewall rules pointing at a stale path
     if sys.platform == "win32":
-        ps = ("Get-NetFirewallRule -DisplayName 'Audio Mixing*','WaveLink*','wavelink*' -ErrorAction SilentlyContinue | "
+        ps = ("Get-NetFirewallRule -DisplayName 'Audio Mixing*','WaveLink*','wavelink*','audiomixing*' -ErrorAction SilentlyContinue | "
               "ForEach-Object { $af = $_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; "
               "Write-Output ($_.DisplayName + '|' + $_.Enabled + '|' + $af.Program) }")
         try:
@@ -225,8 +225,17 @@ def audit_environment() -> None:
     leftovers = []
     # 测试与验证脚本用过的所有前缀（含各测试类自己的 am-* 沙箱）。
     for _prefix in ("audiomixing-", "wavelink-", "am-blocked-", "am-beacon",
-                    "am-ports-", "am-mig-", "am-home-", "am-p2p-"):
+                    "am-ports-", "am-mig-", "am-home-", "am-p2p-",
+                    "am-volchain-", "am-multi-files-", "am-zone-", "am-quality-",
+                    "am-shot-"):
         leftovers += [p for p in tmp.glob(_prefix + "*")]
+    # 构建脚本旧版本留下的 zig/Nuitka 缓存（每个 ~700MB）；1 天前的才清，避免撞上正在跑的构建。
+    for p in tmp.glob("nuitka-zig-cache-*"):
+        try:
+            if p.is_dir() and time.time() - p.stat().st_mtime > 86400:
+                leftovers.append(p)
+        except OSError:
+            pass
     # 构建/页面脚本留下的日志与导出的脚本文件。
     for _pattern in ("audiomixing-build-*.log", "audiomixing-page-*.js",
                      "wavelink-page-*.js", "wavelink-firewall.bat"):

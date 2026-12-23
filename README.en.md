@@ -11,7 +11,7 @@ LAN only. No server, no account.
 
 [⬇️ Download for Windows](https://github.com/haop2922-ai/AudioMixing/releases) · [⬇️ Download for Android](https://github.com/haop2922-ai/AudioMixing/releases)
 
-✅ 584 unit tests · the build runs them first and refuses to produce an exe if any fail
+✅ 662 unit tests · the build runs them first and refuses to produce an exe if any fail
 
 ## How it differs from other audio forwarding tools
 
@@ -67,8 +67,7 @@ Console → "Multi-headphone" → tap cards in Simple view, or cells in the matr
 (The system default device plays directly and is never duplicated)
 ```
 
-Full instructions: [docs/使用说明.md](docs/使用说明.md). Known limits:
-[docs/已知限制与边界.md](docs/已知限制与边界.md) (Chinese).
+Full instructions and known limits: [docs/使用说明.md](docs/使用说明.md) (Chinese). Docs are consolidated into 5 entry files; see the navigation block at the top of each.
 
 ## Firewall and ports
 
@@ -162,8 +161,8 @@ packagers avoids the interception entirely.
 library files and Nuitka cannot compile against it.
 
 ⚠️ Do not run the delivered exe from a directory that is rebuilt constantly — some
-security tools block that path. See [docs/构建与分发.md](docs/构建与分发.md) and
-[docs/排查实录-改名事故.md](docs/排查实录-改名事故.md) (Chinese).
+security tools block that path. See [docs/开发与设计.md](docs/开发与设计.md) and
+[docs/BUG修复明细.md](docs/BUG修复明细.md) (Chinese).
 
 Code layout:
 
@@ -190,7 +189,7 @@ python -m unittest discover -s tests
 python tools/build_nuitka.py --test
 ```
 
-The current main branch has **584 unit tests**. There are also a two-node self-test
+The current main branch has **662 unit tests**. There are also a two-node self-test
 (44 checks), exe acceptance (13 checks), APK delivery checks (version / symbols /
 six identical copies) and static UI gates.
 
@@ -200,7 +199,7 @@ Apache License 2.0 — see [LICENSE](LICENSE).
 
 Commercial use, modification, distribution and private use are permitted; keep the
 copyright notice and the LICENSE file. The license history is documented in
-[docs/许可变更公告.md](docs/许可变更公告.md) (Chinese).
+[docs/使用说明.md](docs/使用说明.md) (Chinese).
 
 ## About AI involvement
 
@@ -216,7 +215,7 @@ The author is responsible for:
   mutual exclusion to prevent loops, choosing Nuitka over PyInstaller to avoid
   security-tool interception);
 - All validation (unit tests, pre-build gates, real-device regression);
-- All debugging and root-cause analysis (see [docs/BUG修复明细.md](docs/BUG修复明细.md)).
+- All issue/fix records (see [docs/BUG修复明细.md](docs/BUG修复明细.md)) and root-cause / recurrence-prevention checklists (see [docs/根因库与防复发清单.md](docs/根因库与防复发清单.md)) (Chinese).
 
 AI assisted with: parts of the boilerplate code and some documentation wording.
 Every AI-generated change was read, modified and tested by the author before merging.

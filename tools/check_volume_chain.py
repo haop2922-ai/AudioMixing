@@ -18,8 +18,10 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import pathlib
+import shutil
 import socket
 import sys
 import tempfile
@@ -36,6 +38,8 @@ except Exception:  # pragma: no cover
 
 # 诊断报告会写到 %APPDATA%\Audio Mixing\诊断报告.txt；自测不许写用户的 AppData。
 _SANDBOX = pathlib.Path(tempfile.mkdtemp(prefix="am-volchain-"))
+# ★ 2.54.16：退出时清理沙箱，避免每跑一次门禁就在 %TEMP% 留一个 am-volchain-*。
+atexit.register(lambda: shutil.rmtree(_SANDBOX, ignore_errors=True))
 os.environ["APPDATA"] = str(_SANDBOX)
 os.environ["AUDIOMIXING_HOME"] = str(_SANDBOX)
 
