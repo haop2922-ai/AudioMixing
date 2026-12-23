@@ -9,9 +9,11 @@
 
 LAN only. No server, no account.
 
+**Requirements**: Windows 10/11 x64 (portable exe) · Android 8.0+ (APK).
+
 [⬇️ Download for Windows](https://github.com/haop2922-ai/AudioMixing/releases) · [⬇️ Download for Android](https://github.com/haop2922-ai/AudioMixing/releases)
 
-✅ 662 unit tests · the build runs them first and refuses to produce an exe if any fail
+✅ 736 unit tests · 44 two-node checks · 13 exe acceptance checks · the build runs them first and refuses to produce an exe if any fail
 
 ## How it differs from other audio forwarding tools
 
@@ -32,6 +34,23 @@ other device is a receiver. That is a one-way star. AudioMixing is **symmetric**
 - Phones can act as speakers in two ways: a web page (scan a QR code, install
   nothing) or the native app (lower latency).
 
+## Feature overview (v2.55 / phone 2.100)
+
+- **Point-to-point**: bidirectional routes between two devices; per-route mute and volume; "Smart connect" (智连) auto-accepts incoming listen requests;
+- **Broadcast / listen-only**: one-to-many, one-way; mutually exclusive with listen-only to prevent loops; system audio, a specific app or a microphone can be the source;
+- **Phone as speaker / phone as source**: web listener from a QR code (Saver / Balanced / Quality tiers) or the native app; phone mic or system audio can also be sent to the PC;
+- **Zones (public / private)**: several devices form one sound space with automatic full-duplex audio; private zones are invite-only via a server device plus a two-way allow-list;
+- **Sound Control (formerly "Multi-headphone") and multi-output**: one PC feeds several headsets / speakers at once; whole-desktop capture and per-app capture;
+- **Automation and triggers**: triggered by Wi-Fi connect / disconnect, hotkeys or app start; rules are edited on the PC and can be pushed to a phone for read-only execution;
+- **Audio quality and adaptive link**: Opus encoding (phone→PC), automatic quality tiers, adaptive jitter buffer (40 ms floor), loss-recovery redundancy;
+- **Wireless-debugging Elevated capture (no prompt)**: pair wireless debugging once, then capture internal audio via REMOTE_SUBMUX (Android);
+- **LAN auto-update**: devices advertise new versions, verify size and SHA256, then update; phones with paired wireless debugging can install silently;
+- **Languages / themes / permission hub**: Chinese, English, Japanese, Korean; light/dark × 4 accent colours (8 themes); an 8-item permission hub on Android;
+- **Monitoring / diagnostics / network self-check / reporting**: monitor page, one-click diagnostic zip, network self-check, report page;
+- **Local MCP interface**: a local stdio MCP server so AI clients can read device / routing state and adjust volume (optional).
+
+> Zones, automation, silent upgrades and auto-update require **both ends on a recent version**; old peers fall back by field and cannot use the new features.
+
 ## Who this is NOT for
 
 - You only need "PC audio to my phone" — a dedicated tool for that is less effort;
@@ -39,6 +58,16 @@ other device is a receiver. That is a one-way star. AudioMixing is **symmetric**
 - You need macOS, Linux or iOS — Windows + Android only;
 - You need lossless, guaranteed-glitch-free professional audio — ordinary Wi-Fi
   cannot promise that, and this is not an audio interface.
+
+## Known limits and boundaries
+
+- **Windows 10/11 x64 + Android 8.0+ only** — no macOS, Linux or iOS;
+- **LAN only**: no cross-network, NAT traversal, relay server or account sync;
+- Audio quality depends on Wi-Fi, router, device performance and system power saving; "lossless" and "never stutters" are not promised; this is not a professional audio interface;
+- Phone system-audio capture needs screen-cast consent or paired wireless debugging; behaviour differs by model / ROM;
+- The app **never changes** system firewall / routes / DNS / proxy / hosts, and never turns on USB tethering or hotspot; firewall allow-listing is triggered manually by the user and needs admin confirmation;
+- Phone automation is read-only (edited on the PC, executed on the phone); without paired wireless debugging, capture / silent upgrades still need system consent or user confirmation;
+- Auto-update: phones without paired wireless debugging still need to confirm in the system installer; PC updates require user confirmation — never silent;
 
 ## Quick start
 
@@ -63,8 +92,16 @@ other device is a receiver. That is a one-way star. AudioMixing is **symmetric**
 ### Scenario 3: one PC, two headsets
 
 ```text
-Console → "Multi-headphone" → tap cards in Simple view, or cells in the matrix
+Console → "Sound Control" (formerly Multi-headphone) → tap cards in Simple view, or cells in the matrix
 (The system default device plays directly and is never duplicated)
+```
+
+### Scenario 4: zones (public / private)
+
+```text
+1. Turn on "Zone" on each device → they join the public zone (automatic full-duplex within the zone)
+2. For isolation: one device hosts a private zone → invite the others (two-way allow-list)
+3. Zone members are mute-send by default; tap "Play" (出声) on the device that should speak
 ```
 
 Full instructions and known limits: [docs/使用说明.md](docs/使用说明.md) (Chinese). Docs are consolidated into 5 entry files; see the navigation block at the top of each.
@@ -128,6 +165,7 @@ If devices cannot find each other, check in this order:
   loss, clock drift, and the web listener's current tier and real bitrate;
 - The "Diagnostics" page downloads a zip bundle with logs, config, device list and
   network self-checks;
+- The "Report" page files a report (reuses the last diagnostic bundle within 60 s);
 - Every fix is documented (location / cause / change / regression test) in
   [docs/BUG修复明细.md](docs/BUG修复明细.md) (Chinese).
 
@@ -149,7 +187,7 @@ Docs: `docs/开发与设计.md` §6.4 (Chinese).
 ```bash
 # Windows + Python 3.11+
 python -m pip install nuitka numpy pyogg opuslib_next qrcode pillow
-python tools/build_nuitka.py          # output: dist_nuitka\AudioMixing.exe (~22 MB, one file)
+python tools/build_nuitka.py          # output: dist_nuitka\AudioMixing.exe (~40 MB, one file)
 ```
 
 **Why Nuitka instead of PyInstaller:** PyInstaller's one-file mode extracts itself
@@ -189,7 +227,7 @@ python -m unittest discover -s tests
 python tools/build_nuitka.py --test
 ```
 
-The current main branch has **662 unit tests**. There are also a two-node self-test
+The current main branch has **736 unit tests**. There are also a two-node self-test
 (44 checks), exe acceptance (13 checks), APK delivery checks (version / symbols /
 six identical copies) and static UI gates.
 
@@ -209,7 +247,7 @@ all of the validation. AI was used to assist with coding.
 The author is responsible for:
 
 - All product positioning and feature trade-offs (symmetric routing, shared routing
-  table, multi-headset output, browser speaker);
+  table, Sound Control multi-output, zones (public / private), automation, browser speaker);
 - All architecture decisions (module boundaries, RTP transport, discovery design);
 - All key trade-offs (single-writer mixing per sound card, broadcast/listen-only
   mutual exclusion to prevent loops, choosing Nuitka over PyInstaller to avoid
