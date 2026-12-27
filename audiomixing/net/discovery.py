@@ -186,6 +186,14 @@ IFACE_REFRESH_S = 20.0
 
 
 # 作者：haop2922（HWHHYN）
+def _safe_peer_id(value: Any, max_len: int = 128) -> str:
+    text = str(value or "").strip()
+    if not text or len(text) > max_len:
+        return ""
+    for ch in text:
+        if ord(ch) < 32 or ch in '<>"\'&\\':
+            return ""
+    return text
 def default_node_id() -> str:
     return str(uuid.uuid4())
 
@@ -491,12 +499,14 @@ class DiscoveryRegistry:
 
     def update(self, payload: dict[str, Any], host: str, *, local: bool = False, manual: bool = False) -> PeerEndpoints | None:
         pid = str(payload.get("id") or "")
-        if not pid or pid == self.node_id:
+        # ★ 2.59.24（审查第 1 条）：发现层也不接受可疑设备 ID（控制字符/HTML/引号/超长），
+        #   与面板端转义双保险；名字仍允许任意文本，但渲染时一律转义。
+        if not pid or pid == self.node_id or not _safe_peer_id(pid):
             return None
         # ★ 身份层：设备自报的稳定 device_id / 每次安装的 instance_id。
         #   老端没有这两个键 → 空串，退回"按 node_id 当主键"的老路径（向后兼容）。
-        did = str(payload.get("device_id") or payload.get("deviceId") or "").strip()
-        iid = str(payload.get("instance_id") or payload.get("instanceId") or "").strip()
+        did = _safe_peer_id(payload.get("device_id") or payload.get("deviceId") or "")
+        iid = _safe_peer_id(payload.get("instance_id") or payload.get("instanceId") or "")
         rank = address_rank(host, self._local_ips, self._link_types, self.link_preference)
         with self._lock:
             # 同一 deviceId 但 instanceId 不同 = 两台真机搬了同一份配置。
@@ -858,6 +868,11 @@ class DiscoveryRegistry:
             for peer in self._peers.values():
                 if low in peer.name.lower() or low in peer.host:
                     return peer
+            # ★ 2026-12-26：按多链路地址（USB/有线/Wi-Fi）也能解析到同一台设备。
+            for peer in self._peers.values():
+                for h in peer.hosts:
+                    if str(h or '').strip().lower() == low:
+                        return peer
         return None
 
     def merge_identity(self, keep: str, drop: str) -> dict[str, Any]:
@@ -907,6 +922,7 @@ class DiscoveryRegistry:
         for peer in self._peers.values():
             if (peer.node_id.lower() == low or peer.device_id.lower() == low
                     or peer.name.lower() == low or peer.host == selector
+                    or any(str(h or '').strip().lower() == low for h in peer.hosts)
                     or any(alias.lower() == low for alias in peer.alias_ids)):
                 return peer
         return None
@@ -1933,14 +1949,19 @@ class BeaconService:
                     continue
             except Exception:
                 continue
-            host = str(getattr(peer, "host", "") or "")
-            if not host or host in {h for h, _p in out}:
-                continue
             # 端口用对端自己公布的发现端口（被占时可能不是 17830）；没报就用我们的默认。
             port = int(getattr(peer, "disc_port", 0) or 0) or self.port
-            out.append((host, port))
-            if len(out) >= 16:
-                break
+            # ★ 2026-12-26：同一台设备可能同时有 USB / 有线 / Wi-Fi 多条地址；单播信标
+            #   覆盖它的每一个已知地址，避免只往一条链路发、另一条链路永远收不到。
+            candidates = [str(getattr(peer, "host", "") or "")]
+            candidates.extend(str(h or "") for h in (getattr(peer, "hosts", None) or []))
+            for host in candidates:
+                host = host.strip()
+                if not host or host in {h for h, _p in out}:
+                    continue
+                out.append((host, port))
+                if len(out) >= 16:
+                    return out
         return out
 
     def _listen_loop(self) -> None:

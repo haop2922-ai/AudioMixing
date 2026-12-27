@@ -24,10 +24,45 @@ from typing import Any
 TCP = "tcp"
 UDP = "udp"
 _MAX_SPAN = 200
+# ★ 2.59.24（审查第 8 条）：配置加载 / 面板 / CLI / 端口守卫共用同一套边界。
+MIN_PORT = 1024
+MAX_PORT = 65534
+MAX_WEB_PORT = 65533      # web_port + 1 也必须是合法 TCP 端口
+MAX_AUDIO_PORT = 65533    # 需要留一个端口给 broadcast_port = audio_port + 1
+
+
+def valid_udp_port(port: Any) -> bool:
+    try:
+        if isinstance(port, bool):
+            return False
+        value = int(port)
+    except (TypeError, ValueError):
+        return False
+    return MIN_PORT <= value <= MAX_PORT
+
+
+def valid_audio_port(port: Any) -> bool:
+    try:
+        if isinstance(port, bool):
+            return False
+        value = int(port)
+    except (TypeError, ValueError):
+        return False
+    return MIN_PORT <= value <= MAX_AUDIO_PORT
+
+
+def valid_web_port(port: Any) -> bool:
+    try:
+        if isinstance(port, bool):
+            return False
+        value = int(port)
+    except (TypeError, ValueError):
+        return False
+    return MIN_PORT <= value <= MAX_WEB_PORT
 
 
 def _tcp_free(port: int) -> bool:
-    if not 1024 <= int(port) <= 65534:
+    if not valid_udp_port(port):
         return False
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -39,7 +74,7 @@ def _tcp_free(port: int) -> bool:
 
 
 def _udp_free(port: int) -> bool:
-    if not 1024 <= int(port) <= 65534:
+    if not valid_udp_port(port):
         return False
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -98,6 +133,15 @@ def ensure_ports(cfg: Any, *, save: bool = True) -> dict[str, int]:
     audio = int(getattr(cfg, "audio_port", 47831))
     bcast = int(getattr(cfg, "broadcast_port", 0) or 0) or (audio + 1)
     disc = int(getattr(cfg, "discovery_port", 17830))
+    # 兼容旧调用方直接塞边界值进 cfg：守卫只处理自己支持的范围。
+    if not valid_web_port(web):
+        web = 17800
+    if not valid_audio_port(audio):
+        audio = 47831
+    if not valid_udp_port(bcast):
+        bcast = audio + 1
+    if not valid_udp_port(disc):
+        disc = 17830
 
     # A valid layout needs four distinct numbers and web/web+1 free.
     reserved = {audio, disc}

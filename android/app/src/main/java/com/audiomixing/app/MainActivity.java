@@ -122,6 +122,12 @@ public class MainActivity extends Activity {
     private Engine engine;
     private Handler ui;
     private int uiPaletteRevision;
+    /** ★ 2.109：是否已同意《使用须知》；未同意前不启动引擎/前台服务，主界面也不可操作。 */
+    private boolean usageAccepted;
+    /** ★ 2.109：主界面是否已经进入（避免重复搭建/启动）。 */
+    private boolean mainEntered;
+    /** ★ 2.109：首次启动的《使用须知》对话框（不可取消，必须二选一）。 */
+    private Dialog usageNoticeDialog;
 
     private LinearLayout listBox;
     private TextView pill;
@@ -216,6 +222,10 @@ public class MainActivity extends Activity {
     /** ★ 2.67：声源键是否是手机 3×3 里的「左右半边键」样式（平板用两个独立整键）。 */
     private boolean srcHalfStyle;
     private int activePage = 0;
+    /** ★ 2.102：界面是否在前台（供后台小浮窗判断“只后台显示”；启动默认 true，避免刚进界面闪一下）。 */
+    public static volatile boolean uiForeground = true;
+    /** 用户在设置里打开浮窗开关但系统悬浮窗权限未给时，去系统页授权回来自动续开。 */
+    private boolean pendingOverlayEnable;
     private TextView zoneBlockNote;
     /** ★ 2026-12-20：收到私域邀请 / 服务端有待审批申请时的顶部提示条（点击进私域分区）。 */
     private TextView zonePromptBanner;
@@ -232,6 +242,8 @@ public class MainActivity extends Activity {
     /** ★ 2.54.22：外放档「广播我的声音」先要投屏授权（授权回来 Engine 自动 setBroadcasting(true)）。 */
     private static final int CAP_PROMPT_BROADCAST = 4;
     private boolean capturePromptShowing;
+    /** ★ 2026-12-26：正在送静音档，点一下要切外放档、等投屏授权回来再切。 */
+    private boolean pendingSwitchToExternal;
     /** ★ 2.75：只有用户明确点了「配对无线调试」才在配对回来时自动续送（避免按返回键关掉确认框后冷却过期自动开始送声）。 */
     private boolean pendingSendAfterPair;
     // ★ ④ 安全停发提示（"已停止向 XXX 发送…"，和自动收听是两件事，保留）。
@@ -500,6 +512,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onBackPressed() {
+        // ★ 2.109：《使用须知》未处理前，返回键不能绕过。
+        if (!usageAccepted) {
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         // ★ 2026-12-14：先按「语言 + 亮暗 + 强调色」算好，再搭界面。
@@ -514,8 +535,29 @@ public class MainActivity extends Activity {
         //   表现为"按音量键声音不变"。我们播放用的就是 STREAM_MUSIC（AudioTrack 的
         //   USAGE_MEDIA），这里明确把音量键指向它；绝不主动改系统音量。
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
-        engine = Engine.get(this);
         ui = new Handler(Looper.getMainLooper());
+        applySystemBars();
+        // ★ 2.109：首次启动必须先处理《使用须知》—— 同意前不创建引擎、不搭主界面、不启动服务。
+        if (usageNoticeAccepted()) {
+            usageAccepted = true;
+            enterMain();
+        } else {
+            View placeholder = new View(this);
+            placeholder.setBackgroundColor(BG);
+            setContentView(placeholder);
+            showUsageNoticeDialog();
+        }
+        // ★ 2.95：需要用户手动授予/开启的权限统一收进顶部「权限」页；
+        //   启动时不再自动弹通知/附近设备/定位/电池优化窗口（避免一打开就连续要权限）。
+    }
+
+    /** ★ 2.109：用户同意《使用须知》（或此前已同意）后，才启动引擎/前台服务并搭建主界面。 */
+    private void enterMain() {
+        if (mainEntered) {
+            return;
+        }
+        mainEntered = true;
+        engine = Engine.get(this);
         // ★ 2.54.17：电脑「发到手机」推来自动化 → 手机端只读保存并提示（不提供手机编辑）。
         engine.setAutomationImportListener(new Engine.AutomationImportListener() {
             @Override
@@ -532,29 +574,135 @@ public class MainActivity extends Activity {
         // ★ 系统媒体音量现在只在「详细」档和诊断报告里出现（引擎那边读的），
         //   界面上不再单开一行 —— 用户把「送什么声音」那一整块连同它一起删掉了。
         viewMode = loadViewMode();     // ★ 上次看的是哪一档，这次还看哪一档
-
         applySystemBars();
-
         setContentView(buildUi());
+        engine.start();               // 同意后才开始找设备
+        // ★ 2.110：不再一打开 App 就起常驻前台服务/通知；真正开始送声/收听/广播/域时才按需启动。
+        if (uiForeground) {
+            ticking = true;
+            ui.removeCallbacks(tick);
+            ui.post(tick);
+        }
+    }
 
-        engine.start();               // 打开 App 就开始找设备，不需要用户做任何事
-        MixService.safeStart(this);   // 常驻通知；服务起不来也不影响界面可用
-        // ★ 2.95：需要用户手动授予/开启的权限统一收进顶部「权限」页；
-        //   启动时不再自动弹通知/附近设备/定位/电池优化窗口（避免一打开就连续要权限）。
+    /** ★ 2.109：首次启动的精简版《使用须知》（不可返回/点外部绕过；必须二选一）。 */
+    private void showUsageNoticeDialog() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        d.setCancelable(false);
+        d.setCanceledOnTouchOutside(false);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(Palette.dialogBg(), dp(20), LINE, Math.max(1, dpi(1))));
+        int pad = dpi(16);
+        box.setPadding(pad, pad, pad, pad);
+
+        box.addView(text("使用须知", 17f, FG, true));
+
+        TextView body = text(UsageNotice.compactText(), 12f, FG, false);
+        body.setLineSpacing(dp(4), 1f);
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(true);
+        sv.addView(body, new ViewGroup.LayoutParams(MATCH, WRAP));
+        int bodyH = Math.max(dpi(180),
+                (int) (getResources().getDisplayMetrics().heightPixels * 0.46f));
+        box.addView(sv, margins(MATCH, bodyH, 0, dpi(10), 0, dpi(12)));
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+
+        TextView agree = chip("我已阅读并同意");
+        styleChip(agree, true, "我已阅读并同意");
+        agree.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                markUsageNoticeAccepted();
+                usageAccepted = true;
+                usageNoticeDialog = null;
+                d.dismiss();
+                enterMain();
+            }
+        });
+        LinearLayout.LayoutParams alp = margins(0, dpi(46), 0, 0, dpi(8), 0);
+        alp.weight = 1f;
+        btns.addView(agree, alp);
+
+        TextView disagree = chip("不同意退出");
+        disagree.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                usageNoticeDialog = null;
+                d.dismiss();
+                finishAffinity();
+            }
+        });
+        LinearLayout.LayoutParams dlp = margins(0, dpi(46), 0, 0, 0, 0);
+        dlp.weight = 1f;
+        btns.addView(disagree, dlp);
+        box.addView(btns);
+
+        // 返回键不能关闭须知（setCancelable(false) 之外再拦一层）。
+        d.setOnKeyListener(new Dialog.OnKeyListener() {
+            @Override
+            public boolean onKey(android.content.DialogInterface dialog, int keyCode, KeyEvent event) {
+                return keyCode == KeyEvent.KEYCODE_BACK;
+            }
+        });
+        usageNoticeDialog = d;
+        showModernDialog(d, box, 520f);
+    }
+
+    /** ★ 2.109：读取「已同意使用须知」标记（仅本应用私有 SharedPreferences）。 */
+    private boolean usageNoticeAccepted() {
+        try {
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getBoolean(UsageNotice.KEY_ACCEPTED, false);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** ★ 2.109：写入「已同意使用须知」标记（带须知版本号）。 */
+    private void markUsageNoticeAccepted() {
+        try {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putBoolean(UsageNotice.KEY_ACCEPTED, true)
+                    .putString(UsageNotice.KEY_VERSION, UsageNotice.VERSION)
+                    .apply();
+        } catch (Throwable ignored) {
+            // 存不了只是下次启动还会再看一次须知，不影响使用
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        ticking = true;
+        uiForeground = true;
+        ticking = usageAccepted;
         // 从系统「热点和网络共享」页回来时，设置页可能还开着：立刻重读 USB 状态。
         if (linkUsbText != null) {
             setTextIfChanged(linkUsbText, usbTetherStatusText());
+        }
+        // ★ 2.102：从系统「显示在其他应用上层」授权页回来，若刚才是在设置里点开浮窗开关，自动续开。
+        if (pendingOverlayEnable) {
+            pendingOverlayEnable = false;
+            if (LinkOverlay.canDraw(this)) {
+                LinkOverlay.setEnabled(this, true);
+                toast("已允许悬浮窗权限，悬浮窗监控已开启（回桌面/切后台且有活动链路时显示）");
+                LinkOverlay.refresh(this);
+            } else {
+                toast("仍未允许「显示在其他应用上层」：悬浮窗监控保持关闭");
+            }
+            if (activePage == 3) {
+                rebuildSettingsPage();
+            }
         }
         // ★ 2.95：从系统设置/权限页返回时，重建「权限」页让各项状态实时更新。
         if (engine != null && activePage == 4 && pagePermissions != null) {
             rebuildPermissionsPage();
         }
+        LinkOverlay.refresh(this);
         // ★ 2.96：从别的页面回来时刷新自动化/诊断页内容。
         if (engine != null && activePage == 5 && pageAutomation != null) {
             rebuildAutomationPage();
@@ -580,19 +728,24 @@ public class MainActivity extends Activity {
                 Discovery.Peer pp = pendingSend;
                 pendingSend = null;
                 pendingSendAfterPair = false;
+                pendingSwitchToExternal = false;
                 startSendFlow(pp);
             } else {
                 engine.retrySenderNow();
             }
         }
-        ui.removeCallbacks(tick);
-        ui.post(tick);
+        if (usageAccepted) {
+            ui.removeCallbacks(tick);
+            ui.post(tick);
+        }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         ticking = false;              // 界面不可见就别刷了（音频照跑，那是 Service 的事）
+        uiForeground = false;
+        LinkOverlay.refresh(this);
         ui.removeCallbacks(tick);
     }
 
@@ -624,10 +777,17 @@ public class MainActivity extends Activity {
         //   系统状态栏一直显示「正在获取屏幕」。
         //   按 Home 或切到别的 App 不算 finishing，后台传输照旧由服务负责。
         if (isFinishing()) {
+            uiForeground = false;
             try {
                 stopService(new Intent(this, MixService.class));
             } catch (Throwable t) {
                 Log.w("AM-Main", "关闭界面时停止前台服务失败", t);
+            }
+            if (engine != null) {
+                try {
+                    engine.stop();
+                } catch (Throwable ignored) {
+                }
             }
         }
         ui.removeCallbacks(tick);
@@ -688,6 +848,7 @@ public class MainActivity extends Activity {
         boolean wantBroadcast = pendingBroadcastAfterMic;
         pendingSend = null;
         pendingSendAfterPair = false;
+        pendingSwitchToExternal = false;
         pendingBroadcastAfterMic = false;
         if (!ok) {
             // 采本机声音也要这个权限（系统对 AudioRecord 一律要求），所以这句话必须说准，
@@ -728,6 +889,7 @@ public class MainActivity extends Activity {
             projectionFromPermissions = false;
             pendingSend = null;
             pendingSendAfterPair = false;
+            pendingSwitchToExternal = false;
             engine.cancelPendingSend("你在系统窗口里拒绝了授权");
             if (fromPerm) {
                 toast("没有授权共享屏幕读取：采集本机声音仍不可用（可改用麦克风，或在顶部「权限」页配对无线调试免弹窗）");
@@ -794,7 +956,14 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** ★ 2.111：界面按需拉起后台服务的检查节流（避免 150ms 刷一次 SharedPreferences）。 */
+    private long lastServiceCheckMs;
+
     private void refresh() {
+        // ★ 2.109：《使用须知》未处理前不启动引擎、不刷新主界面。
+        if (!usageAccepted || engine == null) {
+            return;
+        }
         // ★ 2.52.18：连接电脑后主题跟随电脑 —— 引擎套用新主题后 Palette.revision 变化。
         // ★ 2.72（用户第 3 条「按键颜色不同步」）：不再依赖 recreate()（在后台/恢复瞬间
         //   可能失效，而旧代码已经把 revision 记成已处理 → 按钮永远停在旧颜色）。
@@ -814,9 +983,33 @@ public class MainActivity extends Activity {
             refreshNow();
             return;
         }
-        // 服务被停掉（通知里的「停止」）而界面还开着：自动恢复发现，别让用户对着空列表发呆。
+        // 服务被系统停掉而界面还开着：自动恢复发现；但用户从通知主动「停止并关闭」/划掉后
+        // 不得立刻又把引擎拉起来（2.111）。
         if (!engine.isStarted()) {
-            engine.start();
+            if (!engine.stoppedByUser()) {
+                engine.start();
+            }
+        }
+        // ★ 2.111：有自动化规则/远端自动收听等后台工作但服务没在跑时，按需恢复前台服务；
+        //   用户主动停止后保持停止，直到下一次用户操作（Engine.start 会清掉 stoppedByUser）。
+        long nowMono = android.os.SystemClock.elapsedRealtime();
+        if (nowMono - lastServiceCheckMs >= 1000L) {
+            lastServiceCheckMs = nowMono;
+            try {
+                if (!engine.stoppedByUser() && engine.hasActiveWork() && !MixService.isRunning()) {
+                    MixService.safeStart(this);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        // ★ 2.110：没有 WiFi/USB/有线可用局域网链路时，引擎自动完整退出域后在这里提示。
+        String zoneAutoMsg = engine.takeZoneAutoExitMessage();
+        if (zoneAutoMsg != null && !zoneAutoMsg.isEmpty()) {
+            toast(zoneAutoMsg);
+        }
+        String p2pAutoMsg = engine.takeP2pAutoStopMessage();
+        if (p2pAutoMsg != null && !p2pAutoMsg.isEmpty()) {
+            toast(p2pAutoMsg);
         }
         // ★ 2.56：私域默认送设备媒体声 —— 加入私域后若还没系统投屏授权，主动拉起一次授权窗口。
         maybeRequestZoneProjection();
@@ -870,7 +1063,8 @@ public class MainActivity extends Activity {
         updateHeader(peers.size());
         maybeAutoInstallUpdate();
         refreshUpdateBanner();
-        refreshZone(peers);
+        // ★ 2026-12-26：域页显示「真实直连 + 中继电脑跨网段转来的域成员」；点对点列表仍用直连 peers。
+        refreshZone(engine.zonePeers());
         refreshZoneBlock(peers);
         maybeShowZoneInviteDialog();
         maybeShowAutomationShareDialog();
@@ -1124,6 +1318,7 @@ public class MainActivity extends Activity {
                 } else {
                     // ★ 2.75（用户第 4 条）：加入前默认本设备出声（可点旁边按钮关掉）。
                     engine.setZoneState(zoneJoinSpeaker ? 2 : 1, Boolean.FALSE);
+                    MixService.safeStart(MainActivity.this);
                 }
                 zoneSig = "";
                 refreshNow();
@@ -2356,11 +2551,12 @@ public class MainActivity extends Activity {
 
         box.addView(text("⬆ 发现新版本 v" + st.version, 16f, FG, true));
         String src = st.sourceName.isEmpty() ? "局域网设备" : st.sourceName;
-        String body = "已从「" + src + "」自动下载并校验（SHA256 一致）。\n"
+        String body = "已从「" + src + "」自动下载并校验完整性（SHA256 一致）。\n"
+                + "注意：SHA256 只验证文件完整性，不验证发送设备身份；请只使用可信局域网设备。\n"
                 + "当前版本：v" + st.localVersion + " → 新版本：v" + st.version + "\n"
                 + "安装包大小：" + Math.max(1, Math.round(st.size / 1024f)) + " KB\n\n"
                 + "点「安装更新」只会打开系统安装界面，还需要你在系统界面里点「安装」确认；"
-                + "本应用不会静默安装，也不会自动重启。";
+                + "打开前会显式核对更新包签名与当前应用一致。本应用不会静默安装，也不会自动重启。";
         TextView info = text(body, 12f, FG, false);
         info.setLineSpacing(dp(3), 1f);
         box.addView(info, margins(MATCH, WRAP, 0, dpi(10), 0, dpi(12)));
@@ -2647,6 +2843,9 @@ public class MainActivity extends Activity {
         }
         boolean on = engine.isListening(p);
         engine.setListening(p, !on);
+        if (!on) {
+            MixService.safeStart(this);
+        }
         toast((on ? "已停止收听 " : "开始收听 ") + p.label());
         refreshNow();
     }
@@ -2665,25 +2864,33 @@ public class MainActivity extends Activity {
         //   所以这里**不再**因为"正在广播"去拦着逐台那个按钮 —— 广播是电台，
         //   逐台「送声音」是点对点，两条线互不相干：广播开着也能单独补送给某台。
         if (engine.isSending(p)) {
-            // ★ 2026-11-04（第 4 条 + 第 2 档）：用户要求"按一下换一下"的循环，**不弹窗**。
-            //   顺序固定 0 → 1 → 2 → 0：
-            //     第 1 档（送声+外放）→ 再按一次进入第 2 档（送声+手机静音）；
-            //     第 2 档 → 再按一次回到第 0 档（停止送声，并还原系统媒体音量）。
+            // ★ 2026-12-26（用户）：改成「静音档先、外放档后」循环 0 停止 → 2 静音 → 1 外放 → 0。
+            //   大多数人要的是静音档直接走无线调试 shell 采音（免投屏弹窗），不再先强制外放。
             int mode = engine.sendMode();
-            if (mode >= 2) {
+            if (mode == 1) {
                 engine.setSendMode(0);      // 内部会把音量还原
                 toast("已停止送声音：" + p.label() + "（第 0 档）");
-            } else {
-                engine.setSendMode(2);
-                toast("第 2 档：手机会静音，声音仍在传给电脑");
+                refreshNow();
+                return;
             }
-            refreshNow();
+            // 静音档（2）→ 外放档（1）：本机声音需要投屏授权；已授权或麦克风直接切。
+            if (engine.sourceKind() != AudioSend.SRC_PLAYBACK || engine.hasProjection()) {
+                engine.setSendMode(1);
+                toast("已切到外放档：手机也会播放本机声音");
+                refreshNow();
+                return;
+            }
+            pendingSend = p;
+            pendingSendAfterPair = false;
+            pendingSwitchToExternal = true;
+            showCapturePrompt(CAP_PROMPT_SEND, p);
             return;
         }
         // 已经在送别的设备（档位 1/2）：把这一台加进目标，保持当前档位。
         // 这就是"多送一台只是多一个收包人"，不重建采集。
         if (engine.sendMode() >= 1 && engine.sourceEnabled()) {
             engine.setSending(p, true);
+            MixService.safeStart(this);
             toast("开始送声音：" + p.label() + "（第 " + engine.sendMode() + " 档）");
             refreshNow();
             return;
@@ -2783,6 +2990,7 @@ public class MainActivity extends Activity {
      */
     private void askPcForBluetooth(final Discovery.Peer p) {
         engine.setBtWant(p, true);
+        MixService.safeStart(this);
         toast("已请电脑去连你的蓝牙 —— 连上后声音就走蓝牙过去；"
                 + "连成没连成看电脑面板 ② 里「蓝牙（手机的声音）」那一段");
     }
@@ -2820,17 +3028,24 @@ public class MainActivity extends Activity {
             // ★ 2.75：不再直接拉系统「共享屏幕」窗口 —— 先弹应用内确认框（NectarLink 式）：
             //   已配对但暂时连不上 → 重试无线调试 / 临时投屏；
             //   未配对 → 一次配对无线调试（以后免弹窗） / 继续走系统授权。
+            // ★ 2026-12-26：默认静音档时已配对走 shell 会直接放行，不会走到这里。
             pendingSend = p;
             pendingSendAfterPair = false;
+            pendingSwitchToExternal = false;
             showCapturePrompt(CAP_PROMPT_SEND, p);
             return;
         }
         pendingSend = null;
         pendingSendAfterPair = false;
+        pendingSwitchToExternal = false;
+        // ★ 2026-12-26：新起送声默认静音档（shell 采音），不会先落进外放档触发投屏弹窗。
+        boolean silentStart = engine.sourceKind() == AudioSend.SRC_PLAYBACK
+                && engine.sendModePref() != 1;
         engine.setSending(p, true);
         // 提示里说的是"打算送什么"；真实采到的是什么，下面那行状态 150ms 内就会如实刷新
         // （采不到本机声音时会写"已退回麦克风 + 原因"）。
-        toast("开始送声音：" + AudioSend.sourceShortName(want) + " → " + p.label());
+        toast("开始送声音：" + AudioSend.sourceShortName(want) + " → " + p.label()
+                + (silentStart ? "（静音档，手机不响）" : ""));
         MixService.safeStart(this);
         refreshNow();
     }
@@ -2864,7 +3079,8 @@ public class MainActivity extends Activity {
         // ★ 2.54.22：外放档广播改用投屏授权采集（手机正常外放、无监听音轨回路）；
         //   静音档仍走无线调试 Elevated 免弹窗。
         if (on && engine.sourceKind() == AudioSend.SRC_PLAYBACK
-                && !engine.hasProjection() && engine.sendWouldPlayOutLoud()) {
+                && !engine.hasProjection()
+                && (engine.sendWouldPlayOutLoud() || !ElevatedAdb.canUseElevatedForRoute(this))) {
             showCapturePrompt(CAP_PROMPT_BROADCAST, null);
             return;
         }
@@ -2932,7 +3148,7 @@ public class MainActivity extends Activity {
         // ★ 2.54.22：点对点/广播的「外放档」（手机也外放）同样必须走投屏采集：不再经过
         //   REMOTE_SUBMIX + 监听音轨回放（K90 上这条回路会拖慢/回采采音流，导致电脑端卡顿）。
         final boolean sendPlayback = (kind == CAP_PROMPT_SEND || kind == CAP_PROMPT_BROADCAST)
-                && engine != null && engine.sendWouldPlayOutLoud();
+                && engine != null && (engine.sendWouldPlayOutLoud() || pendingSwitchToExternal);
         final boolean playbackProj = zonePlayback || sendPlayback;
         String body;
         if (zonePlayback) {
@@ -2941,11 +3157,17 @@ public class MainActivity extends Activity {
                     + "音量键调的就是本机真实音量 —— 能调大、调小，也能把外放关掉。\n\n"
                     + "Android 会弹一次「录制或投放」窗口（授权时选「共享整个屏幕」）；App 存活期间只需授权一次。\n"
                     + "只想静默送声、不需要本机外放时，切回「激活」即可继续走无线调试免弹窗采音。";
+        } else if (pendingSwitchToExternal) {
+            body = "当前正在「静音档」送声（手机不响，走无线调试 shell 采音）。\n\n"
+                    + "切到外放档（手机也播放本机声音）需要系统投屏授权采集（只传声音、不传画面）："
+                    + "这样媒体输出不会被改道，手机正常外放、音量键调的就是本机真实音量。\n\n"
+                    + "Android 会弹一次「录制或投放」窗口（授权时选「共享整个屏幕」）；App 存活期间只需授权一次。\n"
+                    + "不想授权就点「取消」：保持静音档继续送声，不会中断。";
         } else if (sendPlayback) {
             body = "当前「送声音」是外放档（手机也会播放本机声音）。\n\n"
                     + "外放档要让手机按正常通路外放，同时把同一份声音送给对方，所以采本机声音要用系统投屏授权"
                     + "（只传声音、不传画面）：不再经过会把媒体改道、再用监听音轨回放的无线调试方式 —— "
-                    + "K90 上那条监听回路会拖慢或回采采音流，导致送出去的声音卡顿、音质断崖下降。\n\n"
+                    + "那会拖慢或回采采音流，导致送出去的声音卡顿、音质断崖下降。\n\n"
                     + "Android 会弹一次「录制或投放」窗口（授权时选「共享整个屏幕」）；App 存活期间只需授权一次。\n"
                     + "只想静默送声、不需要手机外放时，切到「静音档」即可继续走无线调试免弹窗采音。";
         } else if (btBlocks) {
@@ -3016,6 +3238,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 acted[0] = true;
                 d.dismiss();
+                pendingSwitchToExternal = false;
                 if (kind == CAP_PROMPT_SEND || kind == CAP_PROMPT_BROADCAST) {
                     if (kind == CAP_PROMPT_SEND) {
                         pendingSend = null;
@@ -3033,6 +3256,7 @@ public class MainActivity extends Activity {
                 capturePromptShowing = false;
                 if (!acted[0] && (kind == CAP_PROMPT_SEND || kind == CAP_PROMPT_BROADCAST)) {
                     // 按返回键/点遮罩关掉确认框 ≠ 选择配对：清掉待办，避免之后冷却过期自动开始送声。
+                    pendingSwitchToExternal = false;
                     if (kind == CAP_PROMPT_SEND) {
                         pendingSend = null;
                         pendingSendAfterPair = false;
@@ -3060,14 +3284,22 @@ public class MainActivity extends Activity {
         if (kind == CAP_PROMPT_SEND) {
             pendingSend = peer;
             pendingSendAfterPair = false;
+            boolean switchExternal = pendingSwitchToExternal;
+            pendingSwitchToExternal = false;
             if (peer != null) {
-                engine.requestSendWithPlayback(peer);      // 授权回来之后还知道要送给谁
+                if (switchExternal) {
+                    engine.requestSendWithPlayback(peer, 1);   // 授权回来切到外放档
+                } else {
+                    engine.requestSendWithPlayback(peer);      // 授权回来之后还知道要送给谁
+                }
             }
             if (!requestProjection()) {
                 pendingSend = null;
                 engine.cancelPendingSend("这台设备没有投屏服务，送不了本机声音");
-                toast("这台设备没有投屏服务，送不了本机声音；可以改用麦克风或静音档");
-            } else if (engine != null && engine.sendWouldPlayOutLoud()) {
+                toast(switchExternal
+                        ? "这台设备没有投屏服务，切不了外放档；保持静音档继续送声"
+                        : "这台设备没有投屏服务，送不了本机声音；可以改用麦克风或静音档");
+            } else if (engine != null && (engine.sendWouldPlayOutLoud() || switchExternal)) {
                 toast("请在系统窗口点「允许」（外放档用系统投屏授权采集，手机正常外放，不再走监听音轨回路）");
             }
             return;
@@ -3740,8 +3972,25 @@ public class MainActivity extends Activity {
         if (activePage != 3) {
             settingsReturnPage = activePage;
         }
+        // ★ 2.102：每次打开设置都重建，悬浮窗权限/开关/透明度状态不会过期。
+        rebuildSettingsPage();
         selectPage(3);
         refreshNow();
+    }
+
+    /** ★ 2.102：重建设置页内容（保留外层 pageSettings 容器与页面显隐状态）。 */
+    private void rebuildSettingsPage() {
+        if (pageSettings == null) {
+            return;
+        }
+        LinearLayout fresh = buildSettingsPage();
+        pageSettings.removeAllViews();
+        while (fresh.getChildCount() > 0) {
+            View child = fresh.getChildAt(0);
+            ViewGroup.LayoutParams lp = child.getLayoutParams();
+            fresh.removeViewAt(0);
+            pageSettings.addView(child, lp);
+        }
     }
 
     /** ★ 2.95：设置页正文（原设置弹窗的所有非权限设置内容）。 */
@@ -3781,8 +4030,11 @@ public class MainActivity extends Activity {
         page.addView(buildPortSettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
         page.addView(buildVolumePolicySettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
         page.addView(buildAutomationTrustedSettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        page.addView(buildOverlaySettings(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
         page.addView(buildQuickEntries(leave), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
         page.addView(buildAbout(leave), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
+        // ★ 2.109：设置页底部完整长文《使用须知》（Android 端内容，随设置页滚动完整展示）。
+        page.addView(buildUsageNoticeCard(), margins(MATCH, WRAP, 0, dpi(10), 0, 0));
 
         TextView ok = chip("完成");
         styleChip(ok, true, "完成");
@@ -4066,6 +4318,180 @@ public class MainActivity extends Activity {
         return box;
     }
 
+    /** ★ 2.102：设置 → 悬浮窗监控（可选；默认关闭、点击穿透、透明度 30%~100%）。 */
+    private View buildOverlaySettings() {
+        LinearLayout box = settingsSection("悬浮窗监控（可选）");
+        TextView desc = text("回桌面/切到后台且有活动链路时显示小浮窗：点对点只显示当前活动设备、"
+                + "域显示每个成员（各自链路不同）、只听显示广播源、广播发送显示空心灰“无反馈”；"
+                + "未测到/无反馈也是空心灰。默认点击完全穿透不挡操作；可在下面临时允许拖动调整位置"
+                + "（靠近左/右/上/下四边自动吸附），并选择竖排或横排；贴边时会自动隐藏成小圆点边条"
+                + "（无论是否开启点击穿透/拖动模式），每个设备一个圆点、用颜色区分当前连接情况；"
+                + "触摸圆点边条附近（或鼠标/手写笔悬停）会弹出完整浮窗，片刻后自动收回。"
+                + "锁屏/回前台/无活动链路自动隐藏。默认关闭，需要系统“显示在其他应用上层”特殊权限。", 11.5f, DIM, false);
+        desc.setLineSpacing(dp(2), 1f);
+        box.addView(desc, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(6)));
+        final boolean can = LinkOverlay.canDraw(this);
+        if (!can) {
+            TextView warn = text("尚未允许「显示在其他应用上层」：打开下面开关会跳到系统授权页，"
+                    + "本应用不会自动弹窗请求。", 11f, WARN, false);
+            warn.setLineSpacing(dp(2), 1f);
+            box.addView(warn, margins(MATCH, WRAP, 0, 0, 0, dpi(6)));
+        }
+        // ★ 2.104：把当前真实状态写出来，避免“开了没看见”误以为没实现：
+        // 需要 权限已允许 + 开关已开启 + 有活动链路 + 已切到后台 四个条件同时满足才会显示。
+        int activeLinks = 0;
+        try {
+            if (engine != null) {
+                activeLinks = engine.overlayItems().size();
+            }
+        } catch (Throwable ignored) {
+        }
+        String nowState = "当前：" + (can ? "权限已允许" : "权限未允许")
+                + " · " + (LinkOverlay.enabled(this) ? "开关已开启" : "开关已关闭")
+                + " · 活动链路 " + activeLinks + " 个"
+                + (activeLinks > 0 ? "（切到后台后显示）" : "（无活动链路时不会显示）");
+        TextView stateLine = text(nowState, 11f, activeLinks > 0 && can ? OK : DIM, true);
+        stateLine.setLineSpacing(dp(2), 1f);
+        box.addView(stateLine, margins(MATCH, WRAP, 0, 0, 0, dpi(4)));
+        final android.widget.CheckBox cb = new android.widget.CheckBox(this);
+        cb.setText("启用悬浮窗监控（需允许“显示在其他应用上层”）");
+        cb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        cb.setTextColor(FG);
+        cb.setChecked(LinkOverlay.enabled(this) && can);
+        cb.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                if (!isChecked) {
+                    LinkOverlay.setEnabled(MainActivity.this, false);
+                    LinkOverlay.refresh(MainActivity.this);
+                    return;
+                }
+                if (!LinkOverlay.canDraw(MainActivity.this)) {
+                    pendingOverlayEnable = true;
+                    buttonView.setChecked(false);
+                    openOverlayPermissionSettings();
+                    toast("请允许「显示在其他应用上层」，返回后自动开启悬浮窗监控");
+                    return;
+                }
+                LinkOverlay.setEnabled(MainActivity.this, true);
+                LinkOverlay.refresh(MainActivity.this);
+                toast("悬浮窗监控已开启：回桌面/切后台且有活动链路时显示");
+            }
+        });
+        box.addView(cb, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(4)));
+
+        // ★ 2.106：手机浮窗位置可调（临时关闭点击穿透拖动、四边吸附）+ 横竖两种排列
+        final android.widget.CheckBox cbDrag = new android.widget.CheckBox(this);
+        cbDrag.setText("允许拖动浮窗位置（关闭点击穿透；贴四边自动吸附）");
+        cbDrag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        cbDrag.setTextColor(FG);
+        cbDrag.setChecked(LinkOverlay.interactive(this));
+        cbDrag.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                if (isChecked && !LinkOverlay.enabled(MainActivity.this)) {
+                    buttonView.setChecked(false);
+                    toast("请先开启悬浮窗监控，再允许拖动位置");
+                    return;
+                }
+                LinkOverlay.setInteractive(MainActivity.this, isChecked);
+                LinkOverlay.refresh(MainActivity.this);
+                if (isChecked) {
+                    toast("位置调整模式：切到桌面拖动浮窗，靠边自动吸附；拖好后回来取消勾选恢复点击穿透");
+                } else {
+                    toast("已恢复点击穿透（贴边时自动收起为小圆点）");
+                }
+            }
+        });
+        box.addView(cbDrag, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(4)));
+
+        final android.widget.CheckBox cbHoriz = new android.widget.CheckBox(this);
+        cbHoriz.setText("横排显示浮窗（不勾选为竖排；贴边隐藏时左/右竖排、上/下横排）");
+        cbHoriz.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        cbHoriz.setTextColor(FG);
+        cbHoriz.setChecked(LinkOverlay.horizontal(this));
+        cbHoriz.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                LinkOverlay.setHorizontal(MainActivity.this, isChecked);
+                LinkOverlay.refresh(MainActivity.this);
+                toast(isChecked ? "浮窗已设为横排" : "浮窗已设为竖排");
+            }
+        });
+        box.addView(cbHoriz, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(4)));
+
+        LinearLayout opRow = new LinearLayout(this);
+        opRow.setOrientation(LinearLayout.HORIZONTAL);
+        opRow.setGravity(Gravity.CENTER_VERTICAL);
+        opRow.addView(text("不透明度", 11.5f, FG, false), margins(WRAP, WRAP, 0, 0, 0, 0));
+        final SeekBar bar = new SeekBar(this);
+        bar.setMax(LinkOverlay.MAX_OPACITY - LinkOverlay.MIN_OPACITY);
+        final int cur = LinkOverlay.opacity(this);
+        bar.setProgress(cur - LinkOverlay.MIN_OPACITY);
+        bar.setProgressTintList(ColorStateList.valueOf(ACC));
+        bar.setThumbTintList(ColorStateList.valueOf(ACC));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dpi(30));
+        blp.weight = 1f;
+        blp.leftMargin = dpi(8);
+        blp.rightMargin = dpi(8);
+        opRow.addView(bar, blp);
+        final TextView val = text(cur + "%", 11f, DIM, false);
+        val.setGravity(Gravity.END);
+        opRow.addView(val, new LinearLayout.LayoutParams(dpi(42), WRAP));
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                int pct = LinkOverlay.MIN_OPACITY + progress;
+                setTextIfChanged(val, pct + "%");
+                if (!fromUser) {
+                    return;
+                }
+                LinkOverlay.setOpacity(MainActivity.this, pct);
+                LinkOverlay.refresh(MainActivity.this);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+            }
+        });
+        box.addView(opRow, margins(MATCH, WRAP, 0, dpi(4), 0, dpi(4)));
+        TextView tip = text("范围 30%（最淡）~100%（不透明）；开启后浮窗只做只读状态提示，"
+                + "不显示任何声音内容，也不采集新权限。位置默认贴右侧竖排，拖动松手后自动保存；"
+                + "形状仍为每个设备一个圆环（颜色：绿/黄/红/空心灰）。", 10.5f, DIM, false);
+        tip.setLineSpacing(dp(2), 1f);
+        box.addView(tip, margins(MATCH, WRAP, 0, 0, 0, dpi(2)));
+        addPermActions(box, permAction(can ? "打开悬浮窗权限设置" : "允许悬浮窗权限", !can,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openOverlayPermissionSettings();
+                    }
+                }));
+        return box;
+    }
+
+    private void openOverlayPermissionSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable t) {
+            try {
+                Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Throwable t2) {
+                toast("打不开悬浮窗权限页，请手动到：系统设置 → 应用 → 特殊访问权限 → 显示在其他应用上层");
+            }
+        }
+    }
+
     /** ★ 2.95：设置 → 自动化可信电脑（发来自动化自动接收的电脑名单）。 */
     private View buildAutomationTrustedSettings() {
         LinearLayout box = settingsSection("自动化可信电脑");
@@ -4118,13 +4544,19 @@ public class MainActivity extends Activity {
                     buildPermissionNotificationCard(),
                     buildPermissionNearbyCard(),
                     buildPermissionInstallCard(),
+                    buildPermissionOverlayCard(),
             };
             for (View card : cards) {
                 pagePermissions.addView(card, margins(MATCH, WRAP, 0, dpi(10), 0, 0));
             }
+            pagePermissions.addView(buildAutoPermissionsSection(),
+                    margins(MATCH, WRAP, 0, dpi(10), 0, 0));
         } else {
             // 简洁-权限：只简短列出哪些权限已开启、哪些缺少（点缺少项可直达授权/设置）。
             pagePermissions.addView(buildSimplePermissionsPage());
+            // ★ 2.102：权限那一栏必须完整——简洁模式也列出系统自动授予的 10 项基础权限与“不申请”清单。
+            pagePermissions.addView(buildAutoPermissionsSection(),
+                    margins(MATCH, WRAP, 0, dpi(10), 0, 0));
         }
         TextView back = chip("返回");
         styleChip(back, true, "返回");
@@ -4145,6 +4577,7 @@ public class MainActivity extends Activity {
     private static final int PERM_FIX_NOTIFICATION = 5;
     private static final int PERM_FIX_NEARBY = 6;
     private static final int PERM_FIX_INSTALL = 7;
+    private static final int PERM_FIX_OVERLAY = 8;
 
     private void fixPermission(int which) {
         switch (which) {
@@ -4180,6 +4613,9 @@ public class MainActivity extends Activity {
             case PERM_FIX_INSTALL:
                 openUnknownAppSourcesSettings();
                 break;
+            case PERM_FIX_OVERLAY:
+                openOverlayPermissionSettings();
+                break;
             default:
                 break;
         }
@@ -4189,6 +4625,7 @@ public class MainActivity extends Activity {
     private View buildSimplePermissionsPage() {
         boolean needNotif = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
         boolean battery = batteryUnrestrictedGranted();
+        // 说明：8 项必开/必确认项 + 1 项可选悬浮窗；后者不计入“缺少”数量。
         boolean loc = wifiLocationGranted() && locationServiceEnabled();
         boolean mic = micGrantedForPage();
         boolean proj = engine.hasProjection();
@@ -4201,10 +4638,12 @@ public class MainActivity extends Activity {
         int total = 8;
         int okCount = (battery ? 1 : 0) + (loc ? 1 : 0) + (mic ? 1 : 0) + (proj ? 1 : 0)
                 + (wire ? 1 : 0) + (notif ? 1 : 0) + (nearby ? 1 : 0) + (install ? 1 : 0);
+        // total 仍为 8 项必开/必确认（悬浮窗是可选项，单独列出）
 
         LinearLayout box = settingsSection("权限（简洁）");
-        TextView sum = text(okCount >= total ? "全部已开启 ✓"
-                        : ("已开启 " + okCount + " 项 · 缺少 " + (total - okCount) + " 项"),
+        TextView sum = text(okCount >= total ? "需要手动开启/确认：8 项全部已就绪 ✓（另有 1 项可选悬浮窗）"
+                        : ("需要手动开启/确认：8 项 · 已开启 " + okCount + " · 缺少 " + (total - okCount)
+                        + "（另有 1 项可选悬浮窗）"),
                 12.5f, okCount >= total ? OK : WARN, true);
         box.addView(sum, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(6)));
 
@@ -4220,12 +4659,70 @@ public class MainActivity extends Activity {
         addSimplePermissionRow(list, "附近的设备 / 本地网络", nearby, needNotif ? "已开启 ✓" : "无需授权 ✓",
                 needNotif ? OK : DIM, PERM_FIX_NEARBY);
         addSimplePermissionRow(list, "安装未知应用", install, "已允许 ✓", OK, PERM_FIX_INSTALL);
+        boolean overlayPerm = LinkOverlay.canDraw(this);
+        boolean overlayOn = LinkOverlay.enabled(this);
+        addOptionalPermissionRow(list, "悬浮窗监控（可选）", overlayPerm,
+                overlayPerm ? (overlayOn ? "已允许 · 浮窗开 ✓" : "已允许 · 浮窗关") : "可选 · 未允许",
+                PERM_FIX_OVERLAY);
         box.addView(list, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
 
-        TextView tip = text("点「缺少」的一项可直达授权或系统设置；切到上方「详细」可查看每项权限的用途、"
-                + "没有它的影响和完整说明。", 10.5f, DIM, false);
+        TextView tip = text("点「缺少」的一项可直达授权或系统设置；下方列出系统自动授予的 10 项基础权限。"
+                + "本应用不申请存储、电话状态等敏感权限；悬浮窗权限是可选项、默认关闭；"
+                + "切到上方「详细」可看每项用途、缺失影响和原始权限名。",
+                10.5f, DIM, false);
         tip.setLineSpacing(dp(2), 1f);
         box.addView(tip, margins(MATCH, WRAP, 0, dpi(6), 0, 0));
+        return box;
+    }
+
+    /**
+     * ★ 2.102：权限页完整清单——最终 APK 的 17 项系统权限里，有 10 项是安装时系统自动授予的
+     * 普通权限（不会弹窗）。这里逐项列清楚“中文名 + 原始权限名 + 用途”，并写明本应用不申请
+     * 哪些高敏感权限，避免用户只看到运行时权限就以为漏查。
+     */
+    private View buildAutoPermissionsSection() {
+        LinearLayout box = settingsSection("系统自动授予的基础权限（10 项）");
+        TextView desc = text("以下权限在安装时由 Android 系统自动授予，不会弹窗、也不需要你手动开启；"
+                + "逐项列出用途只为让“手机到底用了哪些权限”一目了然。", 11.5f, DIM, false);
+        desc.setLineSpacing(dp(2), 1f);
+        box.addView(desc, margins(MATCH, WRAP, 0, dpi(2), 0, dpi(4)));
+
+        String[][] rows = new String[][]{
+                {"网络访问 · INTERNET", "局域网音频传输、控制消息、局域网更新；本应用不连接任何互联网服务器。"},
+                {"网络状态 · ACCESS_NETWORK_STATE", "判断当前走 Wi-Fi、有线还是 USB 网络共享，用于设备发现与链路选择。"},
+                {"Wi-Fi 状态 · ACCESS_WIFI_STATE", "查看 Wi-Fi 是否连接；读取当前 WiFi 名称时还需要定位权限。"},
+                {"Wi-Fi 组播 · CHANGE_WIFI_MULTICAST_STATE", "局域网 UDP 广播/组播发现设备（组播锁），不用于读取个人数据。"},
+                {"音频设置 · MODIFY_AUDIO_SETTINGS", "控制本机音频输出路由、静音和音量状态（静音档/真实输出）。"},
+                {"保持唤醒 · WAKE_LOCK", "传输或播放期间保持 CPU 运行，切后台或锁屏时不断流。"},
+                {"前台服务 · FOREGROUND_SERVICE", "传输时启动前台服务并显示常驻通知，避免被系统冻结。"},
+                {"媒体播放前台服务 · FOREGROUND_SERVICE_MEDIA_PLAYBACK", "接收并播放电脑/对端声音时使用的前台服务类型。"},
+                {"麦克风前台服务 · FOREGROUND_SERVICE_MICROPHONE", "麦克风对讲或本机声音采集时使用的前台服务类型。"},
+                {"共享屏幕采集前台服务 · FOREGROUND_SERVICE_MEDIA_PROJECTION",
+                        "用系统共享屏幕方式采集本机声音时使用的前台服务类型。"},
+        };
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (String[] r : rows) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dpi(2), dpi(7), dpi(2), dpi(7));
+            row.setBackground(roundRect(Palette.INPUT_BG, dp(10), LINE, Math.max(1, dpi(1))));
+            TextView name = text(r[0], 12f, FG, true);
+            TextView purpose = text(r[1], 10.5f, DIM, false);
+            purpose.setLineSpacing(dp(2), 1f);
+            row.addView(name, margins(MATCH, WRAP, 0, 0, 0, 0));
+            row.addView(purpose, margins(MATCH, WRAP, 0, dpi(2), 0, 0));
+            list.addView(row, margins(MATCH, WRAP, 0, 0, 0, dpi(4)));
+        }
+        box.addView(list, margins(MATCH, WRAP, 0, dpi(2), 0, 0));
+
+        TextView no = text("本应用不申请：存储（外部存储 / 照片 / 视频 / 媒体库）、电话状态 / 通话记录、"
+                + "通讯录、短信、相机、日历、后台定位。另有 1 项可选特殊权限：悬浮窗监控"
+                + "（SYSTEM_ALERT_WINDOW，默认关闭，只在设置里主动开启后使用）；"
+                + "最终 APK 权限清单固定为 18 项系统权限，交付门禁会逐项核对，防止依赖或构建误带。",
+                10.5f, DIM, false);
+        no.setLineSpacing(dp(2), 1f);
+        box.addView(no, margins(MATCH, WRAP, 0, dpi(7), 0, 0));
         return box;
     }
 
@@ -4255,13 +4752,50 @@ public class MainActivity extends Activity {
         list.addView(row, margins(MATCH, WRAP, 0, 0, 0, dpi(4)));
     }
 
+    /** ★ 2.102：可选权限行（未允许时显示“可选 · 未允许”，不计入必开 8 项）。 */
+    private void addOptionalPermissionRow(LinearLayout list, String name, boolean allowed,
+                                          String stateText, final int fixId) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dpi(2), dpi(10), dpi(2), dpi(10));
+        row.setBackground(roundRect(Palette.INPUT_BG, dp(10), LINE, Math.max(1, dpi(1))));
+        TextView n = text(name, 13f, FG, false);
+        LinearLayout.LayoutParams nlp = margins(0, WRAP, 0, 0, dpi(8), 0);
+        nlp.weight = 1f;
+        row.addView(n, nlp);
+        TextView st = text(allowed ? stateText : stateText + " ›", 12f, allowed ? OK : DIM, true);
+        row.addView(st, margins(WRAP, WRAP, 0, 0, 0, 0));
+        if (!allowed) {
+            row.setClickable(true);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    fixPermission(fixId);
+                }
+            });
+            st.setText(stateText + " ›");
+        }
+        list.addView(row, margins(MATCH, WRAP, 0, 0, 0, dpi(4)));
+    }
+
     private View buildPermissionsHeader() {
         LinearLayout box = settingsSection("权限说明");
-        TextView desc = text("这里集中列出需要你在系统里手动开启或授予的权限：每一项都写明用途、没有它会影响哪些功能，"
-                + "并提供直达系统授权/设置页的按钮。应用启动时不会自动弹权限或电池优化窗口；只有你在这里点按钮，"
-                + "或主动使用某个需要权限的功能时，系统才会询问。", 11.5f, DIM, false);
+        TextView desc = text("本应用最终 APK 实际使用 18 项系统权限：10 项由系统自动授予（见页面底部完整清单）、"
+                + "7 项需要你在系统里手动授权/允许（位置包含精准+粗略 2 项，合并为一张卡片）、"
+                + "1 项可选特殊权限：悬浮窗监控（SYSTEM_ALERT_WINDOW，默认关闭，只在设置里主动开启后使用）。"
+                + "另有 2 项系统级授权：共享屏幕读取（MediaProjection）与无线调试配对（非清单权限）。"
+                + "本应用不申请存储、电话状态、通讯录、短信、相机、日历等权限。"
+                + "每项权限都写明用途、没有它的影响；应用启动时不会自动弹权限/电池优化/悬浮窗授权窗口。",
+                11.5f, DIM, false);
         desc.setLineSpacing(dp(2), 1f);
         box.addView(desc, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        addPermLine(box, "手动项对应系统权限",
+                "麦克风：RECORD_AUDIO；位置：ACCESS_FINE_LOCATION + ACCESS_COARSE_LOCATION；"
+                + "附近的设备：NEARBY_WIFI_DEVICES；通知：POST_NOTIFICATIONS；"
+                + "电池优化：REQUEST_IGNORE_BATTERY_OPTIMIZATIONS；安装未知应用：REQUEST_INSTALL_PACKAGES；"
+                + "悬浮窗（可选）：SYSTEM_ALERT_WINDOW；"
+                + "共享屏幕：MediaProjection 授权；无线调试：配对密钥（非清单权限）。", DIM);
         addPermActions(box, permAction("打开系统应用信息（全部权限）", false,
                 new View.OnClickListener() {
                     @Override
@@ -4542,6 +5076,18 @@ public class MainActivity extends Activity {
                         }
                     }),
                     paired ? null : pairBtn);
+        } else {
+            // ★ 2.110：保留长期授权，但给用户一个明确的手动关闭入口，释放后系统「屏幕共享中」通知消失。
+            addPermActions(box, permAction("关闭屏幕共享（释放授权）", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    boolean had = engine.closeScreenShareByUser();
+                    toast(had
+                            ? "已关闭屏幕共享授权，系统通知会消失；下次采本机声音需重新授权"
+                            : "当前没有屏幕共享授权");
+                    refreshNow();
+                }
+            }));
         }
         return box;
     }
@@ -4684,6 +5230,46 @@ public class MainActivity extends Activity {
                     @Override
                     public void onClick(View v) {
                         openUnknownAppSourcesSettings();
+                    }
+                }));
+        return box;
+    }
+
+    /** ★ 2.102：可选特殊权限卡片——悬浮窗监控（点击穿透、默认关闭、不主动请求）。 */
+    private View buildPermissionOverlayCard() {
+        boolean allowed = LinkOverlay.canDraw(this);
+        boolean enabled = LinkOverlay.enabled(this);
+        String state;
+        if (!allowed) {
+            state = "状态：未允许（可选，不影响音频功能）";
+        } else if (enabled) {
+            state = "状态：已允许 · 浮窗监控已开启 ✓";
+        } else {
+            state = "状态：已允许 · 浮窗监控当前关闭（去设置里开启）";
+        }
+        LinearLayout box = permissionCard("悬浮窗监控（可选）", allowed, state);
+        addPermLine(box, "用途",
+                "只在 App 退到后台且有活动链路时，在屏幕侧边显示只读小浮窗：点对点每个活动设备一个球、"
+                + "域每个成员一个球、只听显示广播源、广播发送只显示空心灰“无反馈”；颜色表示链路状态。"
+                + "点击完全穿透不挡其他应用操作。", FG);
+        addPermLine(box, "没有它会怎样",
+                "不影响任何音频传输/自动化/更新功能；只是后台没有侧边小浮窗，仍可用通知栏或回到 App 查看状态。", WARN);
+        addPermLine(box, "详细说明",
+                "需要系统「显示在其他应用上层」（SYSTEM_ALERT_WINDOW）特殊权限；默认关闭，本应用启动时不会自动请求，"
+                + "只在设置里主动打开开关或点本页按钮时才跳到系统授权页。开启后可调不透明度 30%~100%；"
+                + "回前台、锁屏或没有活动链路时自动隐藏，不显示声音内容、不新增其他权限。", DIM);
+        addPermActions(box,
+                permAction(allowed ? "打开悬浮窗权限设置" : "允许悬浮窗权限", !allowed,
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                openOverlayPermissionSettings();
+                            }
+                        }),
+                permAction("去设置开关浮窗", false, new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openSettingsPage();
                     }
                 }));
         return box;
@@ -4852,6 +5438,15 @@ public class MainActivity extends Activity {
         id.setLineSpacing(dp(2), 1f);
         id.setTextIsSelectable(true);
         box.addView(id, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
+        return box;
+    }
+
+    /** ★ 2.109：设置页底部的完整长文《使用须知》（Android 端内容）。 */
+    private View buildUsageNoticeCard() {
+        LinearLayout box = settingsSection("使用须知");
+        TextView body = text(UsageNotice.fullText(), 11.5f, FG, false);
+        body.setLineSpacing(dp(3), 1f);
+        box.addView(body, margins(MATCH, WRAP, 0, dpi(4), 0, 0));
         return box;
     }
 
@@ -6650,8 +7245,8 @@ public class MainActivity extends Activity {
             sendChip.setOnLongClickListener(new View.OnLongClickListener() {
                 @Override
                 public boolean onLongClick(View v) {
-                    toast("送声音按一下换一档：0 停止 → 1 送声+外放 → 2 送声+手机静音 → 0。"
-                            + Engine.SEND_MODE_SILENT_NOTE);
+                    toast("送声音按一下换一档：0 停止 → 2 送声+手机静音（默认，走无线调试 shell 采音免弹窗）"
+                            + " → 1 送声+外放 → 0。" + Engine.SEND_MODE_SILENT_NOTE);
                     return true;
                 }
             });

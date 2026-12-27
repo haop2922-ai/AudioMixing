@@ -34,6 +34,8 @@ public final class HostGate {
 
     /** 上限：防被人乱刷撑爆内存（局域网里不会有这么多设备）。 */
     private static final int MAX_HOSTS = 64;
+    /** ★ 2.114（审查第 10 条）：占位表已满，明确拒绝这次放行而不是静默放行再建流。 */
+    public static final int REJECT_SSRC = Integer.MIN_VALUE;
 
     private final long idleMs;
     private final Map<String, Entry> map = new HashMap<>();
@@ -58,9 +60,10 @@ public final class HostGate {
         }
         Entry cur = map.get(host);
         if (cur == null) {
-            if (map.size() < MAX_HOSTS) {
-                map.put(host, new Entry(ssrc, owner, now));
+            if (map.size() >= MAX_HOSTS) {
+                return Integer.valueOf(REJECT_SSRC);
             }
+            map.put(host, new Entry(ssrc, owner, now));
             return null;
         }
         if (cur.ssrc == ssrc) {

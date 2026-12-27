@@ -393,6 +393,11 @@ public final class AudioSend {
         this.appCtx = context == null ? null : context.getApplicationContext();
         this.host = host;
         this.port = port;
+        if (this.appCtx != null) {
+            // ★ 2026-12-26：按目标 IP 所属网络绑定发送 socket（USB 网络共享/无外网 Wi-Fi
+            // 不是系统默认网络，不绑定的话音频包会走默认网络出去丢掉）。
+            fanout.setSocketOpener(new NetBind(this.appCtx));
+        }
         this.ssrc = new java.util.Random().nextInt();
         if (this.ssrc == 0) {
             this.ssrc = 1;

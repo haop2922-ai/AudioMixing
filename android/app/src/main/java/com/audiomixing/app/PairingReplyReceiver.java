@@ -14,6 +14,7 @@ public class PairingReplyReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (context == null || intent == null) return;
+        if (!ACTION_REPLY.equals(intent.getAction())) return;
         final Context app = context.getApplicationContext();
         android.os.Bundle results = RemoteInput.getResultsFromIntent(intent);
         CharSequence cs = results == null ? null : results.getCharSequence(ElevatedPairingNotification.KEY_CODE);

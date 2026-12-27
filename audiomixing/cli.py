@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from . import __version__, proto
+from . import ports as port_guard
 from .audio import base as audio_base
 from .config import Config, config_path
 from .engine import AudioMixingNode
@@ -225,6 +226,19 @@ def cmd_devices(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    headless = bool(getattr(args, "headless", False))
+    if headless:
+        os.environ["AUDIOMIXING_HEADLESS"] = "1"
+        args.open_browser = False
+    if getattr(args, "skin", ""):
+        os.environ["AUDIOMIXING_SKIN"] = str(args.skin).strip()
+    if getattr(args, "no_skin", False):
+        os.environ["AUDIOMIXING_NO_SKIN"] = "1"
+    if getattr(args, "api_admin", False):
+        os.environ["AUDIOMIXING_API_ADMIN"] = "1"
+    host = str(getattr(args, "host", "") or "").strip()
+    if not host:
+        host = "127.0.0.1" if headless else "0.0.0.0"
     cfg = Config.load()
     if args.name:
         cfg.name = args.name
@@ -234,6 +248,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cfg.source_device = args.source_device
     if args.sink_device:
         cfg.sink_device = args.sink_device
+    # ★ 2.59.24（审查第 8 条）：CLI 端口参数与配置加载/面板共用同一套支持范围。
+    if args.web_port and not port_guard.valid_web_port(args.web_port):
+        print("--web-port 必须在 %d–%d 之间（且 web_port+1 可用）"
+              % (port_guard.MIN_PORT, port_guard.MAX_WEB_PORT), file=sys.stderr)
+        return 2
+    if args.audio_port and not port_guard.valid_audio_port(args.audio_port):
+        print("--audio-port 必须在 %d–%d 之间（需要留一个端口给广播口）"
+              % (port_guard.MIN_PORT, port_guard.MAX_AUDIO_PORT), file=sys.stderr)
+        return 2
+    if args.discovery_port and not port_guard.valid_udp_port(args.discovery_port):
+        print("--discovery-port 必须在 %d–%d 之间"
+              % (port_guard.MIN_PORT, port_guard.MAX_PORT), file=sys.stderr)
+        return 2
     if args.web_port:
         cfg.web_port = args.web_port
     # ★ 2026-11-01：这次运行实际用的音频/发现端口也要同步到内存里的 config。
@@ -297,7 +324,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     # ★ 2026-11-01：exe serve 也支持保存端口后自动重启（源码运行会因未打包而跳过）。
     #   重启命令行**不带端口参数** —— 新端口已经写进配置文件，下一次启动从那里读；
     #   带了旧端口参数会把用户刚保存的新值又顶掉。
-    restart_argv = ["serve", "--host", str(args.host)]
+    restart_argv = ["serve", "--host", host]
+    if headless:
+        restart_argv.append("--headless")
     for flag, value in (("--name", args.name), ("--codec", args.codec),
                         ("--source-device", args.source_device),
                         ("--sink-device", args.sink_device)):
@@ -307,12 +336,29 @@ def cmd_serve(args: argparse.Namespace) -> int:
         restart_argv.append("--simulate")
     if args.open_browser:
         restart_argv.append("--open-browser")
-    ui = WebUI(node, host=args.host, port=cfg.web_port, restart_argv=restart_argv)
+    ui = WebUI(node, host=host, port=cfg.web_port, restart_argv=restart_argv)
     node.start()
     # 面板上"声音大小"那根条 / 圆心那个百分比来自**直读当前输出设备**的电平表。
     # 只在这里（真正的服务进程）打开；单元测试不会去碰真实声卡。
     node.enable_output_meter()
+    overlay = None
+    if not headless:
+        try:
+            from . import mini_overlay as overlay_module
+            overlay = overlay_module.start(node)
+        except Exception as exc:
+            _service_log("迷你悬浮窗初始化失败: %s" % exc)
     port = ui.start()
+    # ★ 2.59.15：按实际运行时间累计电脑端使用时长（只写本地 ui_state.json）。
+    usage_tracker = None
+    if not headless:
+        try:
+            from . import usernotice as _usernotice
+
+            usage_tracker = _usernotice.UsageTracker()
+            usage_tracker.start()
+        except Exception as exc:
+            _service_log("使用时长统计启动失败: %s" % exc)
     node.config.web_port = port
     # Persist the port actually in use so `status` and the next launch agree.
     try:
@@ -396,6 +442,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     def stop_everything() -> None:
         _service_log("从托盘退出")
+        if usage_tracker is not None:
+            try:
+                usage_tracker.stop()
+            except Exception:
+                pass
+        try:
+            if overlay is not None:
+                overlay.stop()
+        except Exception:
+            pass
         try:
             ui.stop()
         except Exception as exc:
@@ -410,6 +466,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
             _bt.disconnect_all()
         except Exception:
             pass
+
+    # ★ 2.59.14：设置页「卸载」确认后先停服务，卸载器等本进程退出再删文件。
+    try:
+        ui.api.on_uninstall_exit = stop_everything
+        ui.api.on_exit_request = stop_everything
+    except Exception:
+        pass
 
     def open_panel() -> None:
         # ★ Q1（2026-11-16）：这里原来直接用 webbrowser 打开面板地址，完全绕开
@@ -444,13 +507,49 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     # 有控制台时（开发者在终端里跑）保持原来的 Ctrl+C 形态，不额外加托盘；
     # 没有控制台时（开机自启 / 双击 exe）才需要托盘当唯一入口。
-    if not (getattr(sys.stdout, "isatty", lambda: False)()):
+    if not headless and not (getattr(sys.stdout, "isatty", lambda: False)()):
         try:
             from . import tray as tray_module
 
+            def _overlay_on() -> bool:
+                return bool(getattr(node.config, "mini_overlay", False))
+
+            def _toggle_overlay() -> None:
+                node.config.mini_overlay = not bool(getattr(node.config, "mini_overlay", False))
+                if not node.config.mini_overlay:
+                    node.config.mini_overlay_interactive = False
+                try:
+                    node.config.save()
+                except Exception as exc:
+                    _service_log("保存迷你悬浮窗开关失败: %s" % exc)
+                _service_log("迷你悬浮窗: %s" % ("开" if node.config.mini_overlay else "关"))
+
+            def _overlay_move_on() -> bool:
+                return bool(getattr(node.config, "mini_overlay_interactive", False))
+
+            def _toggle_overlay_move() -> None:
+                want = not bool(getattr(node.config, "mini_overlay_interactive", False))
+                node.config.mini_overlay_interactive = want
+                if want:
+                    node.config.mini_overlay = True
+                try:
+                    node.config.save()
+                except Exception as exc:
+                    _service_log("保存浮窗位置调整开关失败: %s" % exc)
+                _service_log("迷你悬浮窗位置调整(关闭点击穿透): %s" % ("开" if want else "关"))
+
             tray_module.set_panel_opener(open_panel)
-            if tray_module.Tray(local_url, on_quit=stop_everything).run():
+            if tray_module.Tray(local_url, on_quit=stop_everything,
+                                on_toggle_overlay=_toggle_overlay,
+                                overlay_enabled=_overlay_on,
+                                on_toggle_overlay_move=_toggle_overlay_move,
+                                overlay_move_enabled=_overlay_move_on).run():
                 _service_log("托盘图标已退出，进程结束")
+                try:
+                    if overlay is not None:
+                        overlay.stop()
+                except Exception:
+                    pass
                 return 0
             _service_log("托盘不可用，退化为无界面常驻")
         except Exception as exc:
@@ -462,6 +561,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\n正在停止…")
     finally:
+        try:
+            if overlay is not None:
+                overlay.stop()
+        except Exception:
+            pass
         ui.stop()
         node.stop()
         # 蓝牙连接握在助手子进程里，进程退掉不会自动挂断 —— 退出前必须显式放掉，
@@ -1019,7 +1123,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("serve", help="启动节点与控制台（推荐）")
     s.add_argument("--name", help="设备显示名")
-    s.add_argument("--host", default="0.0.0.0", help="控制台监听地址")
+    s.add_argument("--host", default="", help="控制台监听地址（默认 0.0.0.0；--headless 默认 127.0.0.1）")
+    s.add_argument("--headless", action="store_true",
+                   help="无界面模式：不建窗口/托盘/悬浮窗，仅提供引擎与 /api/v1")
+    s.add_argument("--skin", default="", metavar="NAME",
+                   help="启动时启用指定换肤/自定义 UI（用户配置目录 skins/<NAME>）")
+    s.add_argument("--no-skin", action="store_true", help="禁用全部第三方皮肤（安全模式）")
+    s.add_argument("--api-admin", action="store_true",
+                   help="允许本机调用 /api/v1 高危接口（防火墙/更新/卸载）")
     s.add_argument("--web-port", type=int, default=0)
     s.add_argument("--audio-port", type=int, default=0)
     s.add_argument("--discovery-port", type=int, default=0)

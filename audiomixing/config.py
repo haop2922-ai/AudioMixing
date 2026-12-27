@@ -17,6 +17,7 @@ from .net.discovery import default_node_id
 from .proto import LEGACY_PORT_DISCOVERY, PORT_BROADCAST, PORT_DISCOVERY
 from . import quality
 from . import automation
+from . import ports as port_guard
 
 CONFIG_VERSION = 1
 # ★ 2026-11-29（审计第 4 轮）：save() 会被引擎线程、HTTP 线程、托盘同时调用，
@@ -96,17 +97,76 @@ def _backup_before_migration(path: Path) -> Path:
       但用户可能正靠旧身份连着别的设备。改前留一份原件，出问题能人工回退。
       同一秒内跑两次时加 -2/-3 后缀，绝不覆盖已有备份。
     """
+    return _backup_config_file(path, "bak")
+
+
+def _backup_corrupt(path: Path) -> Path:
+    """★ 2.59.24：配置损坏/编码错误时先留原件再写默认配置，绝不静默覆盖。"""
+    return _backup_config_file(path, "corrupt")
+
+
+def _backup_config_file(path: Path, tag: str) -> Path:
     import shutil
     import time
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    target = path.with_name("%s.bak-%s" % (path.name, stamp))
+    target = path.with_name("%s.%s-%s" % (path.name, tag, stamp))
     serial = 2
     while target.exists():
-        target = path.with_name("%s.bak-%s-%d" % (path.name, stamp, serial))
+        target = path.with_name("%s.%s-%s-%d" % (path.name, tag, stamp, serial))
         serial += 1
     shutil.copy2(path, target)
     return target
+
+
+def _cfg_int(value: Any, default: int, lo: int | None = None, hi: int | None = None) -> int:
+    try:
+        if isinstance(value, bool):
+            raise ValueError("bool")
+        n = int(value)
+    except (TypeError, ValueError):
+        n = int(default)
+    if lo is not None:
+        n = max(lo, n)
+    if hi is not None:
+        n = min(hi, n)
+    return n
+
+
+def _cfg_float(value: Any, default: float, lo: float | None = None, hi: float | None = None) -> float:
+    try:
+        if isinstance(value, bool):
+            raise ValueError("bool")
+        f = float(value)
+    except (TypeError, ValueError):
+        f = float(default)
+    if lo is not None:
+        f = max(lo, f)
+    if hi is not None:
+        f = min(hi, f)
+    return f
+
+
+def _cfg_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        t = value.strip().lower()
+        if t in ("1", "true", "yes", "on"):
+            return True
+        if t in ("0", "false", "no", "off", ""):
+            return False
+    return bool(default)
+
+
+def _cfg_str(value: Any, default: str, *, strip: bool = False) -> str:
+    if isinstance(value, str):
+        return value.strip() if strip else value
+    if value is None:
+        return default
+    return str(value).strip() if strip else str(value)
 
 
 @dataclass
@@ -274,6 +334,14 @@ class Config:
     # Set from the detailed panel; it is a rarely used preference, so it is hidden in
     # the simple view and never appears in the desktop window.
     open_panel_on_start: str = "none"
+    # ★ 2.56：PC 迷你悬浮窗（置顶、点击穿透；设置/托盘手动开关，默认关闭）。
+    mini_overlay: bool = False
+    mini_overlay_opacity: int = 80
+    # ★ 2.58：位置调整模式（临时关闭点击穿透，允许鼠标拖动到左/右边缘吸附）。
+    mini_overlay_interactive: bool = False
+    mini_overlay_dock: str = "right"
+    mini_overlay_x: int = 0
+    mini_overlay_y: int = 0
     # Phones that turned their own broadcast off. They stay in channel_sources (the local
     # mix still uses them) but are left out of the LAN broadcast - and auto-play must not
     # quietly add them back, which is exactly why the phone's button appeared stuck on.
@@ -305,10 +373,35 @@ class Config:
             if create:
                 cfg.save(p)
             return cfg
+        # ★ 2.59.24（审查第 5 条）：损坏/编码错误先备份原件再写默认配置，
+        #   不能静默覆盖用户的路由/自动化；非法 UTF-8 也要走恢复分支而不是启动即崩。
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            text = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            backup = None
+            if create and p.is_file():
+                try:
+                    backup = _backup_corrupt(p)
+                except OSError:
+                    backup = None
             cfg = cls()
+            cfg._load_recovery = {"reason": "%s: %s" % (type(exc).__name__, exc),
+                                  "backup": str(backup or "")}
+            if create:
+                cfg.save(p)
+            return cfg
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            backup = None
+            if create:
+                try:
+                    backup = _backup_corrupt(p)
+                except OSError:
+                    backup = None
+            cfg = cls()
+            cfg._load_recovery = {"reason": "JSONDecodeError: %s" % exc,
+                                  "backup": str(backup or "")}
             if create:
                 cfg.save(p)
             return cfg
@@ -318,12 +411,15 @@ class Config:
             #   直接 `raw.items()` → AttributeError，程序**启动即崩**，用户
             #   只能看到窗口一闪而过。这里按"配置损坏"处理：先备份原件，
             #   再用默认配置继续启动。
+            backup = None
             if create:
                 try:
-                    _backup_before_migration(p)
+                    backup = _backup_corrupt(p)
                 except OSError:
                     pass
             cfg = cls()
+            cfg._load_recovery = {"reason": "配置顶层不是 JSON 对象",
+                                  "backup": str(backup or "")}
             if create:
                 cfg.save(p)
             return cfg
@@ -372,6 +468,38 @@ class Config:
             else:
                 setattr(cfg, key, [x.strip() for x in value
                                    if isinstance(x, str) and x.strip()])
+        # ★ 2.59.24（审查第 6 条）：已知字段统一按类型兜底。合法 JSON 里一个标量写坏
+        #   （例如 netmic_jitter_ms: "abc"）不能把整个启动流程炸掉；非法值回落默认值。
+        for key, default in (
+                ("accept_unknown", False), ("autostart", True),
+                ("launch_at_login", False), ("broadcast", False), ("listen", False),
+                ("quality_auto", True), ("usb_auto", True), ("usb_tether", False),
+                ("local", False), ("mini_overlay", False),
+                ("mini_overlay_interactive", False), ("zone_on", False),
+                ("zone_mic", False), ("zone_server", False), ("identity_migrated", False),
+                ("send_muted", False)):
+            setattr(cfg, key, _cfg_bool(getattr(cfg, key, default), default))
+        for key, default in (
+                ("node_id", ""), ("device_id", ""), ("instance_id", ""),
+                ("forward_to", ""), ("source_device", "@default"),
+                ("sink_device", "@default"), ("codec", "pcm_s16"),
+                ("autostart_method", "registry"), ("phone_volume_mode", "auto"),
+                ("phone_silent_vol_policy", "last_nonzero"), ("quality_preset", ""),
+                ("listen_quality", "balanced"), ("link_preference", "auto"),
+                ("open_panel_on_start", "none"), ("mini_overlay_dock", "right"),
+                ("zone_mode", ""), ("zone_master", "")):
+            setattr(cfg, key, _cfg_str(getattr(cfg, key, default), default, strip=True))
+        cfg.name = _cfg_str(getattr(cfg, "name", ""), default_node_name(), strip=True) or default_node_name()
+        cfg.route_epoch = _cfg_int(getattr(cfg, "route_epoch", 0), 0, 0)
+        cfg.jitter_ms = _cfg_float(getattr(cfg, "jitter_ms", 55.0), 55.0, 0.0, 5000.0)
+        cfg.channel_gain = _cfg_float(getattr(cfg, "channel_gain", 1.0), 1.0, 0.0, 2.0)
+        cfg.netmic_jitter_ms = _cfg_int(getattr(cfg, "netmic_jitter_ms", 50), 50, 10, 1000)
+        cfg.mini_overlay_opacity = _cfg_int(getattr(cfg, "mini_overlay_opacity", 80), 80, 30, 100)
+        cfg.mini_overlay_x = _cfg_int(getattr(cfg, "mini_overlay_x", 0), 0, 0)
+        cfg.mini_overlay_y = _cfg_int(getattr(cfg, "mini_overlay_y", 0), 0, 0)
+        cfg.zone_port = _cfg_int(getattr(cfg, "zone_port", 0), 0, 0, port_guard.MAX_PORT)
+        cfg.zone_port_pref = _cfg_int(getattr(cfg, "zone_port_pref", 0), 0, 0, port_guard.MAX_PORT)
+        cfg.zone_state = _cfg_int(getattr(cfg, "zone_state", 0), 0, 0, 2)
         # ★ 2.46.25（用户 图3）：广播与收听严格互斥。老配置里两者同时为真（旧版允许
         #   "会议模式"）时保留广播、关掉收听 —— 用户要的是"要么说、要么听"。
         cfg.broadcast = bool(getattr(cfg, "broadcast", False))
@@ -424,18 +552,34 @@ class Config:
         cfg.zone_local_gain = max(0.0, min(2.0, lg))
         if not isinstance(getattr(cfg, "theme", None), dict):
             cfg.theme = {}
-        # 端口必须是整数：字符串/None/布尔会让 socket.bind 抛 TypeError，
-        # 空字符串 int() 也会抛；非法值回落到默认。
-        for key, default in (("discovery_port", cls.discovery_port),
-                             ("audio_port", cls.audio_port),
-                             ("broadcast_port", cls.broadcast_port),
-                             ("web_port", cls.web_port)):
+        cfg.mini_overlay = bool(getattr(cfg, "mini_overlay", False))
+        try:
+            _overlay_op = int(getattr(cfg, "mini_overlay_opacity", 80) or 80)
+        except (TypeError, ValueError):
+            _overlay_op = 80
+        cfg.mini_overlay_opacity = max(30, min(100, _overlay_op))
+        cfg.mini_overlay_interactive = bool(getattr(cfg, "mini_overlay_interactive", False))
+        _dock = str(getattr(cfg, "mini_overlay_dock", "right") or "").strip().lower()
+        cfg.mini_overlay_dock = _dock if _dock in ("left", "right", "top", "bottom", "") else "right"
+        for _k in ("mini_overlay_x", "mini_overlay_y"):
+            try:
+                _v = int(getattr(cfg, _k, 0) or 0)
+            except (TypeError, ValueError):
+                _v = 0
+            setattr(cfg, _k, max(0, _v))
+        # ★ 2.59.24（审查第 8 条）：端口必须落在端口守卫实际支持的范围，配置加载、
+        #   面板、CLI、ports.ensure_ports 共用 ports.py 同一套判定。
+        for key, default, check in (
+                ("discovery_port", cls.discovery_port, port_guard.valid_udp_port),
+                ("audio_port", cls.audio_port, port_guard.valid_audio_port),
+                ("broadcast_port", cls.broadcast_port, port_guard.valid_udp_port),
+                ("web_port", cls.web_port, port_guard.valid_web_port)):
             value = getattr(cfg, key, None)
             try:
-                number = int(value)
+                number = None if isinstance(value, bool) else int(value)
             except (TypeError, ValueError):
                 number = None
-            if number is None or number <= 0 or number > 65535:
+            if number is None or not check(number):
                 setattr(cfg, key, int(default))
             else:
                 setattr(cfg, key, number)
@@ -559,10 +703,13 @@ class Config:
             bport = int(getattr(cfg, "broadcast_port", 0) or 0)
         except (TypeError, ValueError):
             bport = 0
-        if bport <= 0:
-            bport = int(getattr(cfg, "audio_port", 47831) or 47831) + 1
-        if bport == int(getattr(cfg, "audio_port", 0) or 0):
+        audio_now = int(getattr(cfg, "audio_port", 47831) or 47831)
+        if bport <= 0 or not port_guard.valid_udp_port(bport):
+            bport = audio_now + 1
+        if bport == audio_now:
             bport += 1
+        if not port_guard.valid_udp_port(bport) or bport == audio_now:
+            bport = PORT_BROADCAST if audio_now != PORT_BROADCAST else (audio_now + 1)
         if bport != int(getattr(cfg, "broadcast_port", 0) or 0):
             cfg.broadcast_port = bport
             if create:
@@ -684,6 +831,12 @@ class Config:
             "bt_always": self.bt_always,
             # 启动时顺手打开面板窗口。在详细版面板里可以勾选。
             "open_panel_on_start": self.open_panel_on_start,
+            "mini_overlay": bool(getattr(self, "mini_overlay", False)),
+            "mini_overlay_opacity": int(getattr(self, "mini_overlay_opacity", 80) or 80),
+            "mini_overlay_interactive": bool(getattr(self, "mini_overlay_interactive", False)),
+            "mini_overlay_dock": str(getattr(self, "mini_overlay_dock", "right") or "right"),
+            "mini_overlay_x": int(getattr(self, "mini_overlay_x", 0) or 0),
+            "mini_overlay_y": int(getattr(self, "mini_overlay_y", 0) or 0),
             "broadcast_excluded": self.broadcast_excluded,
             "netmic_jitter_ms": self.netmic_jitter_ms,
             # ★ Q2：多耳机的设备清单之前漏存了（set_multi_out 改完重启就丢），一起补上。
@@ -776,6 +929,12 @@ class Config:
             "send_mute_saved": dict(self.send_mute_saved or {}),
             "bt_always": self.bt_always,
             "open_panel_on_start": self.open_panel_on_start,
+            "mini_overlay": bool(getattr(self, "mini_overlay", False)),
+            "mini_overlay_opacity": int(getattr(self, "mini_overlay_opacity", 80) or 80),
+            "mini_overlay_interactive": bool(getattr(self, "mini_overlay_interactive", False)),
+            "mini_overlay_dock": str(getattr(self, "mini_overlay_dock", "right") or "right"),
+            "mini_overlay_x": int(getattr(self, "mini_overlay_x", 0) or 0),
+            "mini_overlay_y": int(getattr(self, "mini_overlay_y", 0) or 0),
             "netmic_jitter_ms": self.netmic_jitter_ms,
             # ★ 2.46.28：to_json() 同时服务 /api/config；不能只在 save() 里返回
             #   这些名单，否则页面刷新后智连镜像为空、广播排除状态也不可见。

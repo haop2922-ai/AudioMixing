@@ -192,6 +192,8 @@ const pathMode = /(^|\/)(mic|microphone)(\.html)?$/.test(location.pathname) ? 'm
 const qMode = qs.get('mode');
 let mode = (qMode === 'mic' || qMode === 'listen') ? qMode : pathMode;
 const PHONE_NAME = (qs.get('name') || '手机').slice(0, 32) || '手机';
+// ★ 2.59.24：送声音需要电脑面板二维码里的短期推流令牌；收听不需要。
+const MIC_TOKEN = (qs.get('token') || '').trim();
 
 let ws = null, ctx = null, gainNode = null, playAt = 0, running = false, busy = false;
 // ★ 2.46.18：60ms 起步，晚了自动涨到 150ms；干净链路慢慢回到 60ms。
@@ -287,6 +289,7 @@ function modeUI(){
   $('help').innerHTML = listen
     ? '<b>收听</b>：把这台电脑正在播放的声音放到手机上。<br>手机和电脑要在同一个 Wi-Fi。iPhone 需要点一下按钮才会出声（系统限制）。'
     : '<b>送声音</b>：把这台手机<b>麦克风</b>的声音送到电脑（说话、环境音）。<br>'
+      + '请用电脑面板「手机端二维码 → 手机当麦克风」扫码打开；直接输入网址不会获得推流令牌。<br>'
       + '浏览器拿不到手机正在播放的音乐 —— 那需要安卓 App 用系统接口采集。<br>'
       + '电脑上打开「频道 → 本机广播监听」或建一条路由就能听到。';
   $('metric').textContent = '—';
@@ -417,14 +420,21 @@ function openSocket(){
 
 /* ---------- 送声音（POST 100ms 块） ---------- */
 function post(block){
+  if(!MIC_TOKEN){
+    return Promise.reject(new Error('缺少麦克风推流令牌：请用电脑面板「手机端二维码 → 手机当麦克风」扫码打开'));
+  }
   return fetch('/api/mic/stream?name=' + encodeURIComponent(PHONE_NAME) + '&rate=' + ctx.sampleRate, {
     method: 'POST',
-    headers: {'Content-Type': 'application/octet-stream'},
+    headers: {'Content-Type': 'application/octet-stream', 'X-AudioMixing-Mic-Token': MIC_TOKEN},
     body: block,
     keepalive: true,
   });
 }
 async function startSend(){
+  if(!MIC_TOKEN){
+    setState('缺少麦克风推流令牌：请用电脑面板「手机端二维码 → 手机当麦克风」扫码打开', 'err');
+    return false;
+  }
   try{
     micStream = await navigator.mediaDevices.getUserMedia({
       audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false},

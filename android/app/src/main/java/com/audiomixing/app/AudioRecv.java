@@ -103,6 +103,9 @@ public final class AudioRecv {
     private static final int GAP_RESET_MS = 200;
     /** 收包缓冲区：一包 28 + 1920 = 1948 字节，4096 留足余量。 */
     private static final int RECV_BUF = 4096;
+    /** ★ 2.114（审查第 10 条）：总流数和单设备流数上限，防止伪造来源无限建流。 */
+    private static final int MAX_STREAMS = 64;
+    private static final int MAX_STREAMS_PER_HOST = 8;
     /** ★ 2.50：丢帧/缺口处的交叉淡化长度（96 帧 = 2ms @48k）。 */
     private static final int SPLICE_FADE_FRAMES = 96;
     private static final float PEAK_DECAY = 0.82f;
@@ -206,6 +209,8 @@ public final class AudioRecv {
          * 有了这一条，"3171 个坏包到底是什么"就不必再猜。
          */
         public String badByLen = "";
+        /** ★ 2.114：因总流数/单设备流数/占位表已满而被拒的新流包数。 */
+        public long streamsRejected;
         /** ★ 被抑制掉的"同一台设备第 2 条流"的包数（去重生效的证据）。 */
         public long dupRoutePackets;
         /** 其中"内容指纹确认是同一份声音"的包数（>0 = 确认是同一音源从两条路进来）。 */
@@ -277,6 +282,7 @@ public final class AudioRecv {
     /** 被另一个接收器抑制掉的包数（跨接收器重复流的直接证据）。 */
     private volatile long crossReceiverDup;
     private volatile String crossReceiverText = "";
+    private volatile long streamsRejected;
     /** 被抑制掉的重复流包数 / 其中"内容指纹确认是同一份声音"的包数。 */
     private volatile long dupRoutePackets;
     private volatile long dupRouteConfirmed;
@@ -749,6 +755,7 @@ public final class AudioRecv {
         st.lastCodecSample = lastCodecSample;
         st.lastFramesSample = lastFramesSample;
         st.lastCodecSeen = lastCodecSeen;
+        st.streamsRejected = streamsRejected;
         st.dupRoutePackets = dupRoutePackets;
         st.dupRouteConfirmed = dupRouteConfirmed;
         st.dupRouteText = dupRouteText;
@@ -931,6 +938,20 @@ public final class AudioRecv {
         }
     }
 
+    /**
+     * ★ 2026-12-26：跨网段域中继 —— 由电脑转发的音频包源 IP 是电脑，但扩展段里保留了
+     * 原始设备的 originId。引擎用它把来源映射回真实设备（显示/准入/每设备音量都按真实设备）。
+     */
+    public interface OriginHostResolver {
+        String resolve(int originId, String sourceHost);
+    }
+
+    private volatile OriginHostResolver originHostResolver;
+
+    public void setOriginHostResolver(OriginHostResolver resolver) {
+        this.originHostResolver = resolver;
+    }
+
     private void onPacket(byte[] buf, int len, InetAddress from, int fromPort) {
         // 来源地址先解析出来：下面每个分支（包括坏包分类）都要用它，只算一次。
         String host = normalizeHost(from);
@@ -999,6 +1020,17 @@ public final class AudioRecv {
             }
             return;
         }
+        // ★ 2026-12-26：跨网段中继包（源 IP 是中继电脑）按 originId 还原成真实设备地址。
+        //   真实设备直接发来的包也会映射到它自己的 host（结果不变）；映射不到时保持源地址。
+        if (pkt.originId != 0 && originHostResolver != null) {
+            try {
+                String mapped = originHostResolver.resolve(pkt.originId, host);
+                if (mapped != null && !mapped.isEmpty()) {
+                    host = mapped;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         int plen0 = pkt.payload == null ? 0 : pkt.payload.length;
         // 记下"对面到底用什么编码发的"：这一条比任何猜测都直接（电脑端广播/路由用的是
         // config.codec，默认 pcm_s16，但用户可能改成 opus 或 pcm_f32）。
@@ -1021,16 +1053,23 @@ public final class AudioRecv {
             // ★ 2.31.1（#3）：Opus 包先解码，再按 480 帧切块进抖动缓冲。
             Integer busyOpus = acceptStreamFor(host, pkt.ssrc);
             if (busyOpus != null) {
+                if (busyOpus.intValue() == HostGate.REJECT_SSRC) {
+                    streamsRejected++;
+                    return;
+                }
                 dupRoutePackets++;
                 dupRouteText = host + "：ssrc " + Integer.toHexString(busyOpus) + " 正在放，"
                         + "ssrc " + Integer.toHexString(pkt.ssrc) + " 已抑制（同一台设备的第 2 条流，不叠加）";
+                return;
+            }
+            Stream opusStream = streamFor(host, pkt.ssrc);
+            if (opusStream == null) {
                 return;
             }
             bump(0);
             // ★ 2.49：先如实记下"对面用的是 Opus"，再去解码。解码失败（例如解码器
             //   初始化失败）时诊断报告仍然应该显示 codec=3，而不是停在上一包的编码上。
             lastCodecSeen = "codec=3（Opus，已解码）";
-            Stream opusStream = streamFor(host, pkt.ssrc);
             opusStream.storeOpus(pkt.payload, plen0, pkt.samples,
                     (pkt.flags & Proto.FLAG_SILENCE) != 0, pkt.seq);
             return;
@@ -1067,6 +1106,10 @@ public final class AudioRecv {
         // ★ 同一台设备只让一条流出声（见上面那一大段说明）
         Integer busy = acceptStreamFor(host, pkt.ssrc);
         if (busy != null) {
+            if (busy.intValue() == HostGate.REJECT_SSRC) {
+                streamsRejected++;
+                return;
+            }
             dupRoutePackets++;
             if (fingerprintSeen(host, pkt.ssrc, pkt.payload, plen)) {
                 dupRouteConfirmed++;
@@ -1076,10 +1119,13 @@ public final class AudioRecv {
             return;                      // 不建流、不混音 —— 只播一条
         }
         rememberFingerprint(host, pkt.ssrc, pkt.payload, plen);
+        Stream stream = streamFor(host, pkt.ssrc);
+        if (stream == null) {
+            return;
+        }
         // received 的口径 = 真正收下并会播出去的包；被抑制掉的重复流不算在里面
         // （它们单独记在 dupRoutePackets，报告里分开写，免得"收包很多却没声音"这种假象）。
         bump(0);
-        Stream stream = streamFor(host, pkt.ssrc);
         boolean silent = (pkt.flags & Proto.FLAG_SILENCE) != 0;
         if (chunks <= 1) {
             stream.store(pkt.seq, pkt.payload, plen, silent);
@@ -1344,10 +1390,18 @@ public final class AudioRecv {
     /** 只由收包线程调用：找不到就新建一条流。 */
     private Stream streamFor(String host, int ssrc) {
         String key = host + "/" + (ssrc & 0xFFFFFFFFL);
+        int hostCount = 0;
         for (Stream s : streams) {
             if (s.key.equals(key)) {
                 return s;
             }
+            if (host.equals(s.host)) {
+                hostCount++;
+            }
+        }
+        if (streams.size() >= MAX_STREAMS || hostCount >= MAX_STREAMS_PER_HOST) {
+            streamsRejected++;
+            return null;
         }
         Stream s = new Stream(key, host, ssrc);
         s.gain = effGain(host);      // 点对点增益 × 域同步音量 × 本机音量，新流也要带上
@@ -2342,6 +2396,14 @@ public final class AudioRecv {
      */
     private volatile Map<String, Float> zoneHostGain = Collections.emptyMap();
 
+    /**
+     * ★ 2.111：域接收器忽略点对点「我听它的」旧增益。
+     *
+     * <p>域内音量和点对点共享增益是两套独立语义；以前 effGain 把旧 hostGain 也乘进来，
+     * 设备以前在点对点把某台调成很低/0，进同一域后即使域音量 100% 也会被旧值压哑。
+     */
+    private volatile boolean ignoreHostGain;
+
     /** ★ 2.54.1：设定本接收器的整体（本机）音量 0~2，立刻生效。 */
     public void setLocalGain(float g) {
         float v = Float.isNaN(g) ? 1f : Math.max(0f, Math.min(2f, g));
@@ -2383,8 +2445,16 @@ public final class AudioRecv {
     }
 
     /** 这条流的最终样本增益 = 点对点「我听它的」× 域音量 × 本机音量（均 0~2）。 */
+    public void setIgnoreHostGain(boolean on) {
+        ignoreHostGain = on;
+        for (Stream s : streams) {
+            s.gain = effGain(s.host);
+        }
+    }
+
     private float effGain(String host) {
-        float eff = gainFor(host) * zoneGainFor(host) * localGain;
+        float base = ignoreHostGain ? 1f : gainFor(host);
+        float eff = base * zoneGainFor(host) * localGain;
         return Math.max(0f, Math.min(2f, eff));
     }
 

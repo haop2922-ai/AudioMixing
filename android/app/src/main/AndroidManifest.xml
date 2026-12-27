@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
@@ -53,6 +54,22 @@
     -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <!--
+      ★ 2.103：可选后台小浮窗（设置里手动开关，默认关闭；启动绝不主动请求）。
+      Android 8+ 用 TYPE_APPLICATION_OVERLAY 需要“显示在其他应用上层”特殊权限；
+      只读显示链路状态，点击完全穿透，不影响音频功能；不申请存储/电话状态等权限。
+    -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <!--
+      ★ 安全加固（2.101）：2.100 最终 APK 合并清单实测带有 READ/WRITE_EXTERNAL_STORAGE、
+      READ_PHONE_STATE（源清单与当前 libadb AAR 均未声明，属于旧合并产物/历史依赖残留；
+      只看源清单会漏掉）。本应用只用应用私有目录（filesDir / noBackupFilesDir /
+      SharedPreferences），更新 APK、诊断与无线调试密钥都不需要外部存储或电话状态。
+      这里按 tools:node="remove" 明确剔除，check_apk 对最终 APK 清单做回归拦截。
+    -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove"/>
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove"/>
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove"/>
+    <!--
       android:icon：★ 2026-10-17 用户（图3）反馈「应用app内外不一致，我喜欢里面这个蓝色的感觉」。
       应用内 LogoView 画的是蓝色渐变圆角方块 + 白字，而安装到桌面上的图标还是系统默认那个
       绿色安卓小人 —— 里外两个样子。这里挂上资源目录里那套同款图标（mipmap-*/ic_launcher.png：
@@ -64,6 +81,8 @@
          本应用只连局域网内自己的电脑/手机，显式允许明文 HTTP。 -->
     <application android:label="乐桥AUDIOMIXING" android:icon="@mipmap/ic_launcher"
                  android:usesCleartextTraffic="true"
+                 android:allowBackup="false"
+                 android:fullBackupContent="false"
                  android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true"
                   android:configChanges="orientation|screenSize|keyboardHidden">

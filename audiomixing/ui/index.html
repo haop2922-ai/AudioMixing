@@ -26,6 +26,13 @@
   --r:16px; --r2:12px;
 }
 *{box-sizing:border-box;margin:0;padding:0}
+/* ★ 2.59.9（用户）：滚动条做成 TRAE 风——窄、圆角、无轨道、无箭头，颜色跟主题（暗色白半透/亮色深半透）。 */
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(var(--surf-rgb),.16);border-radius:999px;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:rgba(var(--surf-rgb),.3);border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-corner{background:transparent}
+::-webkit-scrollbar-button{display:none;width:0;height:0}
 body{
   /* 手机端那两层径向光晕 + 底色，照搬 */
   background:
@@ -48,10 +55,12 @@ code,.mono{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-vari
    于是 `.verline{margin-top:auto}` 根本推不到底，内容不多的时候版本号就浮在半空而不是
    窗口左下角。改成 stretch（左栏本来就 sticky，不影响滚动行为）+ 给左栏一个最小高度。 */
 .app{display:flex;align-items:stretch;min-height:100vh;max-width:1520px;margin:0 auto}
+/* ★ 2.59.9（用户）：左栏宽度自适应加宽——不再写死 172px：随窗口宽度 196px→256px 流动，
+   内容（logo、两列诊断节点）不换行也不出横向滚动条。 */
 .rail{
-  flex:0 0 172px;display:flex;flex-direction:column;gap:7px;padding:16px 12px 18px;
+  flex:0 0 auto;width:clamp(204px,18vw,256px);display:flex;flex-direction:column;gap:6px;padding:12px 12px 12px;
   border-right:1px solid var(--line);position:sticky;top:0;align-self:stretch;
-  min-height:100vh;max-height:100vh;overflow:auto;
+  min-height:100vh;max-height:100vh;overflow-y:auto;overflow-x:hidden;
 }
 /* 左栏里的项长得必须一模一样（有用例按钮、也有一个 <a> 的「监控」）——
    不然那一项看着比别人"更突出"，用户（图1）会以为它有更高的优先级。 */
@@ -66,7 +75,7 @@ code,.mono{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-vari
    "选中"只由 .on 表达。 */
 .rail button:focus,.rail a:focus,.rail-tabs .tab:focus,.tabs .tool:focus{outline:none}
 .rail .logo{display:flex;align-items:center;gap:8px;font-weight:650;font-size:12.5px;
-  letter-spacing:0;margin:2px 2px 10px;white-space:nowrap}
+  letter-spacing:0;margin:2px 2px 6px;white-space:nowrap}
 .rail .mark{
   /* 手机端的 logo：34px 圆角 11px 渐变方块 + 柔和外发光 */
   width:30px;height:30px;border-radius:10px;flex:0 0 auto;
@@ -85,7 +94,7 @@ code,.mono{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-vari
 .rail .sep{height:1px;background:var(--line);margin:7px 2px}
 /* ★ 2026-12-18：左栏改成**页面导航**（原顶部那四个标签搬到这里）。
    和原来的顶部标签同一套长相，只是竖排、占满栏宽。 */
-.rail-tabs{display:flex;flex-direction:column;gap:7px;margin:4px 0 0}
+.rail-tabs{display:flex;flex-direction:column;gap:5px;margin:4px 0 0}
 .rail-tabs .tab{
   display:block;width:100%;text-align:left;padding:9px 11px;border-radius:12px;
   border:1px solid transparent;background:rgba(var(--surf-rgb),.04);
@@ -96,6 +105,69 @@ code,.mono{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-vari
   color:var(--fg);border-color:rgba(var(--acc-rgb),.4);
   background:linear-gradient(140deg,rgba(var(--acc-rgb),.16),rgba(var(--acc2-rgb),.10));
 }
+/* ★ 2.59.2：按用户图2重排左栏：工具 ▼（放行防火墙/诊断/恢复声音）、设置 ▼（设置分区/我要报官/手机端二维码）。
+   ★ 2.59.5（用户图2/图3）：设置 ▼ 不再放「通用设置」总入口，直接把设置页那排分区小节点放到这个位置。
+   分组默认展开、可直接点；子项缩进并与主项同一套按钮外观。 */
+.rail-tabs .rail-group{display:flex;flex-direction:column;gap:5px}
+.rail-tabs .rail-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.rail-tabs .rail-group-head .ar{font-size:10px;color:var(--dim);transition:transform .18s}
+.rail-tabs .rail-group:not(.open) .rail-group-head .ar{transform:rotate(-90deg)}
+.rail-tabs .rail-sub{display:flex;flex-direction:column;gap:4px;padding-left:12px;margin-left:2px;border-left:1px solid var(--line)}
+.rail-tabs .rail-group:not(.open) .rail-sub{display:none}
+/* ★ 2.59.8（用户图1）：诊断/设置大标题恢复「展开按键 ▼」——整条仍是同一颗圆角按钮：
+   左边大标题点击跳对应画面，右边 ▼ 单独收起/展开子节点；折叠时箭头转 -90°。 */
+.rail-tabs .tab.rail-head-split{display:flex;align-items:stretch;padding:0;font-size:13.5px;font-weight:600}
+.rail-tabs .rail-head-split>.rail-head-main{flex:1 1 auto;min-width:0;display:block;width:auto;text-align:left;
+  padding:9px 11px;border:0;border-radius:12px 0 0 12px;background:transparent;color:inherit;font:inherit}
+.rail-tabs .rail-head-split>.rail-head-main:hover{background:rgba(var(--surf-rgb),.05)}
+.rail-tabs .rail-head-split>.rail-head-ar{flex:0 0 30px;display:flex;align-items:center;justify-content:center;
+  width:auto;padding:0;border:0;border-radius:0 12px 12px 0;background:transparent;color:var(--dim);cursor:pointer}
+.rail-tabs .rail-head-split>.rail-head-ar:hover{color:var(--fg);background:rgba(var(--surf-rgb),.08)}
+.rail-tabs .rail-head-split>.rail-head-ar .ar{font-size:10px;color:inherit;transition:transform .18s}
+.rail-tabs .rail-group:not(.open) .rail-head-split>.rail-head-ar .ar{transform:rotate(-90deg)}
+/* ★ 2.59.5：子项收紧（12px / 5px 内边距），左栏变长后仍能在一屏内放下「自动化」与版本号。 */
+.rail-tabs .tab.rail-sub-btn{font-size:12px;padding:5px 10px;font-weight:500;
+  background:rgba(var(--surf-rgb),.025);color:var(--dim)}
+.rail-tabs .tab.rail-sub-btn:hover{color:var(--fg);background:rgba(var(--surf-rgb),.06)}
+.rail-tabs .tab.rail-sub-btn.on{color:var(--fg);font-weight:600;background:linear-gradient(140deg,rgba(var(--acc-rgb),.16),rgba(var(--acc2-rgb),.10));
+  border-color:rgba(var(--acc-rgb),.34)}
+.rail-tabs .rail-sep{height:1px;background:var(--line);margin:1px 2px}
+/* ★ 2.59.7（用户问题4：图3没有隐藏的必要）：高级设置 5 块直接展开显示，不再用可折叠 details；
+   保留分区标题样式，简洁/详细档都直接看得到内容。 */
+.set-block{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.set-block>.set-bh{font-size:13px;font-weight:600;color:var(--fg);margin:0 0 6px}
+/* ★ 2.59.5/2.59.7：设置分区小标题从左栏「设置」组直接点——单击切到设置页并跳转+高亮；不再双击隐藏/变淡。 */
+.rail-tabs .tab.rail-set-btn{padding:4px 10px;font-size:12px;line-height:1.4}
+/* ★ 2.59.6/2.59.7（用户问题5精简）：诊断分区小节点在左栏「工具 → 诊断」下，两列排；
+   单击切到诊断页并跳转+高亮；异常分区标黄；不再双击隐藏/变淡。 */
+.rail-tabs .rail-diag-block{display:flex;flex-direction:column;gap:4px}
+.rail-tabs .rail-diag-block:not(.open) .rail-diag-grid{display:none}
+.rail-tabs .tab.rail-diag-head{font-size:12px;font-weight:600;color:var(--fg);
+  background:rgba(var(--surf-rgb),.025)}
+.rail-tabs .rail-diag-head>.rail-head-main{padding:5px 10px;font-size:12px;font-weight:600}
+.rail-tabs .rail-diag-head>.rail-head-ar{flex-basis:26px}
+.rail-diag-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;
+  padding-left:8px;margin-left:2px;border-left:1px solid var(--line)}
+.rail-tabs .tab.rail-diag-btn{display:flex;align-items:center;justify-content:center;text-align:center;
+  min-width:0;font-size:10.5px;line-height:1.3;font-weight:500;padding:4px 2px;border-radius:8px;
+  white-space:normal;word-break:break-all;background:rgba(var(--surf-rgb),.025);color:var(--dim)}
+.rail-tabs .tab.rail-diag-btn:hover{color:var(--fg);background:rgba(var(--surf-rgb),.06)}
+.rail-tabs .tab.rail-diag-btn.on{color:var(--fg);font-weight:600;border-color:rgba(var(--acc-rgb),.34);
+  background:linear-gradient(140deg,rgba(var(--acc-rgb),.16),rgba(var(--acc2-rgb),.10))}
+.rail-tabs .tab.rail-diag-btn.abn{color:var(--warn);border-color:rgba(var(--warn-rgb),.35)}
+.set-sec{scroll-margin-top:12px}
+.set-sec.flash{animation:setSecFlash 1.2s ease}
+@keyframes setSecFlash{0%{background:rgba(var(--acc-rgb),.10)}100%{background:transparent}}
+/* 简洁档：主题只留预设色圆点，隐藏自定义取色/渐变/流动灯效；详细档全部保留。 */
+html:not(.fullui) .kitprefs .kitrow:nth-child(4),
+html:not(.fullui) .kitprefs .kitcolor,
+html:not(.fullui) .kitprefs .kitlbl{display:none!important}
+/* 简洁档的设置页只留人看的：端口设置、设备关系图属于排障/进阶，切「详细」再看。 */
+html:not(.fullui) .card[data-card="ports"],
+html:not(.fullui) .card[data-card="rel"]{display:none!important}
+/* 简洁档里端口/关系图分区不显示，左栏对应的两颗分区小标题也一起隐藏，避免点了没反应 */
+html:not(.fullui) .rail-set-btn[data-target="settingsPorts"],
+html:not(.fullui) .rail-set-btn[data-target="settingsRel"]{display:none!important}
 /* ★ 2026-12-18：监控时左栏换成老监控页的控制键（本机 / 恢复声音 / 放行防火墙 / 诊断）。 */
 .rail-monitor{display:none;flex-direction:column;gap:7px;margin:4px 0 0}
 body[data-pane="monitor"] .rail-tabs{display:none}
@@ -107,9 +179,23 @@ body[data-pane="monitor"] .rail-monitor{display:flex}
   text-decoration:none;cursor:pointer;white-space:nowrap;
 }
 .rail-monitor .monitor-act:hover{border-color:var(--line2);background:rgba(var(--surf-rgb),.07)}
+.rail-monitor .monitor-act:disabled{opacity:.42;filter:grayscale(1);cursor:not-allowed}
+.rail-monitor .monitor-act:disabled:hover{border-color:transparent;background:rgba(var(--surf-rgb),.04)}
 .rail-monitor .monitor-act.on{
   border-color:rgba(var(--acc-rgb),.4);
   background:linear-gradient(140deg,rgba(var(--acc-rgb),.16),rgba(var(--acc2-rgb),.10));
+}
+/* ★ 2.59.23：重载监控下面放一个一分为二的「文字 / 图像」切换，按习惯只显示一种。 */
+.rail-monitor .mon-view-split{display:flex;width:100%;border:1px solid transparent;
+  border-radius:12px;overflow:hidden;background:rgba(var(--surf-rgb),.04)}
+.rail-monitor .mon-view-split button{flex:1 1 0;min-width:0;padding:8px 6px;border:0;
+  background:transparent;color:var(--fg);font:inherit;font-size:13px;font-weight:600;
+  cursor:pointer;text-align:center;white-space:nowrap}
+.rail-monitor .mon-view-split button + button{border-left:1px solid var(--line)}
+.rail-monitor .mon-view-split button:hover{background:rgba(var(--surf-rgb),.08)}
+.rail-monitor .mon-view-split button.on{
+  border-color:rgba(var(--acc-rgb),.4);color:var(--acc-fg);
+  background:linear-gradient(140deg,rgba(var(--acc-rgb),.22),rgba(var(--acc2-rgb),.14));
 }
 /* ★ 2026-12-19：左栏所有按钮必须同一套长相（用户：「我要报官按键颜色不对」）——
    「我要报官」不单独上色，沿用 .rail-monitor .monitor-act 的统一样式。 */
@@ -145,7 +231,7 @@ body[data-pane="monitor"] .rail-monitor{display:flex}
 .auto-pick-empty{grid-column:1/-1;padding:26px 8px;text-align:center;color:var(--dim);font-size:12.5px}
 .auto-pick-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .auto-pick-foot .mini{flex:1 1 220px;color:var(--dim);line-height:1.6}
-.rail .node{margin:0 2px 8px;font-size:12px;color:var(--dim);white-space:nowrap;
+.rail .node{margin:0 2px 6px;font-size:12px;color:var(--dim);white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 .rail .verline{margin-top:auto;padding-top:10px;font-size:11.5px;color:var(--dim2);line-height:1.55}
 .main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
@@ -205,9 +291,9 @@ body[data-pane="report"] .card[data-pane="report"]{display:block}
    当前页是二维码/设置时，左栏四个页面标签只是不高亮（由 applyPane 处理）。 */
 @media(max-width:860px){
   .app{flex-direction:column;min-height:0}
-  .rail{flex:1 1 auto;flex-direction:row;flex-wrap:wrap;align-items:center;
+  .rail{flex:1 1 auto;width:auto;flex-direction:row;flex-wrap:wrap;align-items:center;
     position:static;min-height:0;max-height:none;border-right:0;border-bottom:1px solid var(--line);
-    padding:12px 14px}
+    padding:12px 14px;overflow:visible}
   .rail .logo{width:100%;margin:0 0 6px}
   .rail button{width:auto}
   .rail .node{width:100%;margin:0 0 6px}
@@ -1242,6 +1328,30 @@ html:not(.fullui) .card .body { padding-top: 6px; }
 #moHint{position:absolute;left:10px;bottom:8px;font-size:11px;color:var(--dim2);pointer-events:none}
 #moZoom{position:absolute;right:10px;bottom:8px;display:flex;gap:6px}
 #moZoom .btn{padding:2px 9px;font-size:12px}
+/* ★ 2.59.15：首次启动使用须知 / 设置页使用须知 / 支持作者（手动折叠、48H 后出现） */
+.notice-mask{position:fixed;inset:0;z-index:99999;display:none;align-items:center;justify-content:center;
+  padding:20px;background:rgba(0,0,0,.58);overflow:auto}
+.notice-mask.show{display:flex}
+.notice-box{width:min(720px,96vw);max-height:92vh;overflow:auto;background:var(--card,#fff);
+  color:var(--fg,#17212b);border:1px solid var(--line,#d7dde4);border-radius:14px;
+  padding:18px 20px;box-shadow:0 18px 50px rgba(0,0,0,.35);line-height:1.65;font-size:13px}
+/* 支持作者弹窗用不透底的纯黑底，避免深色主题下 var(--card) 半透明导致文字看不清。 */
+#supportPopupMask .notice-box{background:#000;color:#f5f7fa;border-color:rgba(255,255,255,.16)}
+.notice-box h2{margin:0 0 8px;font-size:18px}
+.notice-box h3{margin:14px 0 4px;font-size:13.5px;color:var(--acc,#2563eb)}
+.notice-box p{margin:4px 0}
+.notice-box ul{margin:4px 0;padding-left:20px}
+.notice-box li{margin:2px 0}
+.notice-actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:16px}
+.notice-doc{max-height:460px;overflow:auto;padding-right:4px;line-height:1.7;font-size:12.5px}
+.notice-doc h3{margin:14px 0 4px;font-size:13px;color:var(--acc,#2563eb)}
+.notice-doc p{margin:4px 0}
+.notice-doc ul{margin:4px 0;padding-left:20px}
+.notice-doc li{margin:2px 0}
+.support-qrs{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:10px}
+.support-qrs figure{margin:0;text-align:center}
+.support-qr-img{max-width:100%;height:auto;border-radius:8px;border:1px solid var(--line,#d7dde4);display:block;margin:0 auto 4px}
+.support-qrs figcaption{font-size:12px;color:var(--dim,#667085)}
 </style>
 <!-- ★ 2026-12-14：语言（中/英/日/韩）与主题（亮暗 × 绿蓝紫橙）。共享一份，五个页面保持一致。 -->
 <script src="/ui/kit-dict.js"></script>
@@ -1288,12 +1398,73 @@ html:not(.fullui) .card .body { padding-top: 6px; }
       <!-- ★ 2.54：域（原私域）：打开即进公域自动互通；私域由服务端协商专用端口 -->
       <button class="tab" data-tab="zone" onclick="setTab('zone')"
               title="多台设备同一副耳机：公域自动互通；私域由服务端协商专用端口">域</button>
-      <div class="sep"></div>
-      <!-- ★ 2026-12-18：用户要求「设置放到左侧选项栏去」——它是页面，不是外观工具。 -->
-      <button class="tab" id="railVer" data-tab="ver" onclick="setRail('ver')"
-              title="端口设置 / 版本 / 设备关系图 / 日志">设置</button>
-      <!-- ★ 2026-12-18 用户：「二维码搬到设置按键下面」。 -->
-      <button class="tab" data-tab="qr" onclick="setRail('qr')">二维码</button>
+      <div class="rail-sep"></div>
+      <!-- ★ 2.59.2（用户图2）：工具分组，默认展开；放行防火墙/诊断/恢复声音直接可见。 -->
+      <div class="rail-group open" id="railGroupTools">
+        <button class="tab rail-group-head" type="button" onclick="toggleRailGroup('railGroupTools')" aria-expanded="true">工具 <span class="ar">▼</span></button>
+        <div class="rail-sub">
+          <button class="tab rail-sub-btn" type="button" onclick="runFirewall()" title="手机连不上时先点这里：清理旧版本规则，并给当前这份程序放行入站 TCP/UDP">放行防火墙</button>
+          <!-- ★ 2.59.7（用户问题3/4/5）：大标题「诊断」点击直接打开诊断页（滚到页顶）；下面保留精挑的 12 个分区节点
+               （两列排）：单击即跳转+高亮（不再双击隐藏/变淡）；节点由 syncDiagRail() 在 iframe 加载后按 DIAG_RAIL_KEEP 重建。 -->
+          <div class="rail-group open rail-diag-block" id="railDiagSub">
+            <!-- ★ 2.59.8（用户图1）：恢复展开按键 ▼ —— 左边「诊断」点一下进诊断页顶，右边 ▼ 收起/展开 12 个分区节点。 -->
+            <div class="tab rail-group-head rail-diag-head rail-head-split" id="railDiagHead">
+              <button class="rail-head-main" type="button" id="railDiagTitle" onclick="openDiagTitle()" title="打开诊断页">诊断</button>
+              <button class="rail-head-ar" type="button" onclick="toggleRailGroup('railDiagSub')" aria-expanded="true"
+                      title="收起/展开诊断分区"><span class="ar">▼</span></button>
+            </div>
+            <div class="rail-diag-grid" id="railDiagGrid">
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-0" title="进程：单击切到诊断页并跳转到本分区">进程</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-1" title="适配：单击切到诊断页并跳转到本分区">适配</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-2" title="本机：单击切到诊断页并跳转到本分区">本机</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-3" title="对端：单击切到诊断页并跳转到本分区">对端</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-5" title="路由：单击切到诊断页并跳转到本分区">路由</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-6" title="发送端：单击切到诊断页并跳转到本分区">发送端</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-8" title="快速上手自检：单击切到诊断页并跳转到本分区">快速上手自检</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-9" title="接收端：单击切到诊断页并跳转到本分区">接收端</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-10" title="播放端：单击切到诊断页并跳转到本分区">播放端</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-12" title="蓝牙：单击切到诊断页并跳转到本分区">蓝牙</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-13" title="网络自检：单击切到诊断页并跳转到本分区">网络自检</button>
+              <button class="tab rail-diag-btn" type="button" data-diag-target="sec-16" title="最近日志：单击切到诊断页并跳转到本分区">最近日志</button>
+            </div>
+          </div>
+          <button class="tab rail-sub-btn" type="button" onclick="recoverAudio()" title="蓝牙/WiFi 连上后没声音时点这里：重开所有播放端，等同在 Windows 声音里切换一次输出">恢复声音</button>
+        </div>
+      </div>
+      <!-- ★ 2.59.7（用户问题3/4/5）：设置大标题点击直接打开设置页（滚到页顶）；节点精简为 9 颗（简洁档显示 7 颗），
+           单击即跳转+高亮，不再双击隐藏/变淡；高级设置 5 块在页面里直接展开显示，这里只留一颗「高级设置」定位到第一块。 -->
+      <div class="rail-group open" id="railGroupSettings">
+        <!-- ★ 2.59.8（用户图1）：恢复展开按键 ▼ —— 左边「设置」点一下进设置页顶，右边 ▼ 收起/展开设置节点。 -->
+        <div class="tab rail-group-head rail-head-split" id="railSettingsHead">
+          <button class="rail-head-main" type="button" id="railSettingsTitle" onclick="openSettingsTitle()" title="打开设置页">设置</button>
+          <button class="rail-head-ar" type="button" onclick="toggleRailGroup('railGroupSettings')" aria-expanded="true"
+                  title="收起/展开设置分区"><span class="ar">▼</span></button>
+        </div>
+        <div class="rail-sub">
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="setsec-appearance"
+                  title="外观与主题：单击跳转到本分区">外观与主题</button>
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="setsec-name"
+                  title="节点名称：单击跳转到本分区">节点名称</button>
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="setsec-overlay"
+                  title="迷你悬浮窗：单击跳转到本分区">迷你悬浮窗</button>
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="setsec-launch"
+                  title="开机自启动：单击跳转到本分区">开机自启动</button>
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="setsec-link"
+                  title="点对点链路：单击跳转到本分区">点对点链路</button>
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="setsec-token"
+                  title="高级设置（局域网令牌 / 声音与编码 / 启动方式 / USB 连接 / AI 控制，全部直接显示）：单击跳转">高级设置</button>
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="settingsPorts"
+                  title="端口设置：单击跳转到本分区">端口设置</button>
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="settingsVersion"
+                  title="版本与运行：单击跳转到本分区">版本与运行</button>
+          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="settingsRel"
+                  title="设备关系图：单击跳转到本分区">设备关系图</button>
+          <button class="tab rail-sub-btn" type="button" data-tab="report" onclick="reportBug()"
+                  title="自动打包诊断包到「下载」文件夹 + 复制 QQ 群号 1012968310">我要报官</button>
+          <button class="tab rail-sub-btn" type="button" data-tab="qr" onclick="setRail('qr')" title="手机端扫码打开控制台">手机端二维码</button>
+        </div>
+      </div>
+      <div class="rail-sep"></div>
       <!-- ★ 2026-12-19 用户：在设置和二维码下面加一个小选项「自动化」。 -->
       <button class="tab" data-tab="auto" onclick="setRail('auto')"
               title="按触发时机自动连接设备 / 打开点对点路由">自动化</button>
@@ -1305,15 +1476,18 @@ html:not(.fullui) .card .body { padding-top: 6px; }
               title="只看和本机有关的设备，并隐藏时钟通道">本机</button>
       <button class="monitor-act" onclick="recoverAudio()"
               title="蓝牙/WiFi 连上后没声音：重开所有播放端">恢复声音</button>
-      <button class="monitor-act" onclick="runFirewall()"
-              title="点对点或广播不通：清理旧规则并为当前程序放行">放行防火墙</button>
-      <button class="monitor-act" onclick="setRail('diagnose')"
-              title="在本界面看诊断报告，不再另开窗口">诊断</button>
-      <!-- ★ 2026-12-19 用户：监控模式下加入「我要报官」按键。 -->
-      <button class="monitor-act" id="monitorReport" onclick="reportBug()"
-              title="自动打包诊断包到「下载」文件夹 + 复制 QQ 群号 1012968310">我要报官</button>
+      <!-- ★ 2026-12-24 用户：放行防火墙 / 我要报官移到「设置」页；诊断留在监控左栏，
+           点击后在原监控框内显示诊断，不切页不滚动；按钮置灰 10 秒防连点。 -->
+      <button class="monitor-act" id="monitorDiagnose" onclick="monitorShowDiagnose(this)"
+              title="在当前监控框内查看诊断报告，不跳转页面（10 秒内不可重复触发）">诊断</button>
       <button class="monitor-act" onclick="reloadMonitor()"
-              title="重新加载监控内容">重载监控</button>
+              title="重新加载监控内容（从诊断切回监控）">重载监控</button>
+      <div class="mon-view-split" id="monViewSplit" role="group" aria-label="监控显示方式">
+        <button type="button" id="monViewText" onclick="setMonitorView('text')"
+                title="只看文字列表（流程表、网络自检）">文字</button>
+        <button type="button" id="monViewGraph" onclick="setMonitorView('graph')"
+                title="只看设备关系图（图文结合）">图像</button>
+      </div>
     </div>
     <div class="verline" id="verline">v…</div>
   </aside>
@@ -1696,11 +1870,17 @@ html:not(.fullui) .card .body { padding-top: 6px; }
                  style="background:#fff;border-radius:8px;padding:5px">
             <div style="font-size:12px;opacity:.7;margin-top:4px">装手机端 APK</div>
           </div>
+          <div style="text-align:center">
+            <img src="/qr?what=mic" width="132" height="132" alt="扫码当麦克风"
+                 style="background:#fff;border-radius:8px;padding:5px">
+            <div style="font-size:12px;opacity:.7;margin-top:4px">手机当麦克风（15 分钟内有效）</div>
+          </div>
           <!-- 这四行是"怎么用/为什么"，属于解释性文字：简洁档收起来，详细档才展开。 -->
           <div class="mini" style="font-size:12px;opacity:.72;line-height:1.8;max-width:330px">
             手机要和这台电脑连同一个 Wi-Fi。<br>
             左：打开听众页，点一下手机就开始放这台电脑的声音（先把工作状态切到「广播」）。<br>
-            中：下载手机端，用来把手机的声音送到这台电脑。
+            中：下载手机端，用来把手机的声音送到这台电脑。<br>
+            右：浏览器当麦克风，扫码后 15 分钟内有效；推流中可在音源旁点「断开」立即撤销。
           </div>
         </div>
       </section>
@@ -1918,46 +2098,114 @@ html:not(.fullui) .card .body { padding-top: 6px; }
          用户原话「把那批散落的按钮/控件收进设置里」—— 进设置页就该看到这些，
          不能再藏在广播标签页里。也不带 `full`：简洁档下设置项必须照样可见。 -->
     <section class="card" id="cardSettings" data-card="settings" data-pane="ver">
-      <h2>设置</h2>
+      <h2>通用设置</h2>
       <div class="body">
+        <!-- ★ 2.59.5（用户图2/图3）：原这里那排分区小节点（2.59.4 的 settingsTocFold）已搬到左栏
+             「设置」组（原「通用设置」的位置）；本页只保留分区内容。 -->
         <!-- ★ 2026-12-14：语言与主题。跟随系统是默认，手动选过就记住（localStorage）。 -->
-        <div data-kit-prefs style="margin:-2px 0 14px;padding-bottom:12px;border-bottom:1px solid var(--line)"></div>
+        <div class="set-sec" id="setsec-appearance">
+          <div data-kit-prefs style="margin:-2px 0 14px;padding-bottom:12px;border-bottom:1px solid var(--line)"></div>
+        </div>
+        <div class="set-sec" id="setsec-name">
         <div class="fields" style="margin-top:0;padding-top:0;border:0;align-items:flex-end">
           <div class="f grow"><label>节点名称</label><input type="text" id="setName"></div>
           <button class="primary" onclick="saveSettings()">保存</button>
         </div>
         <div class="note" style="margin-top:6px">
-          日常只改名称、外观和主题色；缓冲、编码、令牌、自启动、维护工具和 AI 控制都收在下面的「高级设置」里。
+          这页只留常用项；高级/技术项收在下面的「高级设置（一般不用动）」里。
+          放行防火墙 / 诊断 / 恢复声音在左侧「工具」，我要报官 / 手机端二维码在左侧「设置」。
         </div>
-        <details class="more" id="advancedSettings" style="margin-top:10px">
-          <summary><span class="ar"></span>高级设置（令牌 / 缓冲 / 编码 / 启动 / 维护 / 链路 / AI 控制）</summary>
+        </div>
+        <!-- ★ 2.56：PC 迷你悬浮窗（置顶、点击穿透；设置里手动开关，默认关闭）。 -->
+        <div class="fields set-sec" id="setsec-overlay" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);align-items:flex-start">
+          <div class="f grow">
+            <label title="置顶、点击穿透；贴边收起为状态圆点，鼠标靠近展开。">迷你悬浮窗（可选 · 点击穿透）</label>
+            <label class="chk" style="margin-top:4px">
+              <input type="checkbox" id="setMiniOverlay" style="width:auto"
+                     onchange="if(!this.checked && $('setMiniOverlayInteractive')) $('setMiniOverlayInteractive').checked=false; saveMiniOverlay()">
+              开启置顶迷你悬浮窗
+            </label>
+            <label class="chk" style="margin-top:4px">
+              <input type="checkbox" id="setMiniOverlayInteractive" style="width:auto"
+                     onchange="if(this.checked && $('setMiniOverlay')) $('setMiniOverlay').checked=true; saveMiniOverlay()">
+              允许鼠标拖动（关闭点击穿透）
+            </label>
+            <div class="note" style="font-size:12px;opacity:.8">
+              详细说明：置顶、默认点击完全穿透不挡鼠标；显示点对点活动设备 / 域成员 / 只听广播源；广播发送只显示空心灰“无反馈”；
+              未测到/无反馈也用空心灰，2 秒去抖；只在存在活动链路时显示。拖到左/右/上/下边缘松手吸附（左/右竖排，上/下横排），
+              无论是否开启点击穿透，贴边后都会自动收起为小圆点边条，鼠标移到附近就弹出完整浮窗；要移动位置就勾选“允许鼠标拖动”，拖好后再取消勾选恢复点击穿透。无需系统权限。
+            </div>
+          </div>
+          <div class="f">
+            <label>不透明度 <span id="setMiniOverlayOpacityVal">80%</span></label>
+            <input type="range" id="setMiniOverlayOpacity" min="30" max="100" step="5" value="80"
+                   style="width:170px"
+                   oninput="if($('setMiniOverlayOpacityVal')) $('setMiniOverlayOpacityVal').textContent=this.value+'%'"
+                   onchange="saveMiniOverlay()">
+          </div>
+        </div>
+        <!-- ★ 2.59.3（用户：设置内容太多）：常用开关直接显示。 -->
+        <div class="fields" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);align-items:flex-start;gap:16px">
+          <div class="f set-sec" id="setsec-launch">
+            <label>开机自启动</label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px">
+              <input type="checkbox" id="setLaunchAtLogin" style="width:auto">
+              登录 Windows 后自动运行（后台服务）
+            </label>
+            <div id="setLaunchAtLoginHint" class="hint note" style="font-size:12px;opacity:.75;margin-top:4px"></div>
+          </div>
+          <div class="f set-sec" id="setsec-link">
+            <label>点对点链路</label>
+            <span class="tiny" id="linkPrefSeg" style="display:inline-flex;gap:2px;align-items:center">
+              <button class="tiny" data-link="auto" onclick="setLinkPreference('auto')" title="有有线走有线，没有就走 Wi-Fi">自动</button>
+              <button class="tiny" data-link="wired" onclick="setLinkPreference('wired')" title="优先选网线 / USB 网络共享的地址">有线优先</button>
+              <button class="tiny" data-link="wireless" onclick="setLinkPreference('wireless')" title="优先选 Wi-Fi 地址">Wi-Fi 优先</button>
+            </span>
+            <div class="note" style="font-size:12px;opacity:.8;margin-top:4px">
+              自动：USB 网络共享 &gt; 网线 &gt; Wi-Fi（有有线走有线，没有才走 Wi-Fi）。
+            </div>
+          </div>
+        </div>
+        <!-- ★ 2.59.7（用户问题4：图3没有隐藏的必要）：高级设置 5 块（局域网令牌 / 声音与编码 / 启动方式 /
+             USB 连接（进阶）/ AI 控制（MCP））全部直接展开显示，不再折叠；左栏只留一颗「高级设置」定位到第一块。 -->
         <!-- ★ 2.46.23：局域网里的其它设备要改设置/路由时必须带这个令牌（本机不需要）。
              服务端只把令牌回给本机请求，所以局域网页面这里会显示空白。 -->
-        <div class="fields" style="align-items:flex-end">
+        <div class="set-block set-sec" id="setsec-token">
+          <div class="set-bh">局域网令牌</div>
+        <div class="fields" style="margin-top:0;padding-top:0;border:0;align-items:flex-end">
           <div class="f grow"><label title="同一 Wi-Fi 下的其它电脑/手机要修改设置或路由时需要它；在本机操作不需要。">局域网写操作令牌</label>
             <input type="text" id="setLanToken" readonly placeholder="只有在本机上才显示" style="min-width:240px">
           </div>
           <button class="ghost" id="copyLanTokenBtn" onclick="copyLanToken()" title="复制后到局域网设备的面板里粘贴">复制令牌</button>
           <button class="ghost" id="rotateLanTokenBtn" onclick="rotateLanToken()" title="换新后，局域网设备需要重新填写">换一个</button>
         </div>
-        <div class="hint" style="font-size:12px;opacity:.75;margin:-4px 0 8px">
+        <div class="note" style="font-size:12px;opacity:.75;margin:-4px 0 8px">
           只在运行本程序的电脑上显示；每次启动会换新。局域网设备第一次改设置时，面板会提示填入。
         </div>
-        <div class="fields">
+        </div>
+        <div class="set-block set-sec" id="setsec-audio">
+          <div class="set-bh">声音与编码</div>
+        <div class="fields" style="margin-top:0;padding-top:0;border:0">
           <div class="f"><label>抖动缓冲 (ms)</label><input type="number" id="setJitter" min="25" max="150" step="5" style="width:92px"></div>
           <div class="f"><label>默认编码</label><select id="setCodec" style="width:150px">
             <option value="pcm_s16">PCM 16bit</option><option value="opus">Opus</option>
           </select></div>
-          <!-- ★ 2.42.3 修复（真机第 3 条）：静音档从"固定乘 1.0"改成"跟随手机音量"。
-               静音档里系统媒体音量被钉在 0（手机不响），但乘数取手机最近一次设定的音量，
-               音量键/App 滑杆都会同步到电脑那头。已经没有可选项，这里只显示当前生效值。 -->
+          <!-- ★ 2.42.3 修复：静音档跟随手机音量。 -->
           <div class="f"><label title="只影响静音档。静音档里手机不响，但电脑那头的音量跟随手机当前音量。">静音档音量</label>
             <div id="setSilentVolHint" class="hint" style="font-size:12px;opacity:.85">跟随手机音量（手机自己不响）</div>
           </div>
-          <div class="hint" style="flex:1 1 100%;font-size:12px;opacity:.75">
+          <div class="note" style="flex:1 1 100%;font-size:12px;opacity:.75">
             静音档下电脑那头的音量 = 手机当前音量；在手机上按音量键或拖 App 滑杆都会同步变化。
-            手机端不再出现"调了没反应"的情况。
           </div>
+        </div>
+        <div class="fields" style="margin-top:12px">
+          <button id="testBtn" onclick="testTone()" title="在本机默认输出播 2 秒测试音，确认耳机/音箱是通的">测试音箱</button>
+          <span class="note" style="font-size:12px">抖动缓冲越大越抗网络抖动、延迟也越高；有线或 5GHz 可以调到 40ms 以下。</span>
+        </div>
+        </div>
+        <div class="set-block set-sec" id="setsec-autostart">
+          <div class="set-bh">启动方式</div>
+        <div class="fields" style="margin-top:0;padding-top:0;border:0">
           <div class="f"><label title="两种方式互斥：同一时刻只用一种，切换时会先把旧的清干净，避免开机被拉起两次">自启动方式</label>
             <select id="setAutostartMethod" style="width:200px">
               <option value="registry">注册表 Run 键（推荐）</option>
@@ -1965,57 +2213,34 @@ html:not(.fullui) .card .body { padding-top: 6px; }
             </select>
             <div id="setAutostartMethodHint" class="hint" style="font-size:12px;opacity:.75;margin-top:4px"></div>
           </div>
-          <div class="f"><label title="Windows 登录后自动在后台启动服务（不弹面板）">开机自启动</label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px">
-              <input type="checkbox" id="setLaunchAtLogin" style="width:auto">
-              登录 Windows 后自动运行（后台服务，不弹面板）
-            </label>
-            <!-- ★ 2026-11-06（第 5 条）：把注册表里**实际**写了什么显示出来。
-                 以前只有复选框，勾了但没写进去（或写进临时目录）用户根本看不出来。 -->
-            <div id="setLaunchAtLoginHint" class="hint" style="font-size:12px;opacity:.75;margin-top:4px"></div></div>
         </div>
-        <!-- ★ v2.27（用户新 UI 需求）：原来散在标签行右端的维护按钮，统一收进设置。 -->
-        <div class="fields" style="margin-top:12px">
-          <button class="ghost" onclick="runFirewall()" title="手机连不上时先点这里：清理旧版本规则，并给当前这份程序放行入站 TCP/UDP">放行防火墙</button>
-          <button class="ghost" onclick="recoverAudio()" title="蓝牙/WiFi 连上后没声音时点这里：重开所有播放端，等同在 Windows 声音里切换一次输出">恢复声音</button>
-          <button class="ghost" onclick="setRail('diagnose')" title="在本界面看诊断报告，可一键下载诊断包（zip），不再另开窗口">诊断</button>
-          <button id="testBtn" onclick="testTone()" title="在本机默认输出播 2 秒测试音，确认耳机/音箱是通的">测试音箱</button>
         </div>
-        <div class="note" style="margin-top:8px">上面是维护工具：连不上先「放行防火墙」；连上但没声音先「恢复声音」；要发问题就点「诊断」。</div>
-        <!-- ★ 2.46.4：点对点链路偏好。有线 = 网线，或手机的「USB 网络共享」。 -->
-        <div class="fields" style="margin-top:12px;align-items:flex-start;gap:8px">
+        <div class="set-block set-sec" id="setsec-usb">
+          <div class="set-bh">USB 连接（进阶）</div>
+        <!-- ★ 2026-12-19：自动开 USB 网络共享会改变整机默认上网路由，默认关，需显式勾选。 -->
+        <div class="fields" style="margin-top:0;padding-top:0;border:0">
           <div class="f grow">
-            <label>点对点链路</label>
-            <div class="hint" style="font-size:12px;opacity:.8">
-              自动：<b>USB 网络共享 &gt; 网线 &gt; Wi-Fi</b>（有有线就走有线，没有才走 Wi-Fi）。
-              手动方式：在手机系统里打开「USB 网络共享」即可，不需要 root。
-            </div>
-            <label class="chk" style="margin-top:6px">
+            <label>USB 连接（进阶）</label>
+            <label class="chk" style="margin-top:4px">
               <input type="checkbox" id="setUsbAuto" style="width:auto">
-              插上 USB 自动触发（需要手机开启 USB 调试 + 电脑有 adb.exe）
+              插上 USB 自动触发（需手机开 USB 调试 + 电脑有 adb.exe）
             </label>
-            <!-- ★ 2026-12-19：自动开 USB 网络共享会把电脑默认上网路由切到手机，
-                 造成整机上网上变差、游戏突然掉线/连不上服务器；默认关，需用户显式勾选。 -->
             <label class="chk" style="margin-top:4px">
               <input type="checkbox" id="setUsbTether" style="width:auto">
-              允许自动开启「USB 网络共享」（默认关：会改变整机上网路由，可能导致游戏掉线/连不上服务器）
+              允许自动开启「USB 网络共享」（默认关：会改变整机上网路由，可能导致游戏掉线）
             </label>
             <div id="setUsbAutoHint" class="hint" style="font-size:11.5px;opacity:.7;margin-top:2px"></div>
           </div>
-          <span class="tiny" id="linkPrefSeg" style="display:inline-flex;gap:2px;align-items:center">
-            <button class="tiny" data-link="auto" onclick="setLinkPreference('auto')" title="有有线走有线，没有就走 Wi-Fi">自动</button>
-            <button class="tiny" data-link="wired" onclick="setLinkPreference('wired')" title="优先选网线 / USB 网络共享的地址">有线优先</button>
-            <button class="tiny" data-link="wireless" onclick="setLinkPreference('wireless')" title="优先选 Wi-Fi 地址">Wi-Fi 优先</button>
-          </span>
+        </div>
         </div>
         <!-- ★ 2.45.1：AI 控制（MCP）。只生成/打开本机配置文件，不联网、不开新端口。 -->
-        <div class="fields" style="margin-top:12px;align-items:flex-start;gap:8px">
+        <div class="set-block set-sec" id="setsec-mcp">
+          <div class="set-bh">AI 控制（MCP）</div>
+        <div class="fields" style="margin-top:0;padding-top:0;border:0;align-items:flex-start;gap:8px">
           <div class="f grow">
             <label>AI 控制（MCP）</label>
             <div class="hint" style="font-size:12px;opacity:.8">
-              给本机已有的 AI 客户端用（Claude Desktop / Trae / Cursor）。配置里要填这台电脑上
-              exe 的完整路径和当前端口，所以由程序按当前运行位置现生成，不随安装包写死；
-              点「打开配置文件 / 复制配置」，把 mcpServers 段粘到 AI 客户端里，只需登记一次。
+              给本机已有的 AI 客户端用（Claude Desktop / Trae / Cursor）。点“打开配置文件 / 复制配置”，把 mcpServers 段粘到 AI 客户端里，只需登记一次。
             </div>
             <div id="mcpConfigBox" style="display:none;margin-top:8px">
               <pre id="mcpConfigPre" style="white-space:pre-wrap;word-break:break-all;background:var(--bg2);border:1px solid var(--line2);border-radius:8px;padding:10px;font-size:12px;max-height:220px;overflow:auto"></pre>
@@ -2025,10 +2250,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
           <button class="ghost" onclick="openMcpConfig()" title="生成 audiomixing-mcp.json 并用默认程序打开">打开配置文件</button>
           <button class="ghost" onclick="copyMcpConfig()" title="复制 mcpServers 配置到剪贴板">复制配置</button>
         </div>
-        <!-- ★ 2026-10-16：这里原来还有一个空的 <span id="setMsg">，但 saveSettings()
-             走的是 toast()，全页没有任何地方往它写字 —— 一个永远空着的占位，删掉。 -->
-        <div class="note" style="margin-top:12px">抖动缓冲越大越抗网络抖动、延迟也越高。有线或 5GHz 可以调到 40ms 以下。</div>
-        </details>
+        </div>
       </div>
     </section>
 
@@ -2038,7 +2260,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
          版本号必须一直看得见（用户上次拿一个 7 小时前的旧 exe 测了一整天，面板上却没写自己在跑哪一版）。 -->
     <!-- 一级菜单「设置」这一页（原「版本号」）：端口设置 / 版本 / 构建时间 / 后端 / 关系图和日志。
          用户要求：自定义端口只出现在这一页，所以端口输入框就放这里，别处不重复。 -->
-    <section class="card" data-card="ports" data-pane="ver">
+    <section class="card set-sec" id="settingsPorts" data-card="ports" data-pane="ver">
       <h2>端口设置
         <span class="sub">别的软件占着端口、或同一局域网里多人各用一套时，改成自己机器空闲的端口</span>
       </h2>
@@ -2065,7 +2287,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
       </div>
     </section>
 
-    <section class="card" data-card="ver" data-pane="ver">
+    <section class="card set-sec" id="settingsVersion" data-card="ver" data-pane="ver">
       <h2>版本与运行</h2>
       <div class="body tight">
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -2075,11 +2297,39 @@ html:not(.fullui) .card .body { padding-top: 6px; }
           <span class="tag" id="backendTag">音频后端 …</span>
           <span class="tag" id="peerTag">设备 0</span>
         </div>
-        <!-- ★ 2026-12-19 用户方案：高版本电脑把安装包传到本机后，在版本号这里提示，
-             必须由用户手动点「确认安装并重启」，绝不自动替换。 -->
+        <!-- ★ 2.59.17 用户方案：高版本电脑的完整安装包下载到本机「版本管理」后，在版本号这里提示；
+             用户点「打开更新安装包」只打开资源管理器并选中安装包，由用户自己双击运行安装器。 -->
         <div id="versionUpdateBox" style="margin-top:10px"></div>
         <div class="note" style="margin-top:10px">
           「简洁 / 详细」在顶部那一条工具行里切换：简洁档把说明性的小字收起来，只留能点的东西。
+        </div>
+      </div>
+    </section>
+
+    <!-- ★ 2.59.14：设置里卸载（只对安装版显示；个人配置独立放 C 盘用户目录，可勾选是否一起删）。 -->
+    <section class="card set-sec" id="settingsUninstall" data-card="uninstall" data-pane="ver">
+      <h2>卸载软件</h2>
+      <div class="body tight">
+        <div id="uninstallBox">
+          <div class="hint" id="uninstallHint" style="font-size:12px;opacity:.85">正在检查安装信息…</div>
+          <label id="uninstallDeleteWrap" style="display:none;align-items:flex-start;gap:8px;margin-top:10px;cursor:pointer">
+            <input type="checkbox" id="uninstallDeleteConfig" style="margin-top:3px">
+            <span>同时删除我的个人配置（节点名称、路由、端口、备份等，删除后不可恢复）</span>
+          </label>
+          <div class="hint" style="font-size:12px;opacity:.8;margin-top:6px">
+            个人配置独立保存在 C 盘用户目录（不是安装目录），升级或卸载重装默认不会丢失；不勾选则保留。
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+            <button type="button" class="ghost" id="uninstallAskBtn" onclick="askUninstall()">卸载 乐桥AUDIO MIXING</button>
+            <span class="muted" id="uninstallState" style="color:var(--dim);font-size:12px"></span>
+          </div>
+          <div id="uninstallConfirmBox" style="display:none;margin-top:10px;padding:10px;border:1px solid var(--err);border-radius:8px;background:rgba(239,68,68,.08)">
+            <div id="uninstallConfirmText" style="font-size:13px"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+              <button type="button" class="primary" id="uninstallConfirmBtn" style="background:var(--err);border-color:var(--err)" onclick="doUninstall()">确认卸载</button>
+              <button type="button" class="ghost" onclick="cancelUninstall()">取消</button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -2094,7 +2344,7 @@ html:not(.fullui) .card .body { padding-top: 6px; }
          纯 SVG + 绝对定位的 div 手画，**不引任何外部库**（局域网里外链加载不出来，
          自检脚本也会把外链判为不合格）。
          ★ 2026-10-18 同样去掉 `full` 类：这是一张"看的"图，简洁档也该看得见。 -->
-    <section class="card" data-card="rel" data-pane="ver">
+    <section class="card set-sec" id="settingsRel" data-card="rel" data-pane="ver">
       <h2>设备关系图
         <span class="sub">拖节点摆位置；按住 Ctrl 滚轮缩放；在空白处按住拖可以平移；
           从本机的圆点拖到某台设备 = 建一条路由（右边那个圆点＝送给它，左边＝收听它）；点线删掉它</span>
@@ -2132,11 +2382,111 @@ html:not(.fullui) .card .body { padding-top: 6px; }
       </h2>
       <div class="body tight" id="logWrap" style="display:none"><pre id="logBox">（暂无）</pre></div>
     </section>
+
+    <!-- ★ 2.59.15：完整使用须知（设置页）；赞助入口只在电脑端、仅 48H 后出现并默认折叠。 -->
+    <section class="card set-sec" id="settingsNotice" data-card="notice" data-pane="ver">
+      <h2>使用须知</h2>
+      <div class="body tight">
+        <div class="notice-doc" id="settingsNoticeText">
+          <p><b>本软件完全免费，任何收费渠道均属盗版。</b>如有人向你收费售卖本软件，请停止交易并向作者举报。</p>
+          <p>作者：haop2922（HWHHYN）　QQ：1012968310　邮箱：HAOP2922@GMAIL.COM　GitHub：https://github.com/haop2922-ai/AudioMixing</p>
+          <h3>一、适用范围</h3>
+          <p>本软件用于在局域网内的电脑与手机之间传递、播放、混音和控制声音，不经过云端服务器，不需要注册账号，不会把音频内容上传到互联网。请仅用于你自己拥有或已获得明确授权的设备与内容，请勿用于未经允许接入、监听、录制、转发他人设备或声音，或用于任何违反当地法律法规、侵犯他人隐私和知识产权的内容。本软件是局域网辅助工具，不承诺达到专业广播、会议、医疗、安防或应急设备的可靠性、实时性或音质标准。</p>
+          <h3>二、所需必要权限</h3>
+          <ul>
+            <li><b>电脑（Windows）</b>：局域网通信（Windows 防火墙放行；首次运行系统询问时请点「允许」；软件内「放行防火墙」需要你确认管理员权限）；日常使用不需要管理员权限。</li>
+            <li><b>手机（Android）</b>：网络/本地网络/附近的设备（发现同一局域网内的电脑和手机）；麦克风/录音（送音和采音）；屏幕/系统音频捕获授权（仅在外放档、蓝牙或采集本机声音时由系统弹窗请求）。</li>
+          </ul>
+          <h3>三、其他权限（可选，拒绝不影响基础使用）</h3>
+          <ul>
+            <li>通知：建议开启，用于显示后台服务状态、配对和更新提示。</li>
+            <li>位置信息：仅用于读取当前 Wi-Fi 名称以支持自动化规则，不用于定位追踪。</li>
+            <li>电池优化白名单：可选，用于让后台服务更稳定。</li>
+            <li>悬浮窗：可选，默认关闭，仅主动开启「悬浮窗监控」时使用。</li>
+            <li>安装未知应用：仅主动安装更新包时使用。</li>
+            <li>无线调试配对：可选，用于静音档采音/减少更新确认；不配对可走系统投屏授权。</li>
+            <li>开机自启动、桌面快捷方式：可选，由你主动开启。</li>
+          </ul>
+          <h3>四、网络安全</h3>
+          <p>请仅在信任的局域网中使用，不要在公共 Wi-Fi 或开放网络开放面板或更新端口。面板与局域网更新使用明文 HTTP，依赖局域网隔离和访问令牌保护；请勿将面板或音频/发现端口映射到公网，并妥善保管局域网写操作令牌、无线调试配对密钥和配置文件。软件不会自动修改路由器、DNS、代理或整机防火墙策略；涉及防火墙放行等操作需要你主动确认。</p>
+          <h3>五、音频使用注意</h3>
+          <p>首次使用请先调低本机、手机和耳机音量，避免突然的大音量、回声、啸叫或听力损伤。请正确选择声源和播放输出，不要把本机播放的声音再次采集回来形成回环。蓝牙、投屏授权、无线调试和不同品牌/型号设备存在兼容差异，出现延迟、卡顿、无声或授权弹窗时可按诊断页提示排查。请勿在驾驶、操作机器或需要保持环境听觉注意力的场景中长时间使用或遮挡环境声音。</p>
+          <h3>六、配置文件位置、升级与卸载</h3>
+          <ul>
+            <li><b>电脑</b>：C:\Users\&lt;用户名&gt;\AppData\Roaming\AudioMixing\config.json。独立于安装目录，升级和卸载重装默认保留；卸载时可选择是否删除整个个人配置目录。程序默认安装在 %LOCALAPPDATA%\Programs\AudioMixing，安装时可自定义。</li>
+            <li><b>手机</b>：仅保存在应用私有目录（SharedPreferences/私有存储），其他应用不可读取，系统自动备份已关闭；卸载 App 时随应用数据一起删除。</li>
+            <li>软件更新需要由你在本机手动确认后安装，不会静默替换或强制升级；请只使用来源可信的安装包。卸载时是否删除个人配置由你选择，默认保留；明确删除后不可恢复。</li>
+          </ul>
+          <h3>七、隐私与数据</h3>
+          <p>本软件不要求注册账号，不收集姓名、手机号、通讯录等个人信息，不将音频内容上传到作者或第三方服务器。音频、设备发现信标、控制消息和诊断信息只在你的局域网设备之间传输；诊断包由你主动生成和发送。个人配置、自动化规则、更新包和配对密钥仅保存在本机用户目录；应用私有目录关闭系统自动备份。第三方开源组件按其各自许可证提供，Windows、Android 系统组件归各自厂商所有。</p>
+          <h3>八、免责声明</h3>
+          <p>本软件按「现状」提供，作者不对兼容性、可用性、音质、延迟或无中断运行作出明示或默示保证。因网络环境、系统权限、第三方软件、设备故障、误操作或违反本须知使用而导致的音频中断、设备异常、数据丢失或其他损失，由使用者自行承担；请在重要场景前自行测试并做好备份。作者不对你使用本软件传送、播放或录制内容的合法性负责，请自行确保拥有相应权利和授权。</p>
+          <h3>九、反馈与支持</h3>
+          <p>作者：haop2922（HWHHYN）　QQ：1012968310　邮箱：HAOP2922@GMAIL.COM　GitHub：https://github.com/haop2922-ai/AudioMixing。反馈问题时请提供软件版本号、Windows/Android 版本、设备与网络连接方式、具体现象；需要时可在软件内生成诊断包（发送前请自行检查是否包含敏感信息）。如软件提供「支持作者」入口，纯属自愿，不影响任何功能，不付费也可以完整使用。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card set-sec" id="settingsSupport" data-card="support" data-pane="ver" style="display:none">
+      <div class="body tight" style="padding:10px 12px">
+        <button type="button" class="ghost" id="supportToggleBtn" aria-expanded="false" onclick="toggleSupportAuthor()">支持作者 ▸</button>
+        <div id="supportBox" style="display:none;margin-top:10px">
+          <div class="hint" style="font-size:12px;opacity:.85">完全自愿，不影响任何功能，不付费也能完整使用。感谢你的支持。</div>
+          <div class="support-qrs">
+            <figure><img class="support-qr-img" src="/support/alipay.jpg" alt="支付宝收款码（每次 1 元）" loading="lazy"><figcaption>支付宝（每次 1 元）</figcaption></figure>
+            <figure><img class="support-qr-img" src="/support/wechat.jpg" alt="微信赞赏码（每次 1 元）" loading="lazy"><figcaption>微信赞赏码（每次 1 元）</figcaption></figure>
+          </div>
+          <div class="hint" style="font-size:12px;opacity:.75;margin-top:8px">每个收款码仅收 1 元，避免误付；仅电脑端展示，收款码为本地图片，不联网、不收集任何支付信息。</div>
+        </div>
+      </div>
+    </section>
     </div><!-- /.panes -->
   </div><!-- /.main -->
 </div><!-- /.app -->
 
 <div class="toast" id="toast"></div>
+
+<!-- ★ 2.59.15：首次启动精简版使用须知（不可绕过；同意后才可正常操作，不同意退出）。 -->
+<div class="notice-mask" id="firstRunNoticeMask" role="dialog" aria-modal="true" aria-labelledby="firstRunNoticeTitle">
+  <div class="notice-box">
+    <h2 id="firstRunNoticeTitle">使用须知</h2>
+    <p><b>本软件完全免费，任何收费渠道均属盗版。</b>如有人向你收费售卖本软件，请停止交易并向作者举报。</p>
+    <p>作者：haop2922（HWHHYN）<br>QQ：1012968310<br>邮箱：HAOP2922@GMAIL.COM<br>GitHub：https://github.com/haop2922-ai/AudioMixing</p>
+    <h3>所需必要权限</h3>
+    <p>电脑（Windows）：局域网通信（Windows 防火墙放行，首次运行系统询问时请点「允许」；软件内「放行防火墙」需要确认管理员权限）；日常使用不需要管理员权限。</p>
+    <p>手机（Android）：网络/本地网络/附近的设备（发现同一局域网内电脑和手机）；麦克风/录音（送音和采音）；屏幕/系统音频捕获授权（仅在外放档、蓝牙或采集本机声音时由系统弹窗请求）。</p>
+    <h3>其他权限（可选，拒绝不影响基础使用）</h3>
+    <ul>
+      <li>通知：建议开启，用于显示后台服务状态、配对和更新提示。</li>
+      <li>位置信息：仅用于读取当前 Wi-Fi 名称以支持自动化规则，不用于定位追踪。</li>
+      <li>电池优化白名单：可选，用于让后台服务更稳。</li>
+      <li>悬浮窗：可选，默认关闭，仅主动开启「悬浮窗监控」时使用。</li>
+      <li>安装未知应用：仅主动安装更新包时使用。</li>
+      <li>无线调试配对：可选，用于静音档采音/减少更新确认，不配对可走系统投屏授权。</li>
+      <li>开机自启动、桌面快捷方式：可选，由你主动开启。</li>
+    </ul>
+    <h3>配置文件位置</h3>
+    <p>电脑：C:\Users\&lt;用户名&gt;\AppData\Roaming\AudioMixing\config.json（独立于安装目录，升级/卸载重装默认保留；卸载时可选择是否删除）。</p>
+    <p>手机：仅保存在应用私有目录（SharedPreferences/私有存储），其他应用不可读取，系统自动备份已关闭；卸载 App 时随应用数据一起删除。</p>
+    <p style="font-size:12px;opacity:.8">完整《使用须知》可在「设置」页查看。点击「我已阅读并同意」后继续使用；不同意将退出软件。</p>
+    <div class="notice-actions">
+      <button type="button" class="ghost" id="firstRunDeclineBtn" onclick="declineFirstRunNotice()">不同意退出</button>
+      <button type="button" class="primary" id="firstRunAgreeBtn" onclick="agreeFirstRunNotice()">我已阅读并同意</button>
+    </div>
+    <div id="firstRunNoticeState" class="hint" style="font-size:12px;opacity:.8;margin-top:8px"></div>
+  </div>
+</div>
+
+<!-- ★ 2.59.15：使用满 48H 且用户手动把界面切到前台时只弹一次；只有「知道了」。 -->
+<div class="notice-mask" id="supportPopupMask" role="dialog" aria-modal="true">
+  <div class="notice-box" style="width:min(460px,94vw)">
+    <h2>支持作者</h2>
+    <p>你已经用了48小时了，设置最底下有一个支持作者。求求你了。就弹一次，下次不弹了。</p>
+    <div class="notice-actions">
+      <button type="button" class="primary" onclick="closeSupportPopup()">知道了</button>
+    </div>
+  </div>
+</div>
 
 <!-- 「🚀 快速上手」：四步自检，每步给结论 + 一键修。
      用户的五个真实失败全是"没人告诉你怎么配"，所以这张卡的任务只有一个：
@@ -4604,11 +4954,13 @@ function renderStatus(){
 /* ---------------- 版本可见性 ----------------
    用户上次拿一个 7 小时前的旧 exe 测了一整天，而面板上没有任何地方写着版本。
    所以：顶栏常显"v1.9"，旁边/桌面发现更新的 exe 时直接弹黄条让他去双击新的那个。 */
-/* ★ 2026-12-19：收到高版本电脑自动传过来的更新包后，只在版本号区域提示，
-   用户点「确认安装并重启」才会调用 /api/update/install（服务端也会校验本机客户端）。 */
+/* ★ 2.59.17：收到高版本电脑传来的完整安装包后，只在版本号区域提示；
+   用户点「打开更新安装包」才会调用 /api/update/install（服务端校验本机客户端并只在资源管理器定位）。 */
 let updateBusy = false;
 let updateInstallMsg = '';
 let updateNotifiedVersion = '';
+/* ★ 2.59.19：安装器写入的首次安装/更新安装标记只提示一次。 */
+let installStateNotified = false;
 function updateDismissed(ver){
   try{ return localStorage.getItem('am-update-dismiss-' + String(ver || '')) === '1'; }catch(e){ return false; }
 }
@@ -4625,7 +4977,7 @@ async function installUpdate(){
   const upd = b.update || {};
   if(!upd.version) return;
   updateBusy = true;
-  updateInstallMsg = '正在校验安装包并启动更新助手…';
+  updateInstallMsg = '正在校验安装包并定位文件…';
   renderVersion();
   try{
     const resp = await fetch('/api/update/install', {
@@ -4633,36 +4985,19 @@ async function installUpdate(){
     });
     const data = await resp.json().catch(() => ({}));
     if(resp.ok && data && data.ok){
-      updateInstallMsg = data.message || ('更新助手已启动：本程序将退出并自动重启为 v' + (data.version || upd.version));
+      updateBusy = false;
+      updateInstallMsg = data.message || ('已打开安装包所在文件夹并选中 ' + (upd.filename || '安装包') + '，请双击运行完成更新；个人配置会保留。');
       renderVersion();
       toast(updateInstallMsg, 'ok');
-      // 等新版本进程真的起来再刷新页面（对比版本号，避免旧进程还没退就刷新回去）
-      const oldVer = String(upd.local_version || b.version || upd.version || '');
-      let tries = 0;
-      const timer = setInterval(async () => {
-        tries++;
-        try{
-          const r = await fetch('/api/status', {cache: 'no-store'});
-          const d = await r.json();
-          const v = String((d && d.build && d.build.version) || '');
-          if(v && v !== oldVer){ clearInterval(timer); location.reload(); return; }
-        }catch(e){}
-        if(tries >= 45){
-          clearInterval(timer);
-          updateBusy = false;
-          updateInstallMsg = '更新助手已启动；页面没有自动切换，请稍后手动刷新。';
-          renderVersion();
-        }
-      }, 1000);
     }else{
-      updateInstallMsg = '安装失败：' + ((data && data.error) || ('HTTP ' + resp.status));
       updateBusy = false;
+      updateInstallMsg = '打开安装包失败：' + ((data && data.error) || ('HTTP ' + resp.status));
       renderVersion();
       toast(updateInstallMsg, 'err');
     }
   }catch(e){
-    updateInstallMsg = '安装失败：' + (e.message || e);
     updateBusy = false;
+    updateInstallMsg = '打开安装包失败：' + (e.message || e);
     renderVersion();
     toast(updateInstallMsg, 'err');
   }
@@ -4670,11 +5005,15 @@ async function installUpdate(){
 function renderVersion(){
   const b = (state.status && state.status.build) || null;
   const upd = (b && b.update) || {};
+  if(b && b.install && b.install.mode && !installStateNotified){
+    installStateNotified = true;
+    const installMsg = String(b.install.message || '');
+    if(installMsg) setTimeout(function(){ toast(installMsg, 'ok'); }, 600);
+  }
   const ready = !!(upd && upd.version && upd.filename && (upd.state === 'ready' || upd.available));
-  const installing = upd && upd.state === 'installing';
   const downloading = upd && upd.state === 'downloading' && upd.version;
   const updateTag = ready
-    ? `\n已收到局域网更新包 v${upd.version}（来自「${upd.source_name || '局域网设备'}」），请到「设置 → 版本与运行」确认安装。`
+    ? `\n已收到局域网更新安装包 v${upd.version}（来自「${upd.source_name || '局域网设备'}」），请到「设置 → 版本与运行」打开安装包。`
     : '';
   const tag = $('versionTag');
   if(tag && b){
@@ -4696,36 +5035,36 @@ function renderVersion(){
   const sizeMb = (Number(upd.size || 0) / 1048576).toFixed(1);
   const sourceName = String(upd.source_name || '局域网里的高版本设备');
   const versionText = String(upd.version || '');
-  const canInstall = ready && !updateBusy && !installing;
+  const canInstall = ready && !updateBusy;
   let actionHtml = '';
-  if(ready || installing){
-    if(updateBusy || installing){
-      actionHtml = `<div class="act"><b>⏳ 正在安装更新 v${esc(versionText)}…</b>
-        <span class="mini update-install-msg">${esc(updateInstallMsg || '本程序即将退出并自动重启为新版本，请稍候…')}</span></div>`;
+  if(ready){
+    if(updateBusy){
+      actionHtml = `<div class="act"><b>⏳ 正在定位更新安装包 v${esc(versionText)}…</b>
+        <span class="mini update-install-msg">${esc(updateInstallMsg || '正在校验安装包并打开所在文件夹，请稍候…')}</span></div>`;
     }else{
       actionHtml = `<div class="act">
-        <button type="button" class="primary update-install-btn" onclick="installUpdate()"${canInstall ? '' : ' disabled'}>确认安装并重启</button>
+        <button type="button" class="primary update-install-btn" onclick="installUpdate()"${canInstall ? '' : ' disabled'}>打开更新安装包</button>
         <button type="button" class="tiny" onclick="dismissUpdate()">稍后</button>
-        <span class="mini update-install-msg">${esc(updateInstallMsg || '确认后会自动替换当前程序并重启，配置和路由都会保留')}</span>
+        <span class="mini update-install-msg">${esc(updateInstallMsg || '点击后会打开资源管理器并选中安装包；请双击运行完成更新，个人配置会保留')}</span>
       </div>`;
     }
   }
-  const readyBox = `<div class="warnbox amber">⬆ 收到来自 <b>${esc(sourceName)}</b> 的更新包
+  const readyBox = `<div class="warnbox amber">⬆ 已收到来自 <b>${esc(sourceName)}</b> 的更新安装包
     <b>${esc(upd.filename || '')}</b>（v${esc(versionText)}，${esc(sizeMb)} MB，SHA256 已校验）
     · 当前运行 <b>v${esc(b ? b.version : '')}</b>
-    <span class="mini">（请确认来源是你信任的设备；不会自动安装，需要你点下面按钮）</span>
+    <span class="mini">（完整安装包已保存到本机「版本管理」；不会自动安装，点击后由你自己双击运行。SHA256 只验证文件完整性，不验证发送设备身份，请只使用可信局域网设备）</span>
     ${actionHtml}</div>`;
-  const dlBox = `<div class="note">正在从「${esc(sourceName)}」自动接收更新包 v${esc(versionText)}${upd.progress ? ('（' + esc(upd.progress) + '%）') : '…'}</div>`;
-  const errBox = (!ready && !installing && upd.state === 'error' && upd.error)
+  const dlBox = `<div class="note">正在从「${esc(sourceName)}」下载更新安装包 v${esc(versionText)}${upd.progress ? ('（' + esc(upd.progress) + '%）') : '…'}</div>`;
+  const errBox = (!ready && upd.state === 'error' && upd.error)
     ? `<div class="note" style="color:var(--warn)">更新接收提示：${esc(upd.error)}</div>` : '';
 
   // 版本号这一页的提示区
   const upBox = $('versionUpdateBox');
   if(upBox){
-    const upHtml = (ready || installing) ? readyBox : (downloading ? dlBox : errBox);
+    const upHtml = ready ? readyBox : (downloading ? dlBox : errBox);
     setHtml(upBox, upHtml, true);
   }
-  // 顶部黄条：有「收到更新包」优先显示它；否则保留原来的「旁边有更新的 exe」提示
+  // 顶部黄条：有「收到更新安装包」优先显示它；否则保留原来的「旁边有更新的 exe」提示
   const box = $('versionWarn');
   if(!box) return;
   const newer = b && b.newer;
@@ -4733,12 +5072,8 @@ function renderVersion(){
     setHtml(box, readyBox, true);
     if(updateNotifiedVersion !== versionText){
       updateNotifiedVersion = versionText;
-      toast('已收到来自「' + sourceName + '」的更新包 v' + versionText + '，请在版本号处确认安装', 'ok');
+      toast('已收到来自「' + sourceName + '」的更新安装包 v' + versionText + '，请在设置 → 版本与运行打开安装包', 'ok');
     }
-    return;
-  }
-  if(installing){
-    setHtml(box, readyBox, true);
     return;
   }
   if(!newer){ setHtml(box, '', true); return; }
@@ -5215,6 +5550,8 @@ async function loadNetMics(){
       ? ''
       : '<span class="meta">' + mics.map(x =>
           `<b>${esc(x.name)}</b> ${x.live ? '<span style="color:var(--ok)">●</span>' : '○'}`
+          + ` <span class="mini">来源 ${esc(x.source_ip || '未知')}</span>`
+          + ` <button class="tiny" type="button" onclick="revokeMic(${jsArg(x.name)})">断开</button>`
         ).join('　') + '</span>';
     // The two ways this silently fails: the phone is sending but was never picked as a
     // source (so nothing plays it), or the pass-through was refused because the source
@@ -5252,6 +5589,13 @@ async function loadNetMics(){
 /* ★ 2026-10-16 用户（图4）：`addAllMics()`（那个大按钮）整块删掉了 —— 见上面 HTML 那段
    注释。`addMicToSources()` 保留：频道那页的实时行里仍然有一个「加入并开直通」按钮，
    它走这条路。 */
+async function revokeMic(name){
+  try{
+    await api('/api/mic/revoke', {name: String(name || '')});
+    toast('已断开手机麦克风「' + String(name || '') + '」并撤销推流令牌', 'ok');
+    loadNetMics();
+  }catch(e){ toast('断开失败：' + (e.message || e), 'err'); }
+}
 async function addMicToSources(jsonNames){
   const names = JSON.parse(jsonNames);
   try{
@@ -7192,13 +7536,107 @@ async function toggleLaunchAtLogin(){  const on = !!(autostartState && autostart
   try{
     await api('/api/settings', { launch_at_login: !on });
     const c = await api('/api/config');
+    const cfg = (c || {}).config || {};
     const asc = (c || {}).autostart || {};
     renderAutostartHint(asc);
     renderTopLaunch(asc);
-    if($('setLaunchAtLogin')) $('setLaunchAtLogin').checked = !!((c || {}).config || {}).launch_at_login;
-    toast(!on ? '已开启开机自启动' : '已关闭开机自启动', 'ok');
+    if($('setLaunchAtLogin')) $('setLaunchAtLogin').checked = !!cfg.launch_at_login;
+    const wantOn = !on;
+    // ★ 2.59.7（用户图1）：按真实结果提示，不能只看“点了开”就报成功；按钮文字由 renderTopLaunch 按真实状态刷新。
+    if(!!asc.enabled === wantOn) toast(wantOn ? '已开启开机自启动' : '已关闭开机自启动', 'ok');
+    else toast('开机自启动没有生效：' + (asc.problem || '请检查系统权限后重试'), 'err');
   }catch(e){ toast('切换开机自启动失败：' + e.message, 'err'); }
   finally{ if(btn) btn.disabled = false; }
+}
+
+async function saveMiniOverlay(){
+  try{
+    let on = $('setMiniOverlay') ? !!$('setMiniOverlay').checked : false;
+    const interactive = on && $('setMiniOverlayInteractive') ? !!$('setMiniOverlayInteractive').checked : false;
+    if(!on && $('setMiniOverlayInteractive')) $('setMiniOverlayInteractive').checked = false;
+    const opEl = $('setMiniOverlayOpacity');
+    const op = opEl ? Math.max(30, Math.min(100, parseInt(opEl.value, 10) || 80)) : 80;
+    if($('setMiniOverlayOpacityVal')) $('setMiniOverlayOpacityVal').textContent = op + '%';
+    await api('/api/settings', {
+      mini_overlay: on, mini_overlay_opacity: op, mini_overlay_interactive: interactive,
+    });
+    toast(!on ? '迷你悬浮窗已关闭'
+      : (interactive ? '位置调整模式：悬浮窗可鼠标拖动，拖好后再取消勾选恢复点击穿透'
+                     : ('迷你悬浮窗已开启（不透明度 ' + op + '%）')), 'ok');
+  }catch(e){ toast('悬浮窗设置失败：' + e.message, 'err'); }
+}
+
+/* ---------------- uninstall ---------------- */
+let uninstallInfo = null;
+let uninstallBusy = false;
+async function loadUninstallInfo(){
+  const hint = $('uninstallHint'), btn = $('uninstallAskBtn'), delWrap = $('uninstallDeleteWrap');
+  if(!hint || !btn) return;
+  try{
+    const r = await api('/api/uninstall');
+    uninstallInfo = r || {};
+    if(r && r.available){
+      const kb = Math.max(1, Math.round((Number(r.config_bytes) || 0) / 1024));
+      hint.textContent = '当前是安装版，可在下方卸载。个人配置独立保存在：'
+        + (r.config_dir || '%APPDATA%\\AudioMixing')
+        + '（约 ' + kb + ' KB，很小；默认保留，升级/重装不丢失）。';
+      btn.disabled = false;
+      btn.style.display = '';
+      if(delWrap) delWrap.style.display = 'flex';
+    }else{
+      hint.textContent = '当前不是安装版，不能在设置里卸载'
+        + ((r && r.error) ? ('：' + r.error) : '');
+      btn.disabled = true;
+      btn.style.display = 'none';
+      if(delWrap) delWrap.style.display = 'none';
+      const box = $('uninstallConfirmBox'); if(box) box.style.display = 'none';
+    }
+  }catch(e){
+    hint.textContent = '读取卸载信息失败：' + (e.message || e);
+    btn.disabled = true;
+  }
+}
+function askUninstall(){
+  if(!uninstallInfo || !uninstallInfo.available){
+    toast('当前不是安装版，不能在这里卸载', 'err');
+    return;
+  }
+  const del = !!($('uninstallDeleteConfig') && $('uninstallDeleteConfig').checked);
+  const box = $('uninstallConfirmBox');
+  if(!box) return;
+  const txt = $('uninstallConfirmText');
+  if(txt){
+    txt.innerHTML = '即将卸载 乐桥AUDIO MIXING：完成后服务停止、窗口关闭，并删除程序文件与快捷方式。'
+      + (del ? '<br><b style="color:var(--err)">已勾选：同时删除个人配置（删除后不可恢复）。</b>'
+             : '<br>个人配置将<b>保留</b>，以后重装或升级不会丢失。')
+      + '<br>确定继续？';
+  }
+  box.style.display = 'block';
+  const btn = $('uninstallAskBtn'); if(btn) btn.style.display = 'none';
+}
+function cancelUninstall(){
+  const box = $('uninstallConfirmBox'); if(box) box.style.display = 'none';
+  const btn = $('uninstallAskBtn'); if(btn) btn.style.display = '';
+}
+async function doUninstall(){
+  if(uninstallBusy) return;
+  const del = !!($('uninstallDeleteConfig') && $('uninstallDeleteConfig').checked);
+  const btn = $('uninstallConfirmBtn'), stateEl = $('uninstallState');
+  uninstallBusy = true;
+  if(btn){ btn.disabled = true; btn.textContent = '正在卸载…'; }
+  if(stateEl) stateEl.textContent = '正在关闭服务并启动中文卸载程序…';
+  try{
+    const r = await api('/api/uninstall', {delete_config: del});
+    if(!r || !r.ok) throw new Error((r && r.error) || '卸载失败');
+    if(btn) btn.textContent = '正在卸载…';
+    if(stateEl) stateEl.textContent = '服务即将退出，请按弹出的中文卸载窗口完成。';
+    toast('已启动卸载程序：服务即将退出', 'ok');
+  }catch(e){
+    uninstallBusy = false;
+    if(btn){ btn.disabled = false; btn.textContent = '确认卸载'; }
+    if(stateEl) stateEl.textContent = '';
+    toast('卸载失败：' + (e.message || e), 'err');
+  }
 }
 
 async function saveSettings(){
@@ -7212,6 +7650,11 @@ async function saveSettings(){
       autostart_method: $('setAutostartMethod') ? $('setAutostartMethod').value : 'registry',
       usb_auto: $('setUsbAuto') ? $('setUsbAuto').checked : false,
       usb_tether: $('setUsbTether') ? $('setUsbTether').checked : false,
+      mini_overlay: $('setMiniOverlay') ? !!$('setMiniOverlay').checked : false,
+      mini_overlay_interactive: ($('setMiniOverlay') && $('setMiniOverlay').checked
+        && $('setMiniOverlayInteractive') && $('setMiniOverlayInteractive').checked) ? true : false,
+      mini_overlay_opacity: $('setMiniOverlayOpacity')
+        ? Math.max(30, Math.min(100, parseInt($('setMiniOverlayOpacity').value, 10) || 80)) : 80,
     });
     toast('已保存：' + (r.changed||[]).join('、'), 'ok');
     // 保存后立刻回读注册表，让下面那行提示反映"这次真的写进去了没有"。
@@ -7355,6 +7798,13 @@ async function refreshAll(){
         if($('setAutostartMethod')) $('setAutostartMethod').value = cfg.autostart_method || 'registry';
         if($('setUsbAuto')) $('setUsbAuto').checked = !!cfg.usb_auto;
         if($('setUsbTether')) $('setUsbTether').checked = !!cfg.usb_tether;
+        if($('setMiniOverlay')) $('setMiniOverlay').checked = !!cfg.mini_overlay;
+        if($('setMiniOverlayInteractive')) $('setMiniOverlayInteractive').checked = !!cfg.mini_overlay_interactive;
+        if($('setMiniOverlayOpacity')){
+          const mo = Math.max(30, Math.min(100, parseInt(cfg.mini_overlay_opacity, 10) || 80));
+          $('setMiniOverlayOpacity').value = String(mo);
+          if($('setMiniOverlayOpacityVal')) $('setMiniOverlayOpacityVal').textContent = mo + '%';
+        }
         if($('setUsbAutoHint')){
           const ua = (state.status && state.status.usb_auto) || {};
           const tetherOn = !!cfg.usb_tether;
@@ -8898,6 +9348,9 @@ const TABS = ['status', 'devices', 'cast', 'multi', 'zone'];   // 左栏页面�
 const PAGES = TABS.concat(['qr', 'auto', 'ver', 'monitor', 'diagnose', 'report']);   // 加上工具页/报官页
 let activePane = 'status';      // 当前页面（维度一）
 let lastTab = 'status';         // 上一次所在的页面标签（从设置页切密度时回到这里）
+let activeSetTarget = '';       // ★ 2.59.5：左栏设置分区小标题当前高亮的目标（data-target）；空=高亮「设置」大标题
+let activeDiagTarget = '';      // ★ 2.59.6：左栏诊断分区小节点当前高亮的目标（data-diag-target）；空=高亮「诊断」大标题
+var pendingDiagJump = '';       // ★ 2.59.6：诊断 iframe 还没加载完时先记住要跳的分区
 
 function densityName(){
   const root = uiRoot();
@@ -8946,14 +9399,44 @@ function embedSrc(path){
     return path + '?' + q.toString();
   }catch(e){ return path + '?embed=1'; }
 }
-function monitorEmbedSrc(){ return embedSrc('/monitor'); }
-function diagnoseEmbedSrc(){ return embedSrc('/diagnose'); }
+/* ★ 2.59.23：监控显示方式「文字 / 图像」二选一，记住上次选择；默认图像。 */
+var monitorView = 'graph';
+try { monitorView = (localStorage.getItem('am.monitor.view') === 'text') ? 'text' : 'graph'; } catch (e) {}
+function monitorEmbedSrc(){
+  var u = embedSrc('/monitor');
+  return u + '&view=' + encodeURIComponent(monitorView);
+}
+function paintMonitorView(){
+  var t = document.getElementById('monViewText');
+  var g = document.getElementById('monViewGraph');
+  if(t){ t.classList.toggle('on', monitorView === 'text'); t.setAttribute('aria-pressed', monitorView === 'text' ? 'true' : 'false'); }
+  if(g){ g.classList.toggle('on', monitorView === 'graph'); g.setAttribute('aria-pressed', monitorView === 'graph' ? 'true' : 'false'); }
+}
+function monitorSyncView(){
+  var f = monitorFrameEl();
+  try{
+    if(f && f.contentWindow) f.contentWindow.postMessage({type: 'am-monitor-view', view: monitorView}, '*');
+  }catch(e){}
+}
+function setMonitorView(v){
+  monitorView = (v === 'text') ? 'text' : 'graph';
+  try { localStorage.setItem('am.monitor.view', monitorView); } catch (e) {}
+  paintMonitorView();
+  monitorSyncView();
+}
+function diagnoseEmbedSrc(railnav){
+  // ★ 2.59.6：主控制台里（railnav=1）诊断页内不再显示「诊断」折叠，小区由左栏两列节点承担；
+  //   监控页原地加载诊断时不带这个参数，仍保留页内折叠。
+  var u = embedSrc('/diagnose');
+  if(railnav) u += (u.indexOf('?') >= 0 ? '&' : '?') + 'railnav=1';
+  return u;
+}
 function ensureMonitorFrame(){
   const f = document.getElementById('monitorFrame');
   if(!f) return;
   if(!f.getAttribute('data-load-hooked')){
     f.setAttribute('data-load-hooked', '1');
-    f.addEventListener('load', monitorSyncLocal);
+    f.addEventListener('load', function(){ monitorSyncLocal(); monitorSyncView(); });
   }
   const sig = window.AMKIT ? [
     AMKIT.mode(), AMKIT.lang(), AMKIT.accent(),
@@ -8964,11 +9447,16 @@ function ensureMonitorFrame(){
     monitorThemeSig = sig;
     f.setAttribute('src', monitorEmbedSrc());
   }
-  setTimeout(monitorSyncLocal, 250);
+  setTimeout(function(){ monitorSyncLocal(); monitorSyncView(); }, 250);
 }
 function ensureDiagnoseFrame(){
   const f = document.getElementById('diagnoseFrame');
   if(!f) return;
+  if(!f.getAttribute('data-load-hooked')){
+    f.setAttribute('data-load-hooked', '1');
+    // 每次 iframe 加载/重新生成后，按真实分区重建左栏两列小节点（syncDiagRail 在后面定义，函数声明会提升）
+    f.addEventListener('load', function(){ try{ syncDiagRail(); }catch(e){} });
+  }
   const sig = window.AMKIT ? [
     AMKIT.mode(), AMKIT.lang(), AMKIT.accent(),
     JSON.stringify(AMKIT.colors ? AMKIT.colors() : null)
@@ -8976,11 +9464,12 @@ function ensureDiagnoseFrame(){
   const now = f.getAttribute('src');
   if(!now || now === 'about:blank' || (sig && sig !== diagnoseThemeSig)){
     diagnoseThemeSig = sig;
-    f.setAttribute('src', diagnoseEmbedSrc());
+    f.setAttribute('src', diagnoseEmbedSrc(true));
   }
 }
 /* ---- 监控时左栏的那几颗控制键（老监控页的功能，搬进控制台左栏） ---- */
 function monitorFrameEl(){ return document.getElementById('monitorFrame'); }
+paintMonitorView();
 function monitorSyncLocal(){
   const b = document.getElementById('monLocalOnly');
   const f = monitorFrameEl();
@@ -9005,9 +9494,73 @@ function toggleMonitor(){
   else setRail('monitor');
 }
 function monitorBack(){ setTab(lastTab || 'status'); }
+let monitorDiagBusy = false;
+function monitorShowDiagnose(btn){
+  if(monitorDiagBusy) return;
+  monitorDiagBusy = true;
+  const f = monitorFrameEl();
+  try{
+    if(f) f.setAttribute('src', diagnoseEmbedSrc());
+  }catch(e){}
+  if(btn){
+    btn.disabled = true;
+    setTimeout(function(){
+      try{ btn.disabled = false; }catch(e){}
+      monitorDiagBusy = false;
+    }, 10000);
+  }else{
+    setTimeout(function(){ monitorDiagBusy = false; }, 10000);
+  }
+}
 function reloadMonitor(){
   const f = monitorFrameEl();
   if(f) f.setAttribute('src', monitorEmbedSrc());
+}
+/* ★ 2.59.2（用户图2）：左栏「工具」「设置」分组可折叠，默认展开；进入分组内页面时自动展开。
+   ★ 2.59.8（用户图1）：诊断/设置大标题旁恢复 ▼ 展开按键；折叠状态记住，进入对应页面/点大标题时自动展开。 */
+function toggleRailGroup(id){
+  const g = document.getElementById(id);
+  if(!g) return;
+  const open = !g.classList.contains('open');
+  g.classList.toggle('open', open);
+  const h = g.querySelector ? g.querySelector('.rail-group-head') : null;
+  const ar = g.querySelector ? g.querySelector('.rail-head-ar') : null;
+  if(h) h.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if(ar) ar.setAttribute('aria-expanded', open ? 'true' : 'false');
+  try { localStorage.setItem('wl-group-' + id, open ? '1' : '0'); } catch (e) {}
+}
+function initRailGroups(){
+  ['railGroupTools', 'railDiagSub', 'railGroupSettings'].forEach(function(id){
+    const g = document.getElementById(id);
+    if(!g) return;
+    let open = true;
+    try {
+      const v = localStorage.getItem('wl-group-' + id);
+      if(v === '0') open = false;
+      else if(v === '1') open = true;
+    } catch (e) {}
+    g.classList.toggle('open', open);
+    const h = g.querySelector ? g.querySelector('.rail-group-head') : null;
+    const ar = g.querySelector ? g.querySelector('.rail-head-ar') : null;
+    if(h) h.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if(ar) ar.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+}
+function expandRailGroupForPane(pane){
+  let ids = [];
+  if(pane === 'diagnose') ids = ['railGroupTools', 'railDiagSub'];
+  else if(pane === 'ver' || pane === 'qr' || pane === 'report') ids = ['railGroupSettings'];
+  ids.forEach(function(id){
+    const g = document.getElementById(id);
+    if(g && !g.classList.contains('open')){
+      g.classList.add('open');
+      const h = g.querySelector ? g.querySelector('.rail-group-head') : null;
+      const ar = g.querySelector ? g.querySelector('.rail-head-ar') : null;
+      if(h) h.setAttribute('aria-expanded', 'true');
+      if(ar) ar.setAttribute('aria-expanded', 'true');
+      try { localStorage.setItem('wl-group-' + id, '1'); } catch (e) {}
+    }
+  });
 }
 /* 纯展示函数：把 body[data-pane] 和两个维度的高亮一起刷一遍。
    用属性选择器（见 CSS）而不是逐个 style.display —— 那样漏一个就会"点了没反应"。 */
@@ -9016,8 +9569,39 @@ function applyPane(){
     // 设置页也算"有密度"的页面：简洁/详细在设置里必须有一颗亮着（用户反馈过没有激活颜色）。
     const densityVisible = !(activePane === 'qr' || activePane === 'monitor' || activePane === 'diagnose' || activePane === 'report');
     document.body.setAttribute('data-pane', activePane);
+    expandRailGroupForPane(activePane);
     const tabs = document.querySelectorAll ? document.querySelectorAll('.rail-tabs .tab') : [];
     Array.prototype.forEach.call(tabs, b => b.classList.toggle('on', b.dataset.tab === activePane));
+    // ★ 2.59.7（用户问题2/3）：设置小节点单击=跳转+高亮当前分区；点大标题「设置」或未选具体分区时高亮大标题；不再隐藏/变淡。
+    {
+      const setHead = document.getElementById('railSettingsTitle');
+      const setHeadWrap = document.getElementById('railSettingsHead');
+      const setBtns = document.querySelectorAll ? document.querySelectorAll('.rail-set-btn') : [];
+      let hit = null;
+      Array.prototype.forEach.call(setBtns, b => {
+        b.classList.remove('on');
+        if(activePane === 'ver' && activeSetTarget && b.getAttribute('data-target') === activeSetTarget && b.offsetParent !== null) hit = b;
+      });
+      if(hit) hit.classList.add('on');
+      const setTitleOn = activePane === 'ver' && !hit;
+      if(setHead) setHead.classList.toggle('on', setTitleOn);
+      if(setHeadWrap) setHeadWrap.classList.toggle('on', setTitleOn);
+    }
+    // ★ 2.59.7（用户问题2/3）：诊断小节点单击=跳转+高亮当前分区；点大标题「诊断」或未选具体分区时高亮大标题；不再隐藏/变淡。
+    {
+      const diagHead = document.getElementById('railDiagTitle');
+      const diagHeadWrap = document.getElementById('railDiagHead');
+      const dbtns = document.querySelectorAll ? document.querySelectorAll('.rail-diag-btn') : [];
+      let hit = null;
+      Array.prototype.forEach.call(dbtns, b => {
+        b.classList.remove('on');
+        if(activePane === 'diagnose' && activeDiagTarget && b.getAttribute('data-diag-target') === activeDiagTarget && b.offsetParent !== null) hit = b;
+      });
+      if(hit) hit.classList.add('on');
+      const diagTitleOn = activePane === 'diagnose' && !hit;
+      if(diagHead) diagHead.classList.toggle('on', diagTitleOn);
+      if(diagHeadWrap) diagHeadWrap.classList.toggle('on', diagTitleOn);
+    }
     const mon = document.getElementById('railMonitor');
     if(mon){
       const inMon = activePane === 'monitor';
@@ -9035,6 +9619,7 @@ function applyPane(){
   }catch(e){}
 }
 function initPane(){
+  initRailGroups();
   let saved = '';
   try { saved = localStorage.getItem('wl-pane') || ''; } catch (e) {}
   // 直链：?pane=multi 直接进声音总控页（截图核对/发给别人定位问题都用得上）。
@@ -9251,7 +9836,18 @@ function renderZone(d){
   }
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
     '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  const q = s => String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  // ★ 2.59.24（审查第 1 条）：设备提供的 id/name 会拼进内联 onclick/ondragstart 的
+  //   双引号属性里，必须同时做 JS 字符串转义和 HTML 属性转义；只转单引号会被双引号/标签逃逸。
+  const q = s => {
+    const js = String(s == null ? '' : s)
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'")
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+    return esc(js);
+  };
   const volRow = (target, val) => {
     const pct = Math.round(Math.max(0, Math.min(2, Number(val == null ? 1 : val))) * 100);
     return '<div class="zvol"><span>音量</span><input type="range" min="0" max="200" step="5" value="' + pct +
@@ -9499,11 +10095,28 @@ async function loadZone(){
 
 /* 「放行防火墙」：改名/换目录之后规则就不覆盖当前这份 exe 了（入站会被 Windows 拦掉），
    所以这一颗按钮要在面板上随手可点 —— 点完会弹一次管理员确认窗口。 */
+let firewallBusy = false;
 async function runFirewall(){
+  if(firewallBusy) return;
+  firewallBusy = true;
   try{
     const r = await api('/api/firewall', {});
     toast((r && r.note) || '已请求以管理员身份放行', 'ok');
+    let lastRunning = '';
+    for(let i = 0; i < 120; i++){
+      await new Promise(function(res){ setTimeout(res, 750); });
+      let st = null;
+      try{ st = await api('/api/firewall/result'); }catch(e){}
+      if(st && st.state === 'ok'){ toast('防火墙放行完成', 'ok'); return; }
+      if(st && st.state === 'fail'){ toast('放行失败：' + (st.detail || '未知'), 'err'); return; }
+      if(st && st.state === 'running' && st.detail && st.detail !== lastRunning){
+        lastRunning = st.detail;
+        toast(st.detail, 'ok');
+      }
+    }
+    toast('等待管理员放行超时：若窗口已关闭请重新点一次或查看诊断', 'err');
   }catch(e){ toast('调用失败：' + e.message, 'err'); }
+  finally{ firewallBusy = false; }
 }
 
 /* ★ 2026-10-26 用户：其他终端（蓝牙/WiFi）连上后没声音，去 Windows 声音里切换几下输出
@@ -9597,12 +10210,257 @@ setInterval(async function(){
 }, 1500);
 
 initUiMode();
+/* ★ 2.59.7（用户问题2/3）：左栏「设置」大标题点击打开设置页顶；小节点单击（双击同样）立即跳转到分区并高亮，
+   不再双击隐藏/变淡；高级设置 5 块直接展开，不再需要展开折叠或 is-hidden。 */
+function setTocTarget(btn){ return document.getElementById(btn.getAttribute('data-target')); }
+function openSettingsTitle(){
+  activeSetTarget = '';
+  if(activePane !== 'ver') setRail('ver'); else applyPane();
+  try{ window.scrollTo({top:0, behavior:'instant'}); }catch(e){ try{ window.scrollTo(0,0); }catch(e2){} }
+}
+function setTocJump(btn){
+  const sec = setTocTarget(btn);
+  if(!sec) return;
+  activeSetTarget = btn.getAttribute('data-target') || '';
+  if(activePane !== 'ver') setRail('ver'); else applyPane();
+  try { sec.scrollIntoView({behavior: 'smooth', block: 'start'}); } catch(e) { try { sec.scrollIntoView(); } catch(e2) {} }
+  sec.classList.remove('flash');
+  void sec.offsetWidth;
+  sec.classList.add('flash');
+  setTimeout(function(){ sec.classList.remove('flash'); }, 1400);
+}
+Array.prototype.forEach.call(document.querySelectorAll('.rail-set-btn'), function(btn){
+  btn.addEventListener('click', function(){ setTocJump(btn); });
+});
+/* ★ 2.59.7（用户问题3/4/5）：左栏「诊断」大标题点击打开诊断页顶；下面只保留 DIAG_RAIL_KEEP 里的 12 个关键分区（两列），
+   单击（双击同样）即切到诊断页并跳转+高亮；不再双击隐藏/变淡。诊断是独立 iframe，加载后从真实分区重建节点与异常标黄。 */
+var DIAG_RAIL_KEEP = ['sec-0','sec-1','sec-2','sec-3','sec-5','sec-6','sec-8','sec-9','sec-10','sec-12','sec-13','sec-16'];
+function diagFrameEl(){ return document.getElementById('diagnoseFrame'); }
+function diagFrameDoc(){ try{ var f = diagFrameEl(); return (f && f.contentDocument) || null; }catch(e){ return null; } }
+function diagShort(t){
+  var s = String(t || '').split('（')[0].split('(')[0].trim();
+  if(s.length > 14) s = s.slice(0, 14) + '…';
+  return s;
+}
+function diagEscHtml(s){
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function syncDiagRail(){
+  var doc = diagFrameDoc();
+  if(!doc) return;
+  var secs = doc.querySelectorAll('.grid .sec');
+  if(!secs.length) return;
+  var grid = document.getElementById('railDiagGrid');
+  if(!grid) return;
+  var html = '';
+  Array.prototype.forEach.call(secs, function(sec){
+    var id = sec.id || '';
+    if(!id || DIAG_RAIL_KEEP.indexOf(id) < 0) return;
+    var t = sec.querySelector ? sec.querySelector('.sec-h .sec-t') : null;
+    var label = diagShort(t ? t.textContent : '') || id;
+    var warn = !!(sec.classList && sec.classList.contains('tone-warn'));
+    var tip = (warn ? '此分区有异常 · ' : '') + '单击切到诊断页并跳转到本分区';
+    html += '<button class="tab rail-diag-btn' + (warn ? ' abn' : '') +
+            '" type="button" data-diag-target="' + diagEscHtml(id) +
+            '" title="' + diagEscHtml(label + '：' + tip) + '">' + diagEscHtml(label) + '</button>';
+  });
+  if(!html) return;
+  grid.innerHTML = html;
+  try{ applyPane(); }catch(e){}
+  if(pendingDiagJump){
+    // ★ 加载事件当帧布局可能还没完成，scrollIntoView 会被忽略；等一拍再跳
+    setTimeout(function(){ if(pendingDiagJump) doDiagJump(pendingDiagJump); }, 80);
+  }
+}
+function doDiagJump(id){
+  if(!id) return;
+  var doc = diagFrameDoc();
+  var sec = doc && doc.getElementById(id);
+  if(!sec){ pendingDiagJump = id; return; }
+  pendingDiagJump = '';
+  // ★ 2.59.6：iframe 里的分区跳转用即时定位（诊断页 CSS 有 scroll-behavior:smooth，刚加载完的平滑滚动会被后续布局打断只滚一小段）
+  try{ sec.scrollIntoView({behavior:'instant', block:'start'}); }catch(e){ try{ sec.scrollIntoView({block:'start'}); }catch(e2){ try{ sec.scrollIntoView(); }catch(e3){} } }
+  sec.classList.remove('flash');
+  void sec.offsetWidth;
+  sec.classList.add('flash');
+  setTimeout(function(){ sec.classList.remove('flash'); }, 1400);
+}
+function diagJump(btn){
+  var id = btn && btn.getAttribute ? btn.getAttribute('data-diag-target') : '';
+  if(!id) return;
+  activeDiagTarget = id;
+  pendingDiagJump = id;
+  if(activePane !== 'diagnose') setRail('diagnose'); else applyPane();
+  doDiagJump(id);
+}
+function openDiagTitle(){
+  activeDiagTarget = '';
+  pendingDiagJump = '';
+  if(activePane !== 'diagnose') setRail('diagnose'); else applyPane();
+  try{ window.scrollTo({top:0, behavior:'instant'}); }catch(e){ try{ window.scrollTo(0,0); }catch(e2){} }
+  var doc = diagFrameDoc();
+  try{ if(doc && doc.defaultView){ doc.defaultView.scrollTo(0, 0); } }catch(e){}
+}
+(function(){
+  var grid = document.getElementById('railDiagGrid');
+  if(!grid) return;
+  grid.addEventListener('click', function(ev){
+    var btn = ev.target && ev.target.closest ? ev.target.closest('.rail-diag-btn') : null;
+    if(!btn) return;
+    diagJump(btn);
+  });
+})();
 initPane();
 relLoadPos();
 relInitEvents();
 
+/* ---------------- ★ 2.59.15 使用须知（首次启动）与支持作者（仅 PC，48H 后） ---------------- */
+let firstRunNoticeBusy = false;
+let supportPopupShownThisSession = false;
+let supportPointerChecked = false;
+/* ★ 2.59.17：版本号连点 3 次的测试后门——只在本页会话内显示支持作者，不写状态、
+   不消耗 48H 的「只弹一次」标记；方便不等到 48H 就能测试支持作者弹窗和设置区。 */
+let supportBackdoorVisible = false;
+let versionClickCount = 0;
+let versionClickTimer = null;
+function openSupportBackdoor(){
+  supportBackdoorVisible = true;
+  const sec = $('settingsSupport');
+  if(sec) sec.style.display = '';
+  const box = $('supportBox'), btn = $('supportToggleBtn');
+  if(box) box.style.display = 'block';
+  if(btn){
+    btn.textContent = '支持作者 ▾';
+    btn.setAttribute('aria-expanded', 'true');
+  }
+  const mask = $('supportPopupMask');
+  if(mask) mask.classList.add('show');
+}
+function onVersionNumberClick(){
+  versionClickCount++;
+  if(versionClickTimer) clearTimeout(versionClickTimer);
+  if(versionClickCount >= 3){
+    versionClickCount = 0;
+    versionClickTimer = null;
+    openSupportBackdoor();
+    return;
+  }
+  versionClickTimer = setTimeout(function(){
+    versionClickCount = 0;
+    versionClickTimer = null;
+  }, 1500);
+}
+function supportUiForeground(){
+  return document.visibilityState !== 'hidden' && document.hasFocus();
+}
+async function loadFirstRunNotice(){
+  const mask = $('firstRunNoticeMask');
+  if(!mask) return;
+  try{
+    const r = await api('/api/notice');
+    if(r && r.local && !r.accepted) mask.classList.add('show');
+  }catch(e){}
+}
+async function agreeFirstRunNotice(){
+  if(firstRunNoticeBusy) return;
+  firstRunNoticeBusy = true;
+  const st = $('firstRunNoticeState');
+  const agree = $('firstRunAgreeBtn'), decline = $('firstRunDeclineBtn');
+  if(agree) agree.disabled = true;
+  if(decline) decline.disabled = true;
+  if(st) st.textContent = '正在保存…';
+  try{
+    const r = await api('/api/notice/accept', {});
+    if(!r || !r.ok) throw new Error((r && r.error) || '保存失败');
+    const mask = $('firstRunNoticeMask'); if(mask) mask.classList.remove('show');
+    loadSupportState();
+  }catch(e){
+    if(st) st.textContent = '保存失败：' + (e && e.message ? e.message : e);
+  }finally{
+    firstRunNoticeBusy = false;
+    if(agree) agree.disabled = false;
+    if(decline) decline.disabled = false;
+  }
+}
+async function declineFirstRunNotice(){
+  if(firstRunNoticeBusy) return;
+  firstRunNoticeBusy = true;
+  const st = $('firstRunNoticeState');
+  const agree = $('firstRunAgreeBtn'), decline = $('firstRunDeclineBtn');
+  if(agree) agree.disabled = true;
+  if(decline) decline.disabled = true;
+  if(st) st.textContent = '正在退出…';
+  try{
+    const r = await api('/api/notice/decline', {});
+    if(r && r.ok === false) throw new Error((r && r.error) || '无法退出');
+    if(st) st.textContent = '已退出，请关闭此窗口。';
+  }catch(e){
+    if(st) st.textContent = '退出失败：' + (e && e.message ? e.message : e);
+    if(agree) agree.disabled = false;
+    if(decline) decline.disabled = false;
+  }finally{
+    firstRunNoticeBusy = false;
+  }
+}
+function toggleSupportAuthor(){
+  const box = $('supportBox'), btn = $('supportToggleBtn');
+  if(!box || !btn) return;
+  const open = !box.style.display || box.style.display === 'none';
+  box.style.display = open ? 'block' : 'none';
+  btn.textContent = open ? '支持作者 ▾' : '支持作者 ▸';
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+function closeSupportPopup(){
+  const mask = $('supportPopupMask'); if(mask) mask.classList.remove('show');
+}
+function showSupportPopupOnce(){
+  if(supportPopupShownThisSession) return;
+  const mask = $('supportPopupMask'); if(!mask) return;
+  supportPopupShownThisSession = true;
+  mask.classList.add('show');
+  try{ api('/api/support/prompt-shown', {}).catch(()=>{}); }catch(e){}
+}
+async function loadSupportState(){
+  const sec = $('settingsSupport');
+  try{
+    const r = await api('/api/support');
+    if(!r || !r.entry_visible){
+      if(supportBackdoorVisible){
+        if(sec) sec.style.display = '';
+        return;
+      }
+      if(sec) sec.style.display = 'none';
+      return;
+    }
+    if(sec) sec.style.display = '';
+    const noticeMask = $('firstRunNoticeMask');
+    const noticeOpen = !!(noticeMask && noticeMask.classList.contains('show'));
+    if(r.popup_pending && !supportPopupShownThisSession && !noticeOpen && supportUiForeground()){
+      showSupportPopupOnce();
+    }
+  }catch(e){}
+}
+window.addEventListener('focus', () => { loadSupportState(); });
+document.addEventListener('visibilitychange', () => { if(!document.hidden) loadSupportState(); });
+document.addEventListener('pointerdown', () => {
+  if(supportPointerChecked) return;
+  supportPointerChecked = true;
+  loadSupportState();
+}, true);
+setInterval(() => { if(supportUiForeground()) loadSupportState(); }, 30000);
+/* ★ 2.59.17：版本号区域（设置页 #versionTag + 左栏底部 #verline）连点 3 次触发测试后门。 */
+(function bindVersionNumberBackdoor(){
+  const tag = $('versionTag'), line = $('verline');
+  [tag, line].forEach(function(el){
+    if(el) el.addEventListener('click', onVersionNumberClick);
+  });
+})();
+
 refreshAll();
+loadUninstallInfo();
 loadAutomations(false);
+loadFirstRunNotice();
+loadSupportState();
 loadNetMics();
 loadSendMuted();
 /* ★ 2026-11-01 用户：「手机修改音量电脑同步需要 5 秒」。

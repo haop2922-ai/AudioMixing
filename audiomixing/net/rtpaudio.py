@@ -864,6 +864,7 @@ class Receiver:
         bind_host: str = "0.0.0.0",
         self_origin_id: int = 0,
         max_hop: int = proto.MAX_HOP,
+        on_audio_packet: Callable[[Packet, tuple[str, int], bool], None] | None = None,
     ) -> None:
         self.node_id = node_id
         # ★ 2026-11-04（B 第一阶段）：防自环。`self_origin_id` 是本机 device_id 的稳定哈希；
@@ -906,6 +907,9 @@ class Receiver:
         self.on_first_packet = on_first_packet
         self.accept_source = accept_source
         self.resolve_source = resolve_source
+        # ★ 2026-12-26：域跨网段中继钩子 —— 收到已准入的音频包时回调引擎决定是否转发给
+        #   另一个网段的域成员（设备只连 USB 或只连 Wi-Fi 时，由同时连着两张网的电脑转发）。
+        self.on_audio_packet = on_audio_packet
         self.packets_received = 0
         self.packets_rejected = 0
         # ★ 2026-11-04（Q2）：被准入规则挡下的包（未经接受的点对点单播）。
@@ -1100,6 +1104,13 @@ class Receiver:
             else:
                 self.packets_received += 1
                 self.bytes_received += len(data)
+            # ★ 2026-12-26：已准入的音频包先给引擎一次跨网段中继机会（非阻塞、吞异常）。
+            if self.on_audio_packet is not None:
+                try:
+                    self.on_audio_packet(pkt, addr, channel)
+                except Exception as exc:
+                    self.last_error = "relay %s: %s" % (type(exc).__name__, exc)
+                    self.handle_errors += 1
         try:
             self._handle(pkt, addr, channel)
         except Exception as exc:  # a bad packet must never kill the receiver

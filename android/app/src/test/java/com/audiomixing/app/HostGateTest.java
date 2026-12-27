@@ -50,6 +50,22 @@ public final class HostGateTest {
         check(gate.allow(other, 44, broadcast, 4103) == null,
                 "不同设备互不影响");
 
+        // ★ 2.114（审查第 10 条）：占位表满 64 台后，新设备明确拒绝，不再静默放行。
+        HostGate full = new HostGate(3000);
+        for (int i = 0; i < 64; i++) {
+            full.allow("10.0.0." + i, 1000 + i, p2p, 5000 + i);
+        }
+        check(Integer.valueOf(HostGate.REJECT_SSRC).equals(
+                full.allow("10.0.1.1", 9999, p2p, 6000)),
+                "占位表满后新设备被明确拒绝");
+        check(full.allow("10.0.0.0", 1000, p2p, 6001) == null,
+                "占位表满后已有设备仍正常放行");
+        check(Integer.valueOf(1000).equals(full.allow("10.0.0.0", 1001, p2p, 6002)),
+                "占位表满后已有设备的第二条流仍被去重");
+        full.releaseAll(p2p);
+        check(full.allow("10.0.1.1", 9999, p2p, 6003) == null,
+                "释放后新设备可以重新占位");
+
         System.out.println("----------------------------------------");
         System.out.println("共 " + (passed + failed) + " 项，通过 " + passed + "，失败 " + failed);
         if (failed > 0) {

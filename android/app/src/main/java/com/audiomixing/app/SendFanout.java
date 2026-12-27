@@ -41,6 +41,17 @@ public final class SendFanout {
 
     private static final String TAG = "AM-SendFanout";
 
+    /**
+     * ★ 2026-12-26：按目标地址打开 UDP socket 的策略。
+     *
+     * <p>默认是 null（走单个普通 socket，保持旧行为 / 离线探针不依赖安卓）。安卓端由
+     * {@link NetBind} 注入：按目标 IP 所属网络 {@code Network.bindSocket}，让发往 USB
+     * 网络共享（rndis0）的音频从 USB 出去，而不是从默认的 Wi-Fi/蜂窝网络出去丢掉。
+     */
+    public interface SocketOpener {
+        DatagramSocket open(String host) throws java.io.IOException;
+    }
+
     /** 单个目标的实时状态（给界面"送"电平条和诊断报告用）。 */
     public static final class TargetStats {
         public String host = "";
@@ -77,6 +88,10 @@ public final class SendFanout {
         volatile long lastSendOkMs;
         volatile float peak;
         volatile String lastError = "";
+        /** ★ 2026-12-26：这个目标专属的发送 socket（按它的网络绑定；由 opener 打开）。 */
+        volatile DatagramSocket sock;
+        /** 打开失败后的重试时间（避免 10ms 一包时每包都去建 socket）。 */
+        volatile long nextOpenAtMs;
         /**
          * ★ 这一路自己的增益（"我送它的"滑杆，1.0 = 原样）。
          *
@@ -95,10 +110,20 @@ public final class SendFanout {
     private final Object lock = new Object();
     private final Map<String, Target> targets = new LinkedHashMap<String, Target>();
     private volatile DatagramSocket socket;
+    private volatile SocketOpener opener;
     private volatile long packetsSent;
     private volatile long bytesSent;
     private volatile int sendErrors;
     private volatile String lastError = "";
+
+    /** ★ 2026-12-26：设置按目标地址打开 socket 的策略（安卓端传 {@link NetBind}）。 */
+    public void setSocketOpener(SocketOpener value) {
+        SocketOpener old = this.opener;
+        this.opener = value;
+        if (old != value) {
+            closeTargetSockets();
+        }
+    }
 
     /**
      * 设定目标集合（可以随时调，采集线程不会因此重启）。
@@ -110,8 +135,12 @@ public final class SendFanout {
      */
     public void setTargets(Collection<String> endpoints) {
         synchronized (lock) {
+            Map<String, Target> old = new LinkedHashMap<String, Target>(targets);
             if (endpoints == null || endpoints.isEmpty()) {
                 targets.clear();
+                for (Target t : old.values()) {
+                    closeTargetSocket(t);
+                }
                 return;
             }
             Map<String, Target> next = new LinkedHashMap<String, Target>();
@@ -147,6 +176,11 @@ public final class SendFanout {
             }
             targets.clear();
             targets.putAll(next);
+            for (Map.Entry<String, Target> e : old.entrySet()) {
+                if (!next.containsKey(e.getKey())) {
+                    closeTargetSocket(e.getValue());
+                }
+            }
         }
     }
 
@@ -232,11 +266,6 @@ public final class SendFanout {
         if (pkt == null || len <= 0) {
             return 0;
         }
-        DatagramSocket s = ensureSocket();
-        if (s == null) {
-            sendErrors++;
-            return 0;
-        }
         List<Target> list;
         synchronized (lock) {
             if (targets.isEmpty()) {
@@ -252,6 +281,10 @@ public final class SendFanout {
             // 样本不缩放（只在接收端乘一次），但「送」电平仍按这一路最终听到的大小显示。
             float p = Math.min(1f, peak * t.gain);
             try {
+                DatagramSocket s = socketFor(t, now);
+                if (s == null) {
+                    throw new java.io.IOException("发送 socket 不可用");
+                }
                 if (t.addr == null) {
                     t.addr = InetAddress.getByName(t.host);
                     t.out = null;
@@ -274,6 +307,11 @@ public final class SendFanout {
                 t.lastError = String.valueOf(e);
                 t.addr = null;                 // 下一包重新解析一次
                 t.out = null;
+                if (opener != null) {
+                    // 按网络绑定的 socket 出错后关掉，下一次按最新网络重新打开（网络切换自愈）。
+                    closeTargetSocket(t);
+                    t.nextOpenAtMs = now + 1000L;
+                }
                 if (t.sendErrors % 100 == 1) {
                     Log.w(TAG, "发给 " + t.key + " 失败：" + e);
                 }
@@ -287,6 +325,64 @@ public final class SendFanout {
             lastError = "这一包一个目标都没发出去（" + list.size() + " 个目标）";
         }
         return ok;
+    }
+
+    /** 取这个目标的发送 socket：注入了 opener 就按目标网络绑定，否则沿用旧的共享 socket。 */
+    private DatagramSocket socketFor(Target t, long now) {
+        SocketOpener op = opener;
+        if (op == null) {
+            return ensureSocket();
+        }
+        DatagramSocket s = t.sock;
+        if (s != null && !s.isClosed()) {
+            return s;
+        }
+        if (now < t.nextOpenAtMs) {
+            return null;
+        }
+        synchronized (lock) {
+            s = t.sock;
+            if (s != null && !s.isClosed()) {
+                return s;
+            }
+            try {
+                s = op.open(t.host);
+            } catch (Throwable e) {
+                t.lastError = "打开发送 socket 失败：" + e;
+                t.nextOpenAtMs = now + 1000L;
+                return null;
+            }
+            if (s == null) {
+                t.nextOpenAtMs = now + 1000L;
+                return null;
+            }
+            t.sock = s;
+            return s;
+        }
+    }
+
+    private void closeTargetSocket(Target t) {
+        if (t == null) {
+            return;
+        }
+        DatagramSocket s = t.sock;
+        t.sock = null;
+        if (s != null) {
+            try {
+                s.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void closeTargetSockets() {
+        List<Target> list;
+        synchronized (lock) {
+            list = new ArrayList<Target>(targets.values());
+        }
+        for (Target t : list) {
+            closeTargetSocket(t);
+        }
     }
 
     /** 逐目标的快照（界面每 150ms 读一次，几台设备而已，直接新建小对象）。 */
@@ -374,6 +470,7 @@ public final class SendFanout {
 
     /** 关掉 socket（采集线程退出时调）。目标集合保留，重新 start 时还能用。 */
     public void close() {
+        closeTargetSockets();
         DatagramSocket s;
         synchronized (lock) {
             s = socket;

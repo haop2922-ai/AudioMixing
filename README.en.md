@@ -4,23 +4,18 @@
 
 > Two people, two headsets, one game or one movie — together.
 
-![PC to PC](docs/images/pc-to-pc.gif)
-![Phone as a speaker](docs/images/phone-as-speaker.gif)
-
 LAN only. No server, no account.
 
-**Requirements**: Windows 10/11 x64 (portable exe) · Android 8.0+ (APK).
+**Requirements**: Windows 10/11 x64 (portable exe / installer) · Android 7.0+ (APK, minSdk 24; mainly validated on Android 8.0+ devices).
 
 [⬇️ Download for Windows](https://github.com/haop2922-ai/AudioMixing/releases) · [⬇️ Download for Android](https://github.com/haop2922-ai/AudioMixing/releases)
 
-✅ 736 unit tests · 44 two-node checks · 13 exe acceptance checks · the build runs them first and refuses to produce an exe if any fail
+✅ The build gate runs the current test set (unit tests + 44 two-node checks + 13 exe acceptance checks) and refuses to produce an exe if any fail
 
 ## How it differs from other audio forwarding tools
 
 Most tools in this space work like a radio station: one computer broadcasts, every
 other device is a receiver. That is a one-way star. AudioMixing is **symmetric**:
-
-![Symmetric audio routing](docs/images/topology.png)
 
 - Every computer can be both a source and a speaker;
 - The routing table is shared across the LAN — change it on any machine and every
@@ -34,7 +29,7 @@ other device is a receiver. That is a one-way star. AudioMixing is **symmetric**
 - Phones can act as speakers in two ways: a web page (scan a QR code, install
   nothing) or the native app (lower latency).
 
-## Feature overview (v2.55 / phone 2.100)
+## Feature overview (version numbers: see `audiomixing/__init__.py` and `android/app/build.gradle`)
 
 - **Point-to-point**: bidirectional routes between two devices; per-route mute and volume; "Smart connect" (智连) auto-accepts incoming listen requests;
 - **Broadcast / listen-only**: one-to-many, one-way; mutually exclusive with listen-only to prevent loops; system audio, a specific app or a microphone can be the source;
@@ -45,7 +40,8 @@ other device is a receiver. That is a one-way star. AudioMixing is **symmetric**
 - **Audio quality and adaptive link**: Opus encoding (phone→PC), automatic quality tiers, adaptive jitter buffer (40 ms floor), loss-recovery redundancy;
 - **Wireless-debugging Elevated capture (no prompt)**: pair wireless debugging once, then capture internal audio via REMOTE_SUBMUX (Android);
 - **LAN auto-update**: devices advertise new versions, verify size and SHA256, then update; phones with paired wireless debugging can install silently;
-- **Languages / themes / permission hub**: Chinese, English, Japanese, Korean; light/dark × 4 accent colours (8 themes); an 8-item permission hub on Android;
+- **Languages / themes / permission hub**: Chinese, English, Japanese, Korean; light/dark × 4 accent colours (8 themes); a complete 18-permission guide on Android (including the optional, off-by-default floating monitor);
+- **Optional link monitor overlay**: a click-through, 30–100% opacity widget on Android (background + active links only: active point-to-point devices, zone members, listen-only broadcast sources, gray "no feedback" for broadcast sending; larger, crisper rings/text in 2.105; in 2.106 a settings toggle temporarily disables click-through so you can drag it anywhere and snap to the left/right/top/bottom edge, plus horizontal/vertical layouts — it stays fully visible at edges instead of hiding) and a click-through always-on-top mini window on PC (2.58 GDI+ anti-aliasing + DPI scaling; in 2.59 when docked to the left/right edge each ring collapses to a colored dot — green/yellow/red filled, hollow gray for unknown/no feedback; 2.59.1 also snaps to the top/bottom edge with an automatic horizontal layout and horizontal dot row — expanding to the full window on hover and collapsing when the mouse leaves, dots stay visible while click-through; a settings checkbox / tray item temporarily disables click-through so you can drag it and snap to any edge; left sidebar width adapts to the window (204px–256px instead of a fixed 172px, with no horizontal scrollbar) and all scrollbars use a TRAE-style thin rounded translucent theme-aware thumb (9px, no track/arrows, consistent in the main panel and the embedded Diagnose page); the sidebar is grouped per user sketch: Tools▼ (Allow firewall / Diagnose with 12 section nodes in two columns / Recover sound) and Settings▼ (9 section titles — Appearance & theme / Node name / Mini overlay / Launch at login / Link preference / Advanced settings / Ports / Version & run / Device map — followed by Report a bug / Phone QR); clicking the "Settings" / "Diagnose" big titles opens the corresponding page at the top (the matching title highlights), and each title keeps a ▼ expand/collapse button on its right (collapsing rotates the arrow to ▶, the state is remembered and re-expands when entering the page); clicking or double-clicking a section node switches to the page and jumps to that section with highlight (sections are no longer hidden/dimmed); the settings page keeps only common items (appearance, preset theme colors, name, mini overlay, autostart, link preference) while technical options (LAN token / Audio & codec / Start method / USB connection (advanced) / AI control (MCP)) are shown directly in 5 expanded blocks without folds; long explanations and the ports/relationship cards only appear in Detailed mode; the Diagnose nodes cover 12 key sections (Processes / Adapter / This PC / Peers / Routes / Sender / Quick-start self-check / Receiver / Player / Bluetooth / Network self-check / Recent logs; abnormal sections marked yellow); the in-page Diagnose fold is kept only for the in-place diagnose view in Monitor mode; diagnose sections are plain vertical blocks without card chrome; the sidebar scrolls when the window is not tall enough; the monitor rail's Diagnose opens in place without page jumps and grays out for 10 s; settings / tray toggle);
 - **Monitoring / diagnostics / network self-check / reporting**: monitor page, one-click diagnostic zip, network self-check, report page;
 - **Local MCP interface**: a local stdio MCP server so AI clients can read device / routing state and adjust volume (optional).
 
@@ -61,7 +57,7 @@ other device is a receiver. That is a one-way star. AudioMixing is **symmetric**
 
 ## Known limits and boundaries
 
-- **Windows 10/11 x64 + Android 8.0+ only** — no macOS, Linux or iOS;
+- **Windows 10/11 x64 + Android 7.0+ (minSdk 24) only** — no macOS, Linux or iOS;
 - **LAN only**: no cross-network, NAT traversal, relay server or account sync;
 - Audio quality depends on Wi-Fi, router, device performance and system power saving; "lossless" and "never stutters" are not promised; this is not a professional audio interface;
 - Phone system-audio capture needs screen-cast consent or paired wireless debugging; behaviour differs by model / ROM;
@@ -227,9 +223,20 @@ python -m unittest discover -s tests
 python tools/build_nuitka.py --test
 ```
 
-The current main branch has **736 unit tests**. There are also a two-node self-test
-(44 checks), exe acceptance (13 checks), APK delivery checks (version / symbols /
-six identical copies) and static UI gates.
+Test counts change between releases and are not hard-coded here; the build gate runs
+the current test set: full unit tests, a two-node self-test (44 checks), exe acceptance
+(13 checks), APK delivery checks (version / symbols / six identical copies) and static
+UI gates.
+
+Android build from a clean environment (JDK 17 + Android SDK Platform 34 / Build-Tools):
+
+```bat
+cd android
+gradlew.bat testDebugUnitTest assembleDebug
+```
+
+The repository ships a Gradle Wrapper pinned to Gradle 8.7, so no global Gradle
+installation is required.
 
 ## License
 

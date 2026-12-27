@@ -7881,6 +7881,1181 @@ if peer is None or not bool(online):
 
 **边界**：未改任何默认值/协议/API 语义，未操作设备；用户运行中的桌面 2.54.27 未被打断，退出旧版打开 `AudioMixing-v2.54.30.exe` 后生效。现场热点由谁开启无法从现有日志审计，需用户确认当时是否 Wi-Fi 上网/是否自己开热点；若升级 2.54.30 后仍出现「断网」，请记录精确时间、当时 Wi-Fi 还是网线、是否开 Windows 移动热点或手机 USB 共享，并提供诊断包。
 
+## 2026-12-26 PC 2.59.14（中文安装向导 + 自定义安装目录 + 设置内卸载 + 个人配置可选删除）
+
+### BUG-20261226-05：安装向导全英文、不能选安装目录、设置里没卸载、卸载残留自启动/半删、个人配置去留不可选
+
+**用户反馈（2026-12-26）**：
+- 「安装你给我中文提示啊，我看不懂」「用户要能自定义安装位置」「设置里要有卸载」
+- 「用户个人配置在卸载的时候要能个性化删除，个人配置独立写C盘（应该不会太大吧？），方便软件升级和卸载重装的时候不会丢失」
+- 「免解压包和兼容包除非我要不然不输出，我们还在测试阶段呢」
+- 现场用控制面板卸载 2.59.13 时程序仍在跑：卸载器删了快捷方式/卸载注册表/大部分文件，但因 PID 6512 占用目录残留 32 个文件；HKCU Run `AudioMixing` 自启动项和旧防火墙规则仍在；`%TEMP%\~nsu2.tmp` 残留。说明卸载器还需处理运行中进程、自启动、配置选择。
+
+**根因（代码级 / 已证实）**：
+1. `tools/build_nuitka.py` 走 Nuitka 内置 NSIS 模板：`MUI_LANGUAGE "English"` 写死；`--windows-installer-no-user-change-install-dir` 禁掉目录页；模板卸载只删安装目录/快捷方式/卸载注册表，不碰 `%APPDATA%\AudioMixing`、不询问、不清 HKCU Run / 启动文件夹，也不结束正在运行的旧安装版进程。
+2. 桌面流程没有卸载入口：`index.html` 设置页无卸载 UI；`webui.py` 无 `/api/uninstall`；`uninstall.exe` 只存在于安装目录，用户只能去 Windows「安装的应用」找。
+3. `NativePanel._storage_dir()` 原来只认固定路径 `%LOCALAPPDATA%\Programs\AudioMixing`；自定义安装位置后 WebView2 数据会错落到 `%LOCALAPPDATA%\Audio Mixing\webview-data`，卸载不会跟着程序目录清理。
+4. 打包默认 `--onedir --installer` 仍会同时输出免解包 zip；单文件也常被一并输出，不符合测试阶段只要安装版的要求。
+5. 调试中另确认两个 Windows/NSIS 细节：`/D=` 静默指定含空格/中文的自定义目录必须是命令行最后一项且不能被引号包住；NSIS 里用 `Get-Process .Path` 常拿不到路径，且长 `-EncodedCommand` 在 `nsExec` 下会被截断，改为写 `$PLUGINSDIR\audiomixing-stop.ps1` 用 `Get-CimInstance Win32_Process.ExecutablePath` 做全路径精确匹配。
+
+**修复（PC 2.59.14；手机端未改仍 2.108）**：
+- **中文安装/卸载器（`tools/build_nuitka.py` 自建 NSIS 脚本 `installer_script()` / `create_windows_installer()`）**：
+  - `!insertmacro MUI_LANGUAGE "SimpChinese"`，中文欢迎页/选择目录说明/完成页/卸载确认/完成页和中文 MessageBox；文件属性、注册表 DisplayName 改「乐桥AUDIO MIXING」，DisplayVersion 2.59.14。
+  - 去掉固定目录限制：保留 `MUI_PAGE_DIRECTORY`，默认 `%LOCALAPPDATA%\Programs\AudioMixing`，`InstallDirRegKey HKCU "Software\Audio Mixing Project\Audio Mixing" "InstallDir"` 记住上次自定义位置；`RequestExecutionLevel user` 不弹 UAC；桌面/开始菜单快捷方式保留 `Audio Mixing.lnk`。
+  - 安装/卸载前只结束 `$INSTDIR\AudioMixing.exe` 这个全路径匹配的进程（`SetEnvironmentVariable("AM_UNINSTALL_EXE", "$INSTDIR\AudioMixing.exe")` + `$PLUGINSDIR\audiomixing-stop.ps1`；`Get-CimInstance Win32_Process` 按 `ExecutablePath` 比较），**不误杀其他目录的便携副本或用户其他实例**；解决「运行中卸载只删一半」。
+  - 卸载时个人配置可选删除：带 `/DELETEUSERDATA` 删除 `%APPDATA%\AudioMixing`（连同便携缓存 `%LOCALAPPDATA%\Audio Mixing`）；带 `/KEEPUSERDATA` 或静默无参数保留；控制面板直接卸载无参数时弹中文询问「是否同时删除你的个人配置？」默认保留。个人配置固定在 `%APPDATA%\AudioMixing`（Windows 装在 C 盘时即 `C:\Users\<用户>\AppData\Roaming\AudioMixing`，独立于安装目录，实测 `config.json` 约 3.4KB、整个目录约 0.44MB），升级/重装/卸载默认不丢。
+  - 卸载清理开机自启动：`HKCU\...\Run` 的 `AudioMixing`/`AudioMixingNode`/`AudioMixingLauncher`、`StartupApproved\Run\AudioMixing`、启动文件夹 `AudioMixing.lnk`/`Audio Mixing.lnk`/`AudioMixingNode.lnk`；并尽力用 `netsh` 删除 `Audio Mixing TCP/UDP [ -out ]` 与 `audiomixing.exe` 规则（无管理员权限时忽略失败）。
+  - 安装包只输出安装版：`--onedir --installer` 默认不再生成免解包 zip（需 `--zip` 才额外生成）；单文件仅在显式不带 `--onedir` 时构建。NSIS 输出 ASCII 临时名后再移动为 `release\AudioMixing-v<版本>-安装版.exe`；脚本用 UTF-8 BOM 写，避免中文 `Bad text encoding`。
+- **设置页卸载（`audiomixing/uninstall.py`、`webui.py`、`cli.py`、`audiomixing_launcher.py`、`ui/index.html`）**：
+  - 新增 `audiomixing/uninstall.py`：`installer_status()` 只在当前 exe 同目录有 `uninstall.exe` 时判为安装版，返回卸载器路径、安装目录、个人配置目录与体积；`spawn_uninstaller_after_exit(uninstaller, delete_config, pid)` 用隐藏 PowerShell 等本进程退出后启动卸载器，带 `/DELETEUSERDATA` 或 `/KEEPUSERDATA`。
+  - `WebUI` 新增本机限定 `GET /api/uninstall`（是否安装版/配置路径与大小）和 `POST /api/uninstall`（只允许本机，调 `api.uninstall(body)`：先安排退出再启动卸载器）；`AudioMixingApi.uninstall()` 有防重入、非安装版拒绝、超时兜底退出；`on_uninstall_exit` 由启动器/`serve` 注入 `stop_everything` 先停浮窗/面板/节点/蓝牙/原生窗口。
+  - `index.html` 设置页新增「卸载软件」卡片：显示「当前是安装版 + 个人配置独立保存在 C 盘用户目录（约 N KB）」；复选框「同时删除我的个人配置（节点名称、路由、端口、备份等，不可恢复）」默认不勾；按钮先页内二次确认（不用浏览器弹窗），确认后调用 `/api/uninstall`；非安装版隐藏/禁用并给出原因。
+- **自定义目录 WebView2 数据位置（`audiomixing/native_window.py`）**：`_storage_dir()` 依次检查 `__compiled__.original_argv0/containing_dir`、`sys.executable`、`sys.argv[0]`，若 exe 同目录有 `uninstall.exe` 则用 `<安装目录>\webview-data`（任意自定义路径，卸载 `RMDir /r "$INSTDIR"` 一并删）；便携/源码才回落 `%LOCALAPPDATA%\Audio Mixing\webview-data`。
+- **版本**：`audiomixing/__init__.py` `__version__` 2.59.13→**2.59.14**；Android 未改（2.108 / versionCode 137 / BUILD_TAG `b20261226a`）。
+
+**验证/门禁（本次实测）**：
+- PC 全量单测 **762 项 OK**（新增 `test_uninstall_helper_checks_installed_copy_and_launches_with_choice`、`test_uninstall_api_is_local_only_and_passes_delete_config_choice`、`test_settings_page_has_uninstall_widget_and_api_routes`；更新 `installer_script` 断言中文/自定义目录/可选删配置/清自启动、`NativePanel._storage_dir` 自定义目录用例）。
+- `selftest_twonode` **44/44 PASS**；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_android_proto`、`check_page_js`、`check_apk --release`（2.108 未改）全 PASS。
+- `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（配置指纹前/后 `b9dec7048d89f65f` 一致）；Nuitka AVX-512(zmm) **0 条**。
+- **中文安装包自定义目录闭环 14/14 PASS**（隔离测试目录 `C:\Users\...\Temp\安 装测试-0ecb26`，中文+空格路径）：静默 `/S /D=<路径>` 安装成功且覆盖被停止的旧进程文件；安装器只结束 `$INSTDIR\AudioMixing.exe` 路径同名进程（假进程被结束，其他目录运行中的旧实例 PID 6512 未动）；快捷方式创建；注册表 DisplayName=`乐桥AUDIO MIXING`、DisplayVersion=`2.59.14`、InstallLocation=自定义目录、InstallDir 记住自定义路径；安装后 exe `--webview-selftest` `ok=true` 且 `webview-data` 落在自定义安装目录内；`uninstall.exe /S /KEEPUSERDATA` 删除安装目录/快捷方式/两个注册表键，个人配置目录指纹 `DD9E210A5317483E` 前后一致未被删改，且未误杀其他目录旧实例；测试后无 TEMP 新增残留。
+- **未用真实配置实测 `/DELETEUSERDATA` 分支**（避免删掉你真实的 `%APPDATA%\AudioMixing`）；脚本逻辑已通过单测与安装脚本断言，实际删除效果需在确认不需要旧配置时点击验证；安装向导各页中文界面由 NSIS `SimpChinese` 提供，未逐页鼠标截图验证（静默安装/卸载流程已验证）。
+- 测试中发现并修正：`Get-Process .Path` 在 NSIS 调起的 PowerShell 中拿不到进程路径、长 `-EncodedCommand` 被 `nsExec` 截断，改用临时 `.ps1` + `Get-CimInstance Win32_Process.ExecutablePath` 精确匹配；测试 `/D=` 自定义目录必须用原始命令行末项且不加引号（Python `subprocess` 列表会因空格自动加引号导致退回默认目录）。
+
+**交付（仅安装版，按用户测试阶段要求不输出 zip/单文件）**：
+- 安装包 **42,035,722 字节** SHA256 **`5EE96DA914E40C5B85B08C36C4945A591D49732683EF658E886BB0CF7F401941`**（`release\AudioMixing-v2.59.14-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致）。
+- 归档：`版本备份\电脑端\v2.59.14-20261226-0330-中文安装器自定义目录与设置内卸载\成品\`（安装包 + 手机 2.108 APK）。
+- 桌面清理：移除旧 2.59.13 安装版/免解包 zip/单文件（版本备份保留），桌面只留当前 `AudioMixing-v2.59.14-安装版.exe`、手机 APK、功能介绍/源码包/剪辑素材。
+- APK 未改版：2.108（4,903,756 字节 SHA256 `6DDC259BAAF7DE883A7CAF8C4736C80B545583F34448FD09BE54873F72D4AAAE` 六处一致）。
+
+**边界/现场遗留说明**：
+- 之前控制面板卸载 2.59.13 留下的半残旧进程 PID 6512（`%LOCALAPPDATA%\Programs\AudioMixing\AudioMixing.exe`）按红线未杀；旧的 Run 自启动项在测试中被新卸载器清掉。**运行 2.59.14 安装包到默认目录时会自动只结束这个路径的旧进程并覆盖修复**，或用户先从托盘退出旧进程；旧目录/旧防火墙规则彻底清理仍可再运行一次新的卸载器。
+- 测试期间误把一次安装跑到了默认目录（因测试命令给 `/D=` 加了引号被 NSIS 忽略），已撤销测试创建的桌面/开始菜单快捷方式和卸载/安装注册表键；未动真实配置；该目录仍由旧 PID 6512 占用，待用户退出旧进程后由新安装覆盖或卸载清理。
+
+## 2026-12-27 PC 2.59.23 / 手机 2.113（域一线双向 + 激活设备不实时收流 + 监控文字/图像二分切换）
+
+### BUG-20261227-04 / PC 2.59.23 + 手机 2.113：域关系图与按需下发 / 监控文字图像切换
+- **用户反馈（2026-12-27 截图+3 条）**：① 域的线一条就能表现，不需要两条；② 不实际发声、无音频信息的设备不应实时接收每个设备的声音，应由服务器混合后发送、随时调用减网络负担；③ 关系图和文字不要全部完整展示，在「重载监控」下放一个一分为二的按键分别写「文字 / 图像」，照顾不同习惯，完整显示太冗杂。
+- **① 域一线双向（监控关系图）**：`monBuildGraph()` 新增 `zone` 双向合并：同一对设备的两条相反方向 `域` 边合成一条 `both=true` 的边，`monAssignLanes` 不再给域分 ±8 平行车道，`monArrowDefs` 的箭头 `orient="auto-start-reverse"`，`monEdgeSvg()` 对 `both` 同时加 `marker-start`/`marker-end`；标签合并为 `域 · 双向 X KB/s` / `合计累计 X MB`，悬停提示保留两方向明细；节点收/发合计仍按原始方向边（`model.statsEdges`）汇总，不丢数据。原设置页关系图保持不动。
+- **② 域按需下发（PC+Android）**：PC `desired_senders()` 的 `zone_broadcast` 目标过滤为 `zone_state == 2`（当前出声）；`_zone_relay_targets()` 也只为出声成员转发（中继成员名单 `_zone_relay_members` 仍保留全部成员，保证域内设备全部可见、可控制，不破「域必须显示全部设备」）；Android `Engine.collectSendTargets()` 对域内 Android 对端同样只发给 `zoneState==2`，电脑端对端保留（可能兼作跨网段中继/声音总控）；激活设备随时点「出声」后信标 `zone_state=2`，下一轮发送目标自动恢复。另清掉监控图中的无关噪声：`g.bt` 只接受 `connected/hfp/waiting` 链路（不再把历史配对断开的蓝牙缓存画成一排“未连无数据”卡片）；没有连线、不在域里且离线的孤立节点从监控图过滤。
+- **关于「服务器混合后发送」**：未在本次硬改。原因：公域没有服务器角色（截图即公域），手机可纯手机直连、多台电脑时也无固定主；要做到「某台服务器把全部来源混成一路再按需发」需新增域内选主/服务器声明、PC 与 Android 双向协议升级（混音源、订阅/退订、降级回退、跨网段中继合并），属于协议级重构，硬塞进小版本会破坏现有域全双工与中继。本次先落地其等价收益的最大安全部分——**不出声/激活设备不再收流（按需恢复）**；服务器统一混音留作独立协议任务，需用户确认后再出方案实施。
+- **③ 文字/图像二选一**：控制台左栏监控区「重载监控」下方新增 `.mon-view-split` 两分按钮「文字」「图像」；`monitorView` 记录在 `localStorage('am.monitor.view')`（默认 `graph`）；`/monitor?embed=1&view=...` 初始加载对应视图，点击按钮通过 `postMessage({type:'am-monitor-view'})` 原地切换不重载；监控页 CSS `html[data-monview="graph"]` 隐藏表格/自检/页脚、`text` 隐藏关系图卡片，不再同时完整堆叠；`reloadMonitor()` 保留当前视图参数。
+- **回归/UI 验证**：
+  - 更新 `test_monitor_comfyui_graph_octilinear_and_data_volume`：域双向合并为 1 条 `both` 边、标签 `双向 96.0 KB/s`/`合计累计 3.0 MB`、节点双方向合计正确、8 方向路径 0 违规；静态断言原关系图保留、`marker-start`、文字/图像切换按钮与 `am-monitor-view`。
+  - 更新 `test_zone_audio_never_leaks_to_non_members` / `test_zone_relay_*`：激活（state=1）设备不在发送/中继音频目标内；中继成员名单仍含全部成员；新增手机域按需过滤源码守卫与 `check_apk` 符号 `isAndroidPeer`。
+  - 无头 Chrome 样例截图核对：域每对只剩一条双向箭头紫线（标签双向速率/合计累计）、断开的蓝牙缓存残留不再出现、图模式只有关系图/文字模式只有表格+自检（无叠堆）。
+  - PC 全量单测 **776 项 OK**；静态门禁 `compileall/check_ui_syntax/check_ui_residue/check_android_proto/check_page_js/check_volume_chain/check_quality_curves/check_multi_output/check_self_loop` 全 PASS；Android Gradle `testDebugUnitTest assembleDebug` BUILD SUCCESSFUL、纯 JVM 113 项全 PASS、`check_apk --release` PASS（v2.113 / versionCode 142 / BUILD_TAG `b20261227a`，六处同哈希 `14E075AAAE5138CAACDFC09000B9651BAE04D16A653F8675691DE3AB4D7C02A1`，4,920,140 字节）。
+  - `verify_exe` **13/13 PASS**（配置指纹 `172d4dc1ed4e36d3` 前后一致）；`selftest_twonode` **44/44**；`--webview-selftest` 全 true；AVX-512 0 条。
+- **交付**：PC 安装包 **42,265,193 字节** SHA256 **`E4911D950AD5F28FC821D655F3BD5DF99F6FB1072F7D2FA5BFEE772EA1F4C3B0`**（`release\` / `release\GOGO\` / 桌面 / 归档 四处一致）；APK **4,920,140 字节** SHA256 **`14E075AAAE5138CAACDFC09000B9651BAE04D16A653F8675691DE3AB4D7C02A1`**（六处一致）；归档 `版本备份\电脑端\v2.59.23-20261227-0140-域按需下发与监控单线文字图像切换\成品\`；旧桌面 2.59.22 移入回收站；运行中 `E:\AudioMixing\AudioMixing.exe` 未触碰。
+- **仍需现场确认**：真机下激活↔出声切换后收流自动恢复时延（信标周期约 2s）；服务器统一混音为后续协议任务。
+
+## 2026-12-27 PC 2.59.22 / 手机 2.112（监控界面内置 ComfyUI 风格图文关系图：8 方向折线 + 数据量）
+
+### FEATURE-20261227-01 / PC 2.59.22：把关系图提到监控界面，保留原图，硬折线 8 方向并标数据量
+- **位置**：`audiomixing/webui.py`（`monitor()` 新增 `graph` 数据；`monitor_html()` 新增关系图卡片/样式/绘制脚本）；原 `audiomixing/ui/index.html` 设置页关系图（`#settingsRel`/`relPath`）**原样保留未改**。
+- **需求**：用户「把 ComfyUI 关系图提到监控界面，图文结合更舒服；在保留原有关系图的基础上标明数据量；线条不要和原版一样柔顺，生硬一些只保留 8 个方向」。
+- **实现**：
+  - **监控页新增「设备关系图」卡片**：位于监控表格上方，嵌入控制台 `/monitor?embed=1` 与独立 `/monitor` 都显示；保留原设置页关系图不动。
+  - **图文结合**：节点卡片 = 设备图标（本机 A 标志 / 手机 / 蓝牙 / 广播 / 域）+ 名称/地址/角色徽标（域·公域·出声、蓝牙等）+ 实时收/发速率 + 发/收累计数据量（本机还显示输出电平条）；节点按来源左列 / 本机中列 / 去向+域成员右列自动分层，域用紫色大框包住成员并在框头写「域 · 公域/私域 · N 台 · 全双工」；支持拖卡片摆位、空白拖动平移、Ctrl+滚轮缩放、重排复位。
+  - **只走 8 方向硬折线**：新增纯函数 `monOctPoints()`/`monCleanPts()`，仅允许水平、垂直、±45° 斜线；近同列走横-竖-横；跨本机列的非本机连线绕本机框；`stroke-linejoin: miter; stroke-linecap: square`，去掉原版柔和贝塞尔；每条线带方向箭头、颜色按链路（Wi-Fi/点对点蓝、蓝牙绿、广播橙、域紫），线宽随实时速率增大；双向流自动错开 ±8px 平行车道。
+  - **标明数据量**：每条边标签两行——`链路 · 实时速率` / `累计 X MB`（无数据流显示 `暂无数据`、等待媒体/已停止/离线状态，蓝牙不计量流程标 `正在传输（不计量）`）；节点汇总收/发实时速率与累计量；悬停线显示完整明细。
+  - **数据来源**：`monitor()` 复用已有 `status` 结果，新增轻量 `graph`（node_id/name、zone_status、精简 peers、routes、蓝牙缓存）且仍只读缓存，不触发 PowerShell 枚举；`monitor_html()` 直接使用已有 `rows`（已应用「本机」过滤）+ `graph`，不额外轮询别的接口。
+  - **修复回归测试中顺带发现**：域框成员计数把 `self` 重复计入（`keys` 里已有 self 又遍历到 `self.zoneMember`）已修正为只计一次；0 字节配置路由不再显示成 `0.0 KB/s` 或把节点误判有数据，改为 `暂无数据 / 当前没有数据流`。
+- **回归/UI 验证**：
+  - 新增 `test_monitor_comfyui_graph_octilinear_and_data_volume`（静态断言原图 `settingsRel`/`relPath` 保留 + 监控关系图元素/函数；Node 实跑 `monBuildGraph/monAssignLanes/monLayout/monEdgePath`：两条域双向边、累计 `1.0 MB`、速率 `64.0 KB/s`、域框 2 台、每段均满足 8 方向约束）；另 Node 随机 20,000 组坐标验证 `monOctPoints` 违规段 **0**。
+  - **肉眼截图门禁**：临时 HTTP mock 样例数据 → 无头 Chrome 深色主题完整渲染截图核对：4 节点 / 域框 / 左入右出折线 / 箭头 / 双向平行线 / 两行数据标签 / 蓝牙不计量 / 无数据虚线 / 图例 / 重排按钮均可见且无重叠截断（截图目录已清理）。
+  - PC 全量单测 **776 项 OK**；静态门禁 `compileall/check_ui_syntax/check_ui_residue/check_android_proto/check_page_js/check_volume_chain/check_quality_curves/check_multi_output/check_self_loop` 全 PASS；Android 未改动保持 2.112（不硬升级）。
+  - `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（用户配置指纹 `172d4dc1ed4e36d3` 前后一致）；`selftest_twonode` **44/44 PASS**；冻结版 `--webview-selftest` 全 true；Nuitka AVX-512(zmm) **0 条**。
+- **交付**：
+  - PC 安装包 **42,262,525 字节** SHA256 **`05A74A20DBFA6D43C3E734FF74CA9487FC6C1BBE94C8E635A0471562EA02A7AB`**（`release\AudioMixing-v2.59.22-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致；仅安装版，未输出 zip/单文件）；归档 `版本备份\电脑端\v2.59.22-20261227-0058-监控界面图文关系图与8方向数据量折线\成品\`（安装包 + 手机 2.112 APK）。
+  - 手机 APK 未改动，保持 **v2.112**（4,920,140 字节 SHA256 `1CE6B419120A0098591AB27B47B0FAABCBE9D97B8187A3091B95909E31E2FF7B`，六处一致）。
+  - 旧桌面 `AudioMixing-v2.59.21-安装版.exe` 移入 `回收站\20261227-005800__AudioMixing-v2.59.21-安装版.exe`；用户运行中 `E:\AudioMixing\AudioMixing.exe` 未触碰。
+
+## 2026-12-27 PC 2.59.21 / 手机 2.112（域「出声」设备不出声：静音/增益/接收器链路审计修复）
+
+### BUG-20261227-01 / PC 2.59.21：域内「出声」设备被旧广播静音名单/旧静音送音/声音总控回环压哑
+- **位置**：`audiomixing/engine.py`（`_channel_stream_is_accepted`、`_apply_send_mute`、`_zone_listen_muted`、`_multi_zone_source_configured`、`_multi_out_zone_route_running`、`_apply_multi_out`）；`audiomixing/audio/multiout.py`（`_Device.next_retry_at`、`configure`、`_open_device`）。
+- **现象/根因（用户报「使用域过程中该出声音的设备不出声，具体情况不明确」；静态审计 + 调用链 + 用户机配置只读核对发现）**：
+  1. **旧频道静音名单误伤域成员**：`_channel_stream_is_accepted` 在 `_zone_active()` 分支仍调用 `_channel_peer_is_muted(node_id)`；用户在普通「听广播」里点过「不听」的设备进入同一域后，其声音被整路拒收（`packets_denied` 增长），域卡片显示正常但 PC 出声设备听不到该来源。只读检查用户机配置确实存在非空 `channel_muted`。
+  2. **旧「静音送音」选项覆盖域角色**：`_apply_send_mute` 只要 `config.send_muted` 为真就把域发送的回环端点加入静音列表；PC 域角色是「出声」时仍可能把默认输出端点静音（仅在未用 @zone / 进程回环回退时触发），界面显示正在出声实际无声。
+  3. **声音总控域接收接线异常/回环时默认域播放端被误静音**：`_zone_listen_muted()` 只看 `multi_out_devices` 是否配置了 `kind=zone` 音源；若线路输出设备没打开/打开失败，或错误配置把 `域接收` 接到 `@zone`（送声入域）输出形成回环，默认域播放端已被静音，结果既没有本地声音又把域声音送回去。
+  4. **MultiOut 打开失败永不重试**：`_open_device` 失败后 `dev.loop=None` 仍留在 `_devices`，`configure` 对相同签名直接跳过；启动瞬间声卡/虚拟总线未就绪一次失败后，该路（域发送源 `@zone` 或域接收输出）永久静音，直到用户改配置。
+- **修复**：
+  - 域模式准入只认 `_zone_peer_is_member(node_id)`，不再受普通广播 `channel_muted` 名单影响（域内音量由域卡片 0~200% 控制）。
+  - `_apply_send_mute` 仅在**不在域内**时应用 `config.send_muted`；域内静音完全由域角色决定（激活静音 / 出声播放）。
+  - `_multi_zone_source_configured()` 跳过 `@zone` 输出；新增 `_multi_out_zone_route_running()` 只在 `multi_out.stats()` 中确有运行中且本地（非 `@zone`）输出路线路带 `kind=zone` 音源时才让默认域播放端静音；否则回落默认域播放端。`_apply_multi_out` 构造运行时清单时丢弃 `@zone` 行里的 `kind=zone` 音源，彻底切断域接收→@zone 的数字回环。
+  - MultiOut 失败设备记录 `next_retry_at`（2.5 秒冷却），`configure` 发现同签名但 `loop=None` 且冷却到期时只重开这一路，不碰其他正常路。
+- **回归**：`test_zone_output_role_ignores_legacy_channel_mute_and_send_muted`、更新 `test_zone_virtual_source_and_output_in_engine`（@zone+zone 不进静音判定、未运行输出线回落默认端、运行后才静音）、新增 `test_multiout_retries_failed_device_after_cooldown`；PC 全量单测 **775 项 OK**。
+
+### BUG-20261227-02 / 手机 2.112：域接收被旧点对点增益压哑 / 域接收器失败后不重建 / 出声未还原旧静音标记
+- **位置**：`android/.../AudioRecv.java`（`ignoreHostGain`/`setIgnoreHostGain`/`effGain`）；`android/.../Engine.java`（`ensureChannelReceiver`、`zoneTick`、`applySilentVolume`）。
+- **现象/根因**：
+  1. **旧点对点「我听它的」增益污染域接收**：`AudioRecv.effGain = gainFor(host) × zoneGainFor(host) × localGain`，而 `Engine.applyRecvGain/restoreRecvGains/handleRemoteGain` 会把点对点共享增益同时写到 `channelReceiver.hostGain`；设备以前在点对点把某台设备音量调得很低/0，进同一域后即使域音量 100%、本机音量 100%，旧值仍把该来源压哑。
+  2. **域接收器失败后永不重建**：`zoneTick` 只以 `channelReceiver != null` 判断「在听」；`AudioRecv.rxLoop` 端口绑定失败/异常令 `running=false` 后引用仍非空，tick 认为 listening=true，再也不会调用 `ensureChannelReceiver()`，手机显示「出声」却一直收不到包。
+  3. **出声时旧静音标记未还原**：`applySilentVolume(false)` 只在内存 `silentVolumeOn=true` 才调 `restoreSilentVolumeIfNeeded()`；若残留 `PREF_SILENT_ACTIVE=true` 而内存标志为 false，域切到「出声」也不会解除旧系统媒体静音。
+- **修复**：
+  - `AudioRecv` 新增 `ignoreHostGain`/`setIgnoreHostGain(boolean)`；`effGain` 在该标志下把 `gainFor(host)` 视为 1.0，只乘 `zoneHostGain × localGain`；`ensureChannelReceiver` 创建域接收器时调用 `r.setIgnoreHostGain(zoneInDomain())`（域外听广播逻辑不变）。
+  - `zoneTick` 改为 `current = channelReceiver; hasReceiver = current != null; listening = hasReceiver && current.isRunning();`，非运行态同样停止旧引用并重建（保留 `ensureChannelReceiver` 内 3 秒失败冷却）。
+  - `applySilentVolume(false)` 同时检查 SharedPreferences `PREF_SILENT_ACTIVE`，任一为真都执行还原并清标记。
+- **回归**：`test_android_zone_output_silence_guards`（源码守卫 + `check_apk --release` 新符号 `setIgnoreHostGain/ignoreHostGain` 全命中）；Android Gradle `testDebugUnitTest assembleDebug` BUILD SUCCESSFUL；纯 JVM 113 项全 PASS；`check_apk --release` PASS（v2.112 / versionCode 141 / BUILD_TAG `b20261226e`，六处同哈希 `1CE6B419120A0098591AB27B47B0FAABCBE9D97B8187A3091B95909E31E2FF7B`，4,920,140 字节）。
+
+**验证/门禁（本轮实测）**：
+- PC 全量单测 **775 项 OK**；静态门禁 `compileall/check_ui_syntax/check_ui_residue/check_android_proto/check_page_js/check_volume_chain/check_quality_curves/check_multi_output/check_self_loop` 全 PASS。
+- `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（真实用户配置指纹 `e8874345a9034410` 前后一致）；`selftest_twonode` **44/44 PASS**；冻结版 `--webview-selftest` 全 true；Nuitka AVX-512(zmm) **0 条**。
+- **仍需现场确认**：因用户未提供故障当时具体设备/拓扑，本轮以代码审计 + 单元/冻结构建门禁 + 用户机配置只读证据定位并修复上述 7 条可导致「显示出声却无声」的链路；真机（尤其带旧 `channel_muted`、旧点对点低增益、声音总控域接收输出、端口占用后恢复）实测需用户升级 2.59.21 / 2.112 后现场确认。
+
+**交付**：
+- PC 安装包 **42,246,352 字节** SHA256 **`E5117266A2886E6D9B746F0CE30CEF0D008A829297B56C6DCD0D0FFB7E2BD3F5`**（`release\AudioMixing-v2.59.21-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致；仅安装版，未输出 zip/单文件）；归档 `版本备份\电脑端\v2.59.21-20261227-0012-域出声设备静音链路修复\成品\`（安装包 + 手机 2.112 APK）。
+- 手机 APK **4,920,140 字节** SHA256 **`1CE6B419120A0098591AB27B47B0FAABCBE9D97B8187A3091B95909E31E2FF7B`**（v2.112 / versionCode 141 / BUILD_TAG `b20261226e`；六处一致）。
+- 桌面清理：旧 `AudioMixing-v2.59.20-安装版.exe` 已搬入 `回收站\20261227-001200__AudioMixing-v2.59.20-安装版.exe`（归档保留）；用户运行中的 `E:\AudioMixing\AudioMixing.exe` 未触碰，未擅自安装覆盖。
+
+## 2026-12-26 PC 2.59.20 / 手机 2.111（隐藏问题审计修复 + 工具/产品 TEMP 治理 + 旧残留清理）
+
+### BUG-20261226-12 / PC 2.59.20：工具脚本长期在 `%TEMP%` 留垃圾
+- **位置**：`tools/check_page_js.py`（`check_url()`）；`tools/capture_ui_screenshots.py`（`_launch_browser()`/`main()`）；`tools/audit_leftovers.py`。
+- **现象/根因**：① `check_page_js.py` 每次直接写 `%TEMP%\audiomixing-page-N.js` 从不删除，且文件末尾重复两份 `if __name__ == "__main__"`；② `capture_ui_screenshots.py` 启动无头 Chrome/Edge 时继承了系统 `TEMP/TMP`，组件更新/CRX 产生 `scoped_dir*`/UUID `.tmp`，只 terminate 主进程还会留下子进程与 profile 删不干净。
+- **修复**：`check_page_js.py` 改为 `tempfile.TemporaryDirectory(prefix="audiomixing-page-")` 并在 `with` 结束时自动删除，删除重复 `__main__`；`capture_ui_screenshots.py` 新增 `--disable-component-update/--disable-background-networking/--disable-default-apps/--disable-sync`，把子进程 `TEMP/TMP` 指向 `profile/chrome-tmp`，`finally` 关 CDP → Windows `taskkill /F /T /PID` 收进程树 → `rmtree(profile)`；`audit_leftovers.py` temp 清理清单补 `audiomixing-firewall.bat/.result`。
+- **回归**：实测 `python tools\check_page_js.py` 后 `%TEMP%\audiomixing-page-*` 为空；实测 `_launch_browser` 真实 Chrome 启动/收进程树/profile 清理后系统 TEMP 新增 0 项。
+
+### BUG-20261226-13 / PC 2.59.20：产品自身把蓝牙助手/防火墙批处理写进 `%TEMP%`
+- **位置**：`audiomixing/bluetooth.py`（`_default_state_dir()` / `_STATE_DIR`）；`audiomixing/tray.py`（`_runtime_state_dir()` / `firewall_result_path()` / `add_firewall_rules()`）。
+- **现象/根因**：`_STATE_DIR` 固定 `Path(tempfile.gettempdir())/"audiomixing-bt"`，蓝牙助手脚本/keep/pid/status/heartbeat 长期落在 TEMP，Windows 清理 TEMP 会丢文件导致蓝牙保持断开；防火墙放行批处理/结果 `audiomixing-firewall.bat/.result` 也写 TEMP，用户清理后诊断轮询失效。
+- **修复**：蓝牙状态目录改为 `AUDIOMIXING_HOME`（测试/沙箱）优先 `<home>/bluetooth`，正式环境 `%LOCALAPPDATA%\Audio Mixing\bluetooth`；防火墙批处理/结果改为 `%LOCALAPPDATA%\Audio Mixing\firewall.bat/.result`（`_runtime_state_dir()` 统一，回退 `APPDATA`/用户目录）；旧 `%TEMP%\audiomixing-bt` 不再由新版本创建。相关测试改为 patch `_runtime_state_dir` 到临时目录，避免测试写用户本地目录。
+- **回归**：`test_runtime_state_paths_stay_out_of_temp`（默认不落 TEMP、沙箱随 AUDIOMIXING_HOME）；相关防火墙批处理测试全部使用临时目录并断言结果路径写入批处理。
+
+### BUG-20261226-14 / PC 2.59.20：刷新页面重复弹「首次安装完成 / 更新安装完成」
+- **位置**：`audiomixing/webui.py`（`AudioMixingApi.build_info()`）。
+- **现象/根因**：`install` 状态在实例构造时从一次性 marker 读入后一直保留在 `self.install_state`，每次 `/api/status` 都携带 `build["install"]`；前端虽有一次 toast 标记，但页面刷新/重新打开会再次弹提示，违背「只提示一次」。
+- **修复**：`build_info()` 返回 `install = dict(self.install_state)` 后立即清空 `self.install_state = {}`，只有第一次状态请求带 `install`；marker 仍由 `consume_install_state()` 启动时消费删除。
+- **回归**：`test_webui_consumes_install_state_and_exposes_first_update_message` 增加第二次 `api.build_info()["install"] == {}` 断言。
+
+### BUG-20261226-15 / PC 2.59.20：安装器首次/更新判定在改安装目录时不一致
+- **位置**：`tools/build_nuitka.py`（`installer_script()` 的 `DetectInstallMode`、`FinishCreate`）。
+- **现象/根因**：旧 `DetectInstallMode` 在欢迎页按当时默认 `$INSTDIR` 判定，用户若在目录页改选其他目录，完成页文案未重新判定；且只检查目标目录 exe/uninstall，不认本机已有旧安装记录，可能欢迎页显示「更新」而完成页/marker 是「首次」，或反之。
+- **修复**：`DetectInstallMode` 优先查目标 `$INSTDIR\AudioMixing.exe`/`uninstall.exe` → update；否则读 HKCU `Software\Audio Mixing Project\Audio Mixing\InstallDir` 和 Uninstall `DisplayVersion`，任一非空也统一按 update（即使这次改选新目录），旧版本号非空时写入 `$OldVerText`；`FinishCreate` 展示前再次调用 `DetectInstallMode`；Section 安装段保留再次判定，保证欢迎/完成/`install_state.ini` 一致。
+- **回归**：NSIS 脚本断言新增 `ReadRegStr InstallDir/DisplayVersion` 与 FinishCreate 先检测；临时目录静默实测：清旧注册记录→首次 marker `mode=first`；有旧注册记录但改选新目录→`mode=update previous_version=2.59.20`；无注册记录但目标目录有旧 exe→`mode=update`；`版本管理` 仅留 `AudioMixing-v2.59.20-安装版.exe` 且哈希一致；测试后恢复用户注册表（InstallDir `E:\AudioMixing`、Uninstall 2.59.19、Run）与桌面/开始菜单快捷方式，真实配置指纹未变。
+
+### BUG-20261226-16 / 手机 2.111：有自动化/远端自动收听但后台服务缺失会被 ROM 冻结
+- **位置**：`android/.../MixService.java`（`instanceRunning`/`isRunning()`/`onDestroy`）；`android/.../MainActivity.java`（`refresh()` 按需检查）。
+- **现象/根因**：2.110 去掉 `enterMain()` 无条件 `safeStart()` 后，只有手动点击监听/送声/蓝牙/进域才启动前台服务；若用户靠自动化规则或远端自动收听，服务不在时无前台服务/WakeLock，息屏/切后台容易被 ROM 冻结。
+- **修复**：`MixService` 新增静态 `isRunning()`（onCreate true / onDestroy false）；`MainActivity.refresh()` 每 1 秒节流检查 `!engine.stoppedByUser() && engine.hasActiveWork() && !MixService.isRunning()` 时调用 `MixService.safeStart(this)`，覆盖自动化/远端自动收听等后台工作，同时避免 150ms 每拍查 SharedPreferences。
+- **回归**：`test_android_211_user_stop_and_on_demand_service_guards` 静态守卫 + 2.111 APK 符号门禁 `isRunning`；Gradle 构建通过（真机后台保活仍需现场验证）。
+
+### BUG-20261226-17 / 手机 2.111：通知「停止并关闭」/划掉后界面立刻又把引擎拉起来
+- **位置**：`android/.../Engine.java`（`stoppedByUser`/`start()`/`markStoppedByUser()` 及 `setBtWant/setListening/setSending/setBroadcasting/setZoneOn/setZoneState`）；`android/.../MixService.java`（`ACTION_STOP`）；`android/.../MainActivity.java`（`refresh()`）。
+- **现象/根因**：`MixService.ACTION_STOP` 调用 `engine.stop()` 后，若 Activity 仍在前台，150ms 一次的 `refresh()` 看到 `!engine.isStarted()` 立即 `engine.start()`，形成「通知已关、引擎又重启」。
+- **修复**：Engine 新增逻辑停止标记 `stoppedByUser`：`ACTION_STOP` 先 `markStoppedByUser()` 再 `stop()`；`refresh()` 只有 `!stoppedByUser()` 才自动恢复发现，且按停止标记禁止自动拉起服务；`start()` 清标记；用户再次操作（监听/送声/广播/蓝牙/域或重新进入 App 调 `enterMain()->start()`）会清除标记并重新开始。
+- **回归**：同一静态守卫测试断言 `stoppedByUser/markStoppedByUser`、`ACTION_STOP` 调用顺序与 `MainActivity` 守卫；`check_apk --release` 新增符号 `stoppedByUser/markStoppedByUser/isRunning` 全命中。（Android 真机通知栏行为仍需现场确认。）
+
+### 清理记录（用户批准：2026-12-26）
+- 仅清理 `%TEMP%` 中 2026-12-26 之前遗留的旧 Chrome/测试无头残留：`HeadlessChrome*` 2 项、`scoped_dir*` 43 项、UUID `.tmp` 85 项，共 130 项 **1,677.0 MB**，逐个按精确文件名 rename 隔离后删除，0 失败；未触碰当日文件、其他软件目录及 `onefile_*`。
+- 旧 `%TEMP%\audiomixing-bt`（2.59.20 前版本遗留的 `413c8ee62e25.ps1` + 0 字节 `audio-heartbeat`）确认无活跃助手进程后删除；新版本蓝牙目录改为 `%LOCALAPPDATA%\Audio Mixing\bluetooth`。
+- 未删 `XiaomiClipboard/workbuddy/trae-cn/oopz/vscode/baidu/wps` 等其他软件 TEMP，未杀 `msedge` 或其他用户进程。
+
+**验证/门禁（本轮实测）**：
+- PC 全量单测 **772 项 OK**（新增 2 项回归）；静态门禁 `compileall/check_ui_syntax/check_ui_residue/check_android_proto/check_page_js/check_volume_chain/check_quality_curves/check_multi_output/check_self_loop` 全 PASS。
+- Android：Gradle `testDebugUnitTest assembleDebug` BUILD SUCCESSFUL；纯 JVM 探针 113 项全 PASS；`check_apk --release` PASS（v2.111 / versionCode 140 / BUILD_TAG `b20261226d`；六处同哈希 `27580BB8EB8B7CAA7BC1D0690E820319A5293DBC6DD65BF031DD8FA29805B70D`，4,920,140 字节）。
+- `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（真实配置指纹 `b4ddfaa4eee849e4` 前后一致）；`selftest_twonode` **44/44 PASS**；冻结版 `--webview-selftest` 全部 true；Nuitka AVX-512(zmm) **0 条**。
+- **仍需现场确认**：手机真机划掉通知/「停止并关闭」后界面不自动重启、自动化/远端自动收听后台按需前台服务在不同品牌 ROM 的保活表现；安装器 GUI 欢迎/完成页两套文案的逐页鼠标视觉（本轮完成脚本逻辑/静默 marker 实测，未逐页截图）。
+
+**交付**：
+- PC 安装包 **42,244,246 字节** SHA256 **`D1CC311D7F2C82CACC7FBD433F504816E424022B824E5C227A931D8C174CF4AD`**（`release\AudioMixing-v2.59.20-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致；仅安装版，未输出 zip/单文件）；归档 `版本备份\电脑端\v2.59.20-20261226-2348-隐藏漏洞修复与工具TEMP清理\成品\`（安装包 + 手机 2.111 APK）。
+- 手机 APK **4,920,140 字节** SHA256 **`27580BB8EB8B7CAA7BC1D0690E820319A5293DBC6DD65BF031DD8FA29805B70D`**（v2.111 / versionCode 140 / BUILD_TAG `b20261226d`；六处一致）。
+- 桌面清理：旧 `AudioMixing-v2.59.19-安装版.exe` 已搬入 `回收站\20261226-234800__AudioMixing-v2.59.19-安装版.exe`（归档保留）；用户运行中的 `E:\AudioMixing\AudioMixing.exe` 未触碰，未擅自安装覆盖。
+
+## 2026-12-26 PC 2.59.19 / 手机 2.110（安装器区分首次/更新安装 + 手机断网自动退域 + 通知可关闭）
+
+### BUG-20261226-10 / 手机 2.110：手机断开 WiFi（无其他局域网链路）不会自动退出域
+
+**位置**：`android/.../Engine.java`（`startZoneNetworkWatchLocked/stopZoneNetworkWatchLocked/hasUsableLanFace/checkZoneLanWatch/takeZoneAutoExitMessage/hasActiveWork`、`silentVolumeTick` 调用检查）、`NetPick.java`（`isLanKind/shouldExitDomain`）、`MainActivity.java`（`refresh` 弹 toast、进入域时启动服务）、`NetPickTest.java`、`MixService.java`（按需服务/自动收通知）。
+
+**现象 / 根因**：用户反馈手机断开 WiFi 后域仍保持打开。旧代码只有用户手动关闭、私域服务端失联/被踢/被关才改域状态；私域主离线只走 `backToPublicLocked()`（退回公域）而不是退出域；公域没有任何断网检测；`checkWifiAutomation()` 每 2 秒读 WiFi 只驱动自动化规则，不会碰域。
+
+**修复（手机 2.110）**：
+- `Engine` 注册 `ConnectivityManager.NetworkCallback`（分别监听 `TRANSPORT_WIFI`/`TRANSPORT_ETHERNET`/`TRANSPORT_USB=8`），请求生命周期随 `Engine.start()/stop()` 注册/注销；并在 `silentVolumeTick()`（100ms 小步）用 500ms 节流 + `NetBind.faces("auto")` 做兜底枚举，过滤 VPN/蜂窝，USB 网卡名（usb/rndis）与 Ethernet transport 都认。
+- 判定：`zoneOn || zoneState > 0` 时，只要仍有任一 `wireless/usb/wired` 局域网 IPv4 face 就重置；全部缺失满 `NetPick.DOMAIN_EXIT_DELAY_MS=2000ms` 后执行**完整退出域**（私域服务端 `kickAllMembersLocked("局域网已断开")`、成员 `sendZoneLeaveLocked`、清邀请/申请/主/端口、`exitZoneLocked()` 停域接收/信标并恢复源/送声/静音状态），设置 `zoneApplyError` 且主界面 `refresh()` 取走一次性 toast「局域网已断开，已自动退出域」；网络恢复后**不自动重新进域**。
+- WiFi 断开但 USB/有线仍连着的场景不退出域；蜂窝数据/VPN 不算可用局域网。
+
+**验证**：`javac/java` 直接跑 `NetPickTest` **21/21 PASS**（新增 `isLanKind` wireless/usb/wired vs cellular/other、未满 2 秒不退、满 2 秒且无局域网才退、仍有 USB/有线不退、域外不触发）；Gradle `testDebugUnitTest assembleDebug` BUILD SUCCESSFUL；`check_apk --release` PASS；真机断网/域状态刷新需现场确认（本轮不改真机）。**仍需现场验证**：手机开域时关闭 WiFi（无 USB）约 2-4 秒内退出域并 toast，开 USB 网络共享时关 WiFi 不退域，WiFi 恢复不自动重进。
+
+### BUG-20261226-11 / 手机 2.110：手机通知无法关闭（应用常驻通知 + 系统屏幕共享通知）
+
+**位置**：`MixService.java`（`ACTION_RELEASE_PROJECTION`、`keepEngineOnDestroy`、`tick` 空闲收通知、`build` 通知动作/ongoing/deleteIntent、`updateNotification` 投影状态变化）、`MainActivity.java`（`enterMain` 移除无条件 `safeStart`；监听/送声/蓝牙/域按需 `safeStart`；权限页「共享屏幕读取」新增「关闭屏幕共享（释放授权）」；onDestroy 停止引擎）、`Engine.java`（`hasActiveWork`、`closeScreenShareByUser`）。
+
+**根因**：① `MixService.build()` 用 `.setOngoing(true)`+`startForeground()`，且 `MainActivity.enterMain()` 一打开就无条件 `MixService.safeStart()`，空闲也常驻；系统/ROM 对前台服务通知能否划掉不同（Android 13+ 与旧 ROM/厂商策略差异），且没有显眼的关闭按钮。② `屏幕共享中` 是系统给 `MediaProjection` 的强制提示，2.61 起为了只授权一次长期持有且 `releaseProjectionIfIdle()` 为空操作，系统提示只能由系统停止或释放授权消失，应用无法划掉。
+
+**修复（手机 2.110，按用户确认口径：保留长期授权 + 手动关闭按钮）**：
+- App 通知按需：`enterMain()` 不再无条件启动服务；新增 `Engine.hasActiveWork()`（域/送声/收听/广播/蓝牙统计/自动化规则）在服务 tick 每 3 秒检查，空闲时停止前台/移除通知/`stopSelf()`，用 `keepEngineOnDestroy` 避免 `onDestroy` 误停引擎；开始监听/送声/蓝牙/进入域时调用 `MixService.safeStart()`。
+- 通知 `.setOngoing(false)` + `.setAutoCancel(false)` + `.setDeleteIntent(ACTION_STOP)`，用户划掉通知即停止服务/引擎并清理；Actions 改为「停止并关闭」，有投影时追加「关闭屏幕共享」（`ACTION_RELEASE_PROJECTION`）；`updateNotification` 同时比较投影状态变化以刷新动作。
+- `Engine.closeScreenShareByUser()`：释放 `MediaProjection`（`releaseProjection()`）、写原因、若正在用投屏采本机声音则 `SourcePolicy.afterPlaybackLost` 停采（**不自动改用麦克风**），界面/通知提示下次需重新授权；权限页卡片 `ok` 时提供手动按钮；系统「屏幕共享中」通知随授权释放消失。
+
+**验证**：Gradle `testDebugUnitTest assembleDebug` 成功（`MixService`/`MainActivity`/`Engine` 编译通过）；`check_apk --release` 新增符号 `takeZoneAutoExitMessage/closeScreenShareByUser/hasActiveWork/ACTION_RELEASE_PROJECTION/zoneNetCallback` 全命中；APK 权限仍 18 项、无敏感权限；**仍需真机现场验证**：空闲不显示通知、划掉通知停止后台、通知「停止并关闭」、权限页/通知「关闭屏幕共享」后系统通知消失且采音停止、不同品牌 Android 通知栏行为。
+
+### FEATURE-20261226-01 / PC 2.59.19：安装器区分首次安装 / 更新安装
+
+**位置**：`tools/build_nuitka.py`（`installer_script`：`DetectInstallMode`、`nsDialogs` 自定义 `WelcomeCreate/WelcomeLeave/FinishCreate/FinishLeave`、`install_state.ini` 写入）、`audiomixing/uninstall.py`（`read_install_state/consume_install_state`）、`audiomixing/webui.py`（`AudioMixingApi.__init__` 消费 marker、`build_info()["install"]`）、`audiomixing/ui/index.html`（`installStateNotified` 一次 toast）、`tests/test_audiomixing.py`。
+
+**实现**：
+- 安装器 `DetectInstallMode`：目标 `$INSTDIR\AudioMixing.exe` 或 `uninstall.exe` 存在 → update，读取旧 `DisplayVersion`；`$INSTDIR` 为空时回退注册表旧 `InstallDir` 检查；Section 开始时在最终目录再检测一次。自定义欢迎/完成页两套文案：首次「安装 乐桥AUDIO MIXING / 首次安装完成」，更新「更新 乐桥AUDIO MIXING / 更新完成（从旧版本 vX 更新到 v新）」；保留 MUI 目录/安装页/中文/静默 `/S` 跳过自定义页。
+- 安装段写 `$INSTDIR\install_state.ini`（`mode=first|update`、`previous_version`、`version`）；程序启动 `AudioMixingApi`（仅安装版）`consume_install_state()` 读取一次并删除 marker，`build_info()["install"]` 返回 `mode/previous_version/version/message`（首次安装完成 / 更新安装完成：已从旧版本更新到新版本（个人配置已保留）），同时 `node.note`；前端首次渲染版本区 toast 一次。`read_install_state` 兼容 NSIS UTF-16LE BOM / UTF-8，无效 marker 忽略不删。
+- **实测**：临时中文+空格目录静默安装 rc=0，首次 marker `mode=first`、更新复用 `mode=update previous_version=2.59.19`、从 `版本管理` 内运行自身 rc=0 仍 update 且版本管理只剩当前安装包哈希一致；测试前后备份并恢复用户注册表 InstallDir/Uninstall/Run 与桌面/开始菜单快捷方式（确认 InstallDir 仍 `E:\\AudioMixing`、快捷方式仍在）；单元测试新增 marker 解析/一次性消费/无效忽略/WebUI `build_info` 首次与更新提示/NSIS 脚本断言。
+
+**验证 / 门禁（本轮实测）**：
+- PC 全量单测 `python -m unittest discover -s tests -q`：**770 项 OK**；Android 纯 JVM 探针：`NetPickTest` 21/21、`HostGateTest` 8/8、`ProtoTest` 21/21、`UsageNoticeTest` 34/34、`AutomationSharePolicyTest` 9/9、`WifiAutomationTrackerTest` 20/20（共 113 项）全 PASS。
+- 静态门禁 `compileall`、`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_page_js`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_apk --release` 全 PASS。
+- `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe`：**13/13 PASS**，真实用户配置指纹前后 `c5c553b9c026bc07` 一致；`selftest_twonode` **44/44 PASS**；冻结目录版 `--webview-selftest` 全部 true；Nuitka AVX-512(zmm) **0 条**。
+- **仍需现场验证**：安装器 GUI 欢迎/完成页两套文案视觉、反馈手机实机断 WiFi/USB 退域和通知关闭（不同品牌/Android 版本）行为。
+
+**交付**：
+- PC 安装包 **42,241,471 字节** SHA256 **`C72F08188BD2A3F9047F2142AA88195033A8EA2BA5629E955CB1C46E712D77E4`**（`release\AudioMixing-v2.59.19-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致；仅安装版，未输出 zip/单文件）；归档 `版本备份\电脑端\v2.59.19-20261226-2235-首次更新安装区分手机断网退域与通知关闭\成品\`（安装包 + 手机 2.110 APK）。
+- 手机 APK **4,920,140 字节** SHA256 **`C4D154860A597623B07B88357CEBF4C8CDD5D3B6DCB9582295F2AE3DC513B7D5`**（v2.110 / versionCode 139 / BUILD_TAG `b20261226c`；六处一致）。
+- 桌面清理：旧 `AudioMixing-v2.59.18-安装版.exe` 已搬入 `回收站\`（归档保留）；桌面手机 APK 保留当前 2.110 + 回退 2.109；用户运行中的 `E:\AudioMixing\AudioMixing.exe`（PID 44496）未触碰，未擅自安装 2.59.19 覆盖运行中程序。
+
+## 2026-12-26 PC 2.59.18（无 WebView2 Runtime 时不再静默退回 IE/MSHTML；音量反馈代码审计）
+
+### BUG-20261226-09：部分电脑新版界面显示成裸 HTML、一直停在「页面已下载，正在连接本机服务…」
+
+**位置**：
+- `audiomixing/native_window.py`：新增 `_version_tuple()`、`_detect_webview2_runtime()`、`webview2_runtime_status()`；`NativePanel.create()`、`NativePanel.run()`、`run_selftest()`。
+- `audiomixing_launcher.py`：原有 `NativePanel.create()` 返回 False → `open_monitor()` 回退 Edge 应用模式路径（本次复用，不改默认值）。
+
+**现象 / 用户反馈（2026-12-26 QQ 群截图）**：
+- 用户发图显示窗口里页面无样式：标题、所有按钮全部竖排平铺，顶部一直显示「乐桥AUDIO MIXING 页面已下载，正在连接本机服务…」；并说「有电脑正常，有电脑显示成这样」。
+- 对照代码：这正好是旧 IE/MSHTML 引擎不支持现代 CSS/JS 的表现。
+
+**根因（静态证据 + 调用链，已证实）**：
+1. `NativePanel.run()` 虽然调用 `webview.start(gui="edgechromium")`，但 pywebview `webview/platforms/winforms.py` 在模块导入时先执行 `is_chromium = not is_cef and _is_chromium() and forced_gui_ != 'mshtml'`；`_is_chromium()` 需要 `.NET Framework >= 4.6.2` + `EdgeUpdate\Clients\{F3017226-...}` 中 WebView2 Runtime >= 86.0.622.0。
+2. 不满足时 pywebview **不抛异常**，直接 `from . import mshtml as IE` 退回 IE 引擎；`webview.start()` 正常返回，`NativePanel.run()` 返回 True，导致我们启动器里「原生窗口失败回退 Edge 应用模式」的兜底永远不会触发。
+3. 缺 WebView2 的电脑就会显示无样式裸 HTML + 脚本不跑，而装有 WebView2 的电脑正常 —— 与用户「有电脑正常，有电脑显示成这样」一致。
+
+**修复（仅 PC 2.59.18；Android 2.109 未改）**：
+- `native_window.py` 新增 `webview2_runtime_status()`：按与 pywebview 相同的注册表判据预检 .NET Framework >= 4.6.2、HKCU/HKLM（64 位 Python 的 WOW6432Node）EdgeUpdate 的 WebView2 Runtime/Beta/Dev/Canary 版本 >= 86.0.622.0。
+- `NativePanel.create()` 在 `import webview` 之前预检；不可用时记录 `last_error`（如「WebView2 不可用：未检测到 Microsoft Edge WebView2 Runtime」）并返回 False，启动器按原有逻辑改走 `open_monitor()` Edge 应用窗口（Edge 不存在则原默认浏览器兜底）。
+- `NativePanel.run()` 再做一次预检双重保险；不可用时清理窗口并返回 False，绝不允许进入 MSHTML；`run_selftest()` 失败时输出 `last_error` 便于现场排查。
+- 未改 WebUI、音频链路、协议、更新机制、默认值；不主动安装/下载 WebView2 Runtime（不修改系统组件）。
+
+**回归测试**：
+- `tests/test_audiomixing.py::TestNativeWindowAndInstaller::test_native_panel_refuses_ie_fallback_when_webview2_runtime_missing`：模拟无 WebView2 → `create()` 返回 False、不调用 `webview.create_window`、`last_error` 含原因、版本比较边界。
+- `test_native_panel_uses_webview2_and_persists_data_outside_temp` 固定预检为可用，避免依赖测试机注册表。
+- 全量单测 **768 项 OK**（2.59.17 为 767，新增 1 项）；`TestNativeWindowAndInstaller` 11 项 OK。
+
+### 审计-20261226-01：2.59.8→2.59.18 音量/增益相关代码检查（用户诊断包暂无法获取）
+
+**背景**：反馈用户说「这个新版的音量需要另外调增益，之前的不增益也够大声」，用户原本用的是 **2.59.8**；暂时拿不到诊断包，要求先检查昨晚（2.59.9→2.59.18）牵扯的代码。
+
+**审计结论（已证实/否定的范围）**：
+- **PC 端 2.59.9→2.59.18 未改音量/增益算法、路由默认 gain、`channel_gain`、`zone_local_gain`、采集/播放链路**：2.59.9 仅 UI 宽度/滚动条；2.59.10 多链路地址与 Android socket 绑定；2.59.11 PC 域跨网段中继 + Android 默认送声档位改静音档；2.59.12 构建启动；2.59.13 WebView2 窗口；2.59.14 安装器；2.59.15 使用须知；2.59.16 收款码；2.59.17 更新机制/路径/后门；2.59.18 WebView2 预检回退。
+- PC `_volume_factor_for()` 对手机 `vol_source=external/silent` 均保持系数 1.0；`config.py` 默认 `channel_gain=1.0`、`zone_local_gain=1.0`、路由默认 `gain=1.0` 未变；`tools/check_volume_chain.py` 与 `tools/check_quality_curves.py` PASS。
+- **唯一与音量直接相关的夜间改动在 Android 2.108（包含于 2.109）**：默认送声档位由外放档(1)改为静音档(2)（`Engine.sendModePref=2/loadSendMode()/effectiveSendMode()`）；静音档在已配对无线调试时默认走 Elevated REMOTE_SUBMIX 采集（`AudioSend.applyVolumePolicy()` 用 `elevatedAtten`/`streamCurveAmplitude` 校准换算；非 Elevated 走 MediaProjection + `ADJUST_MUTE` + `last_nonzero` 媒体音量乘数），且手机音量键在纯送声时被 `volumeKeysControlSend()` 拦截为 `sendKeyVolume`（0..1，默认 1.0 无法再增大）。若 2.59.8/手机 2.106 用户升级后感觉手机→电脑变小声，优先怀疑静音档/Elevated 校准 k 或媒体音量乘数/音量键语义变化，需旧新诊断包（`raw_peak`/`post_peak`/`total_q14`/`elevated_atten_k`/`send_mode`/媒体音量）才能最终定位。
+- **本次按用户要求只做 PC 2.59.18，不修改 Android 2.109**；PC 端不擅自增加全局增益补偿（会破坏「两端合计只乘一次」并有削波风险）；待后续 Android 版本或取得诊断包后再核对静音档/Elevated 输出与音量键交互。
+
+**验证 / 门禁（本次实测）**：
+- PC 全量单测 `python -m unittest discover -s tests -q`：**768 项 OK**；`TestNativeWindowAndInstaller` 11 项 OK。
+- `compileall`、`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_page_js`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_apk --release`（2.109 未改）全 PASS。
+- `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe`：**13/13 PASS**，真实用户配置指纹前/后 `c2b700d9efd2814e` 一致；`selftest_twonode`：**44/44 PASS**；`--webview-selftest` 目录版全部 true（本机有 WebView2 Runtime 159.0.4402.55，`webview2_runtime_status()` 实测返回 `(True, 'WebView2 Runtime 159.0.4402.55')`）；Nuitka AVX-512(zmm) **0 条**。
+- 缺 WebView2 的回退逻辑由单测模拟 `webview2_runtime_status()=(False, ...)` 实测 `create()` 返回 False、不调用 `webview.create_window`、`last_error` 写原因；**没有真机卸载 WebView2 实测回退窗口**（不擅自动系统组件），需在反馈用户那台缺 WebView2 的电脑上安装 2.59.18 现场确认。
+
+**交付**：
+- PC 安装包 **42,234,859 字节** SHA256 **`D7480433992C580FB6039F33F81F307C80C56B889D8DF680F1D00C794025683C`**（`release\AudioMixing-v2.59.18-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致；仅安装版，未输出 zip/单文件）。
+- 归档：`版本备份\电脑端\v2.59.18-20261226-1448-无WebView2时回退Edge应用窗口与音量审计\成品\`（安装包 + 2.109 APK）。
+- 手机 APK 未改：2.109（4,903,756 字节 SHA256 `A68F4C5ECD08E30D41CB7F95C4B58E9FDCD213BB286BDD5C0B8EAC91F3C73705` 六处一致）。
+- 桌面清理：旧 `AudioMixing-v2.59.17-安装版.exe` 已搬入 `回收站\`（版本备份保留），桌面新增 2.59.18 安装版。
+- **未覆盖用户正在运行的 `E:\AudioMixing\AudioMixing.exe`（PID 28036，2.59.17）**：按红线未安装/未结束该进程；由用户退出旧版后运行桌面 `AudioMixing-v2.59.18-安装版.exe` 覆盖安装。`E:\UAudioMixing` 旧目录保留未删。
+
+## 2026-12-26 PC 2.59.17（版本管理完整安装包更新 + 安装路径修正 + 版本号三连点支持作者后门）
+
+### BUG-20261226-08：安装版局域网更新仍按「单 exe 替换」处理，更新后程序缺依赖、快捷方式/卸载信息不更新；更新包写 C 盘；本机安装目录带多余 U
+
+**位置**：
+- `audiomixing/updater.py`：`UpdateManager.serving_package_path/manifest/check_once/install_pending/_load_pending`（旧 `build_install_script/spawn_helper` 已删除）
+- `audiomixing/webui.py`：`AudioMixingApi._version_manager_root/__init__/update_manifest/install_update`、`_Handler._send_update_package`、`GET /api/update/manifest`、`POST /api/update/install`
+- `audiomixing/ui/index.html`：`renderVersion/installUpdate`、`#settingsVersion` 版本提示区、`#versionTag/#verline`、`onVersionNumberClick/openSupportBackdoor/loadSupportState`
+- `tools/build_nuitka.py`：`installer_script()` 安装段
+- 本机路径：注册表 `HKCU\Software\Audio Mixing Project\Audio Mixing\InstallDir`、桌面/开始菜单 `Audio Mixing.lnk`、`HKCU\...\Run\AudioMixing`
+
+**现象 / 根因**：
+1. 2.59.13 起电脑版是 Nuitka `--standalone` 目录版（`AudioMixing.exe` 离开同目录 DLL/扩展/`ui`/`webview` 无法运行），但 2.59.16 旧更新仍把运行中的 `AudioMixing.exe` 当「更新包」发给低版本，低版本下载到 `%APPDATA%\AudioMixing\updates`，点「确认安装并重启」由 PowerShell 只替换单个 exe 并重启：新 exe 仍留在旧目录依赖里才勉强能跑，独占复制 exe 到空目录实测 `--version` 报 `ImportError`；桌面/开始菜单快捷方式、HKCU 卸载信息仍是旧版本；旧目录里还可能残留旧安装包。用户确认放弃兼容旧免安装包，改为完整安装包方案。
+2. 旧更新包/待安装记录持久化在 C 盘 `%APPDATA%\AudioMixing\updates`，不符合「除用户配置外不往 C 盘放持久更新文件」。
+3. 本机安装目录是历史自定义路径 `E:\UAudioMixing`，注册表/快捷方式/Run 都指向旧路径；旧版进程 PID 33396 正在运行占用该目录。
+4. 支持作者入口正常要实际运行累计满 48H 才显示，测试阶段无法提前验证弹窗与二维码界面，需会话内测试后门。
+
+**修复（仅 PC 2.59.17；Android 未改仍 2.109 / versionCode 138 / BUILD_TAG `b20261226b`）**：
+- **安装器写版本管理**（`tools/build_nuitka.py`）：安装段 `CreateDirectory "$INSTDIR\版本管理"` → 先 `Delete "$INSTDIR\版本管理\AudioMixing-v*-安装版.exe"` 和 `*.part` → `StrCpy $2 "$INSTDIR\版本管理\AudioMixing-v@VERSION@-安装版.exe"`；若 `$EXEPATH` 就是目标（从版本管理内运行安装器）跳过复制，否则 `${GetFileName} "$EXEPATH" $3` + `CopyFiles /SILENT "$EXEPATH" "$INSTDIR\版本管理"` 再按需 `Rename` 为规范名。只保留当前最高版本一份。
+- **更新管理器**（`audiomixing/updater.py`）：新增 `VERSION_DIR_NAME="版本管理"`、`UPDATE_PROTOCOL_HEADER="X-AudioMixing-Update-Protocol"`、`UPDATE_PROTOCOL_VERSION=2`、`installer_filename()`（`package_filename` 返回 `AudioMixing-v<ver>-安装版.exe`）、`is_installer_filename()`；`serving_package_path()` 默认回落 `self.dir / installer_filename(self.local_version)`；`manifest(protocol)` 只对 `protocol>=2` 返回 `package_ready=true + kind="installer" + protocol=2`，旧客户端返回 `package_ready=false` 并保留 `phone` 字段；`check_once()` 仅接受 `protocol>=2 && kind=="installer"` 的高版本，带协议头下载到 `self.dir` 的 `.part`，大小+SHA256 校验通过后 `os.replace`，再 `_cleanup_old_installers(keep_filename=新文件名)` 只清理 `self.dir` 下 `AudioMixing-v*-安装版.exe` 旧包；`_load_pending()` 同版本时只删 `pending.json`、保留当前版本安装包；删除 `build_install_script/spawn_helper/install_pending`，新增 `verify_pending()`。
+- **WebUI**（`audiomixing/webui.py`）：安装版 `_version_manager_root()` 返回 `<exe所在目录>\版本管理`（源码/测试返回 None，走 `updates_root`/配置隔离目录，不写源码目录）；`UpdateManager` 用该目录保存 pc 安装包/pending（手机 APK 缓存也随 `self.dir` 不再写 C 盘更新目录）；`GET /api/update/manifest` 按请求头传 protocol；`GET /api/update/package` 未带新协议头返回 426；`POST /api/update/install` 仅本机，调用 `verify_pending()` 复核大小+SHA256 后只 `subprocess.Popen(["explorer.exe", "/select,<路径>"])` 定位安装包，返回 `opened/version/filename/path/message`，不替换 exe、不退出、不再轮询重启。
+- **前端**（`audiomixing/ui/index.html`）：提示改成「已收到更新安装包…SHA256 已校验…保存在版本管理」，按钮改「打开更新安装包」，成功只提示并保持页面；`#versionTag` 与 `#verline` 绑定 `onVersionNumberClick()`，1.5 秒内连点 3 次调用 `openSupportBackdoor()` 弹 `#supportPopupMask` 并 `#settingsSupport` 显示、`#supportBox` 展开；`supportBackdoorVisible` 防止 `loadSupportState()` 轮询/切回前台把卡片重新隐藏；不写 `ui_state.json`、不调用 `prompt-shown`、`supportPopupShownThisSession` 保持 false、不消耗 48H 只弹一次标记。
+- **本机路径修正**：按红线未杀运行中旧 PID 33396（`E:\UAudioMixing\AudioMixing.exe`），先用 2.59.16 安装包静默装到 `E:\AudioMixing` 并把 HKCU Run 改到 `"E:\AudioMixing\AudioMixing.exe" serve`；构建完成后再把 2.59.17 安装到 `E:\AudioMixing`，桌面/开始菜单快捷方式、InstallDir、卸载注册项均指向 `E:\AudioMixing`，`E:\AudioMixing\版本管理\AudioMixing-v2.59.17-安装版.exe` 哈希与交付安装包一致。旧 `E:\UAudioMixing` 在旧进程退出前保留，未删除。
+
+**验证 / 门禁（本次实测）**：
+- PC 全量单测 `python -m unittest discover -s tests -q`：**767 项 OK**（`Test20261219LanAutoUpdate` 改/增：新文件名、下载替换旧包、坏 SHA 保留旧包、重启恢复 pending、升级后保留当前安装包、旧协议 manifest 不 ready、无头 package 426、`verify_pending` 同大小篡改拒绝、WebUI 点击只调 `explorer.exe /select`；`TestNativeWindowAndInstaller` 断言版本管理 Create/Delete/CopyFiles/Rename；`TestUsageNoticeAndSupport` 断言后门函数/节点；新增 `_version_manager_root` 安装版/源码断言）。
+- 无头 Chrome CDP（源码沙箱临时 home）：点击 `#versionTag` 3 次 → `popup=true`、`settingsSupport` 样式显示、`supportBox` 显示；切到设置页 `pane=ver` 后 `settingsSupport/supportBox` computed `display:block`、收款码图 `complete=true naturalWidth=1170`、`supportPopupShownThisSession=false`，截图核对无破版；未写真实配置。
+- 安装器实测（自定义中文+空格临时目录）：首次静默安装 rc=0，`版本管理` 只有 `AudioMixing-v2.59.17-安装版.exe` 且 SHA256 等于交付包；放入伪造旧 `2.59.16` 包和 `.part` 后重装只剩 2.59.17；从 `版本管理` 内运行安装器自身 rc=0、自身保留哈希不变、旧假包被删。测试后已重新安装 2.59.17 到 `E:\AudioMixing`，注册表 InstallDir/Uninstall、Run、桌面/开始菜单快捷方式均为新路径。
+- 冻结版（临时安装目录）实测：无协议头 `manifest.package_ready=false` 且保留 `phone`；带 `X-AudioMixing-Update-Protocol: 2` 返回 `kind=installer`、`filename=AudioMixing-v2.59.17-安装版.exe`、size/SHA256 正确；无头 `/api/update/package` 返回 426；带头流式下载字节/哈希等于交付安装包；页面含后门与「打开更新安装包」。
+- `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe`：**13/13 PASS**，真实用户配置指纹前/后 `64a96ae02f6665e8` 一致；`selftest_twonode`：**44/44 PASS**；`--webview-selftest` 目录版全部 true（`storage_dir=E:\AudioMixing\webview-data` 的安装版自检亦全部 true）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_page_js`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_apk --release`（2.109 未改）全部 PASS；Nuitka AVX-512(zmm) **0 条**。
+
+**交付**：
+- PC 安装包 **42,225,945 字节** SHA256 **`F3F9661A21E59520B5D62D1BBB67DDFFB87BC45DD686D041D0087E5F0AB9267A`**（`release\AudioMixing-v2.59.17-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致；仅安装版，未输出 zip/单文件）。
+- 归档：`版本备份\电脑端\v2.59.17-20261226-0536-版本管理完整安装包更新与支持作者测试后门\成品\`（安装包 + 2.109 APK）。
+- 手机 APK 未改：2.109（4,903,756 字节 SHA256 `A68F4C5ECD08E30D41CB7F95C4B58E9FDCD213BB286BDD5C0B8EAC91F3C73705` 六处一致）。
+- 桌面清理：旧 `AudioMixing-v2.59.16-安装版.exe` 已搬入 `回收站\`（版本备份保留），桌面新增 2.59.17 安装版。
+- **边界/待现场确认**：用户正在运行的旧 `E:\UAudioMixing\AudioMixing.exe`（PID 33396）按红线未结束，保留到用户自行从托盘退出后删除旧目录；真机双电脑更新（高版本提供→低版本下载→用户点开资源管理器双击升级）本轮用本机临时安装目录+冻结版 HTTP 握手等价实测，真实双机 UI 点击需用户现场确认。
+
+## 2026-12-26 PC 2.59.16（支持作者收款码更换为固定 1 元，避免误付/黑产）
+
+### BUG-20261226-07：原支持作者收款码未固定金额，存在误付与被黑产利用风险
+
+**用户要求（2026-12-26）**：「收款码换一下，换成这两个每个码只收一块钱。避免黑产」；上传两张新图：支付宝固定 `¥1.00` 收款码、微信赞赏码。
+
+**根因 / 风险**：
+- 2.59.15 用的是旧的支付宝/微信支付收款码横幅，未限定金额；用户扫码后可自行输入金额，存在误付大额、被黑产冒用/勒索或二次传播的风险；
+- 原「微信支付」图与「支付宝」图文案未标明金额和赞赏用途。
+
+**修复（仅 PC 2.59.16；Android 未改仍 2.109 / versionCode 138 / BUILD_TAG `b20261226b`）**：
+- 替换 `audiomixing/ui/support-alipay.jpg` 为固定 `¥1.00` 支付宝收款码（158,649 字节 SHA256 `2EE6C0AAE12A191C804122A1005353F5673BFAAFF37109C5B3061A5FDBF6A81B`）；替换 `audiomixing/ui/support-wechat.jpg` 为微信赞赏码（69,434 字节 SHA256 `153883FEFAE7B4BA71392C8DE3AEF72958D8C5045382737320F13A10B61654CD`）。
+- `index.html` 支持作者区文案：支付宝/微信标题改为「支付宝（每次 1 元）」「微信赞赏码（每次 1 元）」，增加提示「每个收款码仅收 1 元，避免误付；仅电脑端展示，收款码为本地图片，不联网、不收集任何支付信息。」；入口位置/折叠/48H/只弹一次/只放「知道了」逻辑保持不变。
+- 版本：`audiomixing/__init__.py` `__version__` 2.59.15→**2.59.16**；`__phone_version__` 保持 2.109。
+
+**验证/门禁（本次实测）**：
+- 新增回归：`TestUsageNoticeAndSupport` 断言两张新图 SHA256 与提示文案存在；PC 全量单测 **767 项 OK**；`selftest_twonode` **44/44 PASS**；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_apk --release`（2.109 未改）全 PASS。
+- `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（配置指纹前/后 `64a96ae02f6665e8` 一致）；Nuitka AVX-512(zmm) **0 条**。
+- 冻结 2.59.16 目录版 exe 沙箱实测 `/` 含新标题和「每个收款码仅收 1 元」；`/support/alipay.jpg` 158,649 字节、`/support/wechat.jpg` 69,434 字节，SHA256 与源码一致。
+- 未操作真机/未做手机扫码支付测试（按规则不发起真实付款）。
+
+**交付**：
+- PC 安装包 **42,222,859 字节** SHA256 **`4579BB34943E5D0E0DC6585EDDCC59B3706CD96F4916166AED95E5560FCBACD7`**（`release\AudioMixing-v2.59.16-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致；仅安装版，未输出 zip/单文件）。
+- 归档：`版本备份\电脑端\v2.59.16-20261226-0449-支持作者收款码更换为固定1元\成品\`（安装包 + 2.109 APK）。
+- 手机 APK 未改：2.109（4,903,756 字节 SHA256 `A68F4C5ECD08E30D41CB7F95C4B58E9FDCD213BB286BDD5C0B8EAC91F3C73705` 六处一致）。
+- 桌面清理：旧 2.59.14/2.59.15 安装版与 2.108 APK 已移入回收站（版本备份保留），桌面只留 2.59.16 安装版与 2.109 APK。
+
+## 2026-12-26 PC 2.59.15 + 手机 2.109（使用须知首次启动/设置页 + 电脑端 48H 支持作者）
+
+### BUG-20261226-06：首次启动没有使用须知；设置页没有完整须知和作者信息；缺少自愿支持作者入口
+
+**用户反馈（2026-12-26）**：
+- 「我觉得还得添加一个使用须知」；首次启动只要简版：完全免费/收费均盗版、作者联系方式、所需必要权限、其他权限、配置文件位置；完整长篇放到设置页，首次启动按钮「我已阅读并同意」+「不同意退出」。
+- 联系方式：QQ `1012968310`、邮箱 `HAOP2922@GMAIL.COM`、GitHub `https://github.com/haop2922-ai/AudioMixing`，作者 `haop2922（HWHHYN）`。
+- 支持作者只做电脑端：藏在设置最底下、默认折叠手动展开；刚安装完全不显示；实际运行累计满 48 小时，且只在用户手动把界面切到前台时弹一次「你已经用了48小时了，设置最底下有一个支持作者。求求你了。就弹一次，下次不弹了。」；只放「知道了」；用上传的两张原图；手机端不放赞助。
+- 用户先确认“两端都做”，然后明确说“开始修改”。
+
+**根因 / 缺口**：
+1. 原软件没有首次启动须知与设置页完整须知；`index.html` / Android `MainActivity` 均无对应文案、按钮与阻断；Android 首启直接 `Engine.get/engine.start` 与 `MixService.safeStart`。
+2. 无电脑端实际运行计时与 48H 一次性提示状态；需独立于 `config.json` 的本地状态，不能污染用户配置。
+3. 前端设置页卡片若用 `class="card full"`，会被简洁档全局规则 `html:not(.fullui) .full{display:none}` 整块隐藏；本轮 eslint/CDP 实测发现并修正为 `class="card set-sec"`，否则用户升级后设置页根本看不到使用须知和支持作者。
+
+**修复（PC 2.59.15 + Android 2.109）**：
+- **PC 状态与接口**：新增 `audiomixing/usernotice.py`，状态写 `%APPDATA%\AudioMixing\ui_state.json`（`notice_accepted` / `support_seconds` / `support_prompt_shown`，不写 `config.json`）；`UsageTracker` 每 10s 累计实际运行（30s 落盘、退出 flush、睡眠跳变不计），由 `audiomixing_launcher.run_service()` 与 `cli.cmd_serve()` 启动并在 `stop_everything()` 停止。
+- **PC API（仅本机）**：`GET /api/notice`、`POST /api/notice/accept`、`POST /api/notice/decline`（回调 `on_exit_request`/`on_uninstall_exit` 停服务关窗后退出）、`GET /api/support`（`entry_visible/popup_pending/support_seconds/threshold_seconds`）、`POST /api/support/prompt-shown`；`/support/alipay.jpg`、`/support/wechat.jpg` 白名单提供原图。
+- **PC 页面（`audiomixing/ui/index.html`）**：首次启动全屏遮罩显示精简须知与两个按钮（同意后 `POST accept` 消失，不同意 `POST decline` 退出）；设置页最底部 `#settingsNotice` 完整长文（含 PC/Android 权限与配置位置、全部条款、联系方式）；`#settingsSupport` 初始 `display:none`，`/api/support` 显示后仍折叠（`#supportBox` 默认隐藏，`toggleSupportAuthor()` 手动展开），只在 `document.hasFocus()` 且可见（用户把界面切到前台/窗口打开）时弹一次 `#supportPopupMask`，展示后立即 `POST prompt-shown`，只有「知道了」；两张原图 `/support/alipay.jpg`、`/support/wechat.jpg`（`ui_data_args()` 自动打进安装包）。
+- **Android 2.109**：新增 `UsageNotice.java`（精简/完整中文文案、联系方式、`usage_notice_accepted`/`usage_notice_version`）；`MainActivity.onCreate()` 先判 `usageNoticeAccepted()`，未同意时只放占位视图并显示不可取消、拦截返回键的「使用须知」弹窗，同意写入 `audiomixing` SharedPreferences 后 `enterMain()` 才 `Engine.get/engine.start/MixService.safeStart/buildUi`；不同意 `finishAffinity()`；`onBackPressed` 未同意拦截、`onResume` 仅同意后启动 tick；设置页 `buildSettingsPage()` 底部加入 `buildUsageNoticeCard()` 完整长文。Android 无赞助入口、无 48H 计时。
+- **版本/门禁**：`audiomixing/__init__.py` `__version__` 2.59.14→**2.59.15**、`__phone_version__` 2.108→**2.109**；`android/app/build.gradle` versionCode 137→**138**、versionName 2.109、BUILD_TAG `b20261226b`；`tools/check_apk.py` 改 2.109 路径/版本并新增 `UsageNotice`、`usage_notice_accepted`、`usage_notice_version`、`showUsageNoticeDialog`、`buildUsageNoticeCard`、`usageNoticeAccepted` 等符号/类，同时校验 dex 内含联系方式。
+
+**验证/门禁（本次实测）**：
+- PC 全量单测 **767 项 OK**（新增 `TestUsageNoticeAndSupport` 5 项：状态独立、48H 阈值/只弹一次、API 本地行为、前后端元素/联系方式/原图打包、启动器/CLI 计时器接线；另修正原 `TestApkReleaseGate`/`TestTakeOverOldVersion` 的 2.109 APK）。
+- `selftest_twonode` **44/44 PASS**；静态门禁 `compileall`、`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_page_js` 全 PASS。
+- Android `:app:testDebugUnitTest`（新增 `UsageNoticeTest` **34/34**）、`:app:assembleDebug` BUILD SUCCESSFUL；`check_apk --release` PASS（2.109 / versionCode 138 / BUILD_TAG `b20261226b`，18 项权限一致，dex 含 QQ/邮箱/GitHub）。
+- `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（配置指纹前/后 `64a96ae02f6665e8` 一致）；Nuitka AVX-512(zmm) **0 条**；冻结目录版 `--webview-selftest` 全部 `ok/create/loaded/run/closed/x_hides/show_again=true`。
+- 冻结目录版 exe 沙箱实测 `/api/notice`（初始 false → accept true、生成 `ui_state.json`）、`/api/support`（初始隐藏、48H 后出现/待弹）、两张 `/support/*.jpg` 均 HTTP 200。
+- 无头 Chrome CDP 实测：首启遮罩显示、按钮文案正确、同意后遮罩消失且 `accepted=true`；置 48H 后 `window.focus()+loadSupportState()` 弹窗显示且文案/按钮「知道了」准确、`prompt_shown=true` 后不再待弹；设置页完整须知与支持作者卡片可见（修好 `.full` 被简洁档隐藏的问题）、支持作者默认折叠手动展开、两张原图 `complete/naturalWidth=1170/1280` 加载正常并截图复核。
+- 未在真机安装 Android 2.109 验证弹窗外观（按规则未操作真机）；Android 侧由 JVM 单测 + `assembleDebug` + `check_apk --release` 验证。
+
+**交付（测试阶段只输出安装版 + 当前 APK）**：
+- PC 安装包 **42,279,487 字节** SHA256 **`E61748E4C9D4604115EF8A013A826A94D3C614FB6BB0116D71D5B1929B4CBFA8`**（`release\AudioMixing-v2.59.15-安装版.exe` / `release\GOGO\` / 桌面 / 归档 四处一致；未输出 zip/单文件）。
+- APK **4,903,756 字节** SHA256 **`A68F4C5ECD08E30D41CB7F95C4B58E9FDCD213BB286BDD5C0B8EAC91F3C73705`**（`release\GOGO` / `release\` / `tools\installer_payload` / `audiomixing\ui` / 桌面 / 构建输出六处一致）。
+- 归档：`版本备份\电脑端\v2.59.15-20261226-0430-使用须知与电脑端48H支持作者\成品\`（安装包 + 2.109 APK）。
+- 桌面保留新 2.59.15 安装版与 2.109 APK；旧 2.59.14 安装版与 2.108 APK 作为上一代回退保留（归档已有）。
+
+## 2026-12-26 PC 2.59.13（WebView2 原生窗口 + 当前用户本地安装包；运行不再往 TEMP 解压垃圾）
+
+### BUG-20261226-04：窗口还是 Edge 应用窗；每次运行往 %TEMP% 解压、用户删不掉；软件没有本地安装/卸载入口
+
+**用户反馈（2026-12-26）**：「Flutter 原生应用窗口，我要这个。之后我们的软件也要本地安装吧。我怕你又在temp里乱扔垃圾，用户还删不掉。」
+
+**方案确认（AskUserQuestion 用户选择）**：
+- 窗口路线：**WebView2 原生窗口**（本机已有 WebView2 Runtime；现有网页面板 index.html 569KB / 121 处 `/api/` 交互全部复用；Flutter 本机未装 SDK 且需要重写全部前端，本轮不选）。
+- 安装范围：**当前用户安装**（`%LOCALAPPDATA%\Programs\AudioMixing`，无需管理员权限/UAC）。
+
+**根因（代码级 / 已证实）**：
+1. `audiomixing_launcher.open_monitor()` 一直用 `msedge.exe --app=<url>` 打开“应用模式窗口”——本质仍是独立浏览器进程，窗口识别要靠 EnumWindows + PowerShell、任务栏/托盘各一套。
+2. 桌面默认入口仍是 Nuitka **onefile**：每次双击都在 `%TEMP%` 创建 `onefile_<pid>_<随机>\` 解压全部载荷；正常退出会清，但崩溃/强杀/安全软件拦截时残留 (`%TEMP%\onefile_*`，此前现场累计过 181 个)，用户不知道能删、也删不干净。
+3. 没有安装器/卸载器：程序散落在桌面 exe，无开始菜单快捷方式、无 Windows「安装的应用」卸载项。
+4. 直接把 `pywebview` 打进包时，平台后端是运行期动态 import（`webview.platforms.winforms` / `edgechromium`），且 pythonnet/clr_loader 依赖 .NET 与 WebView2 互操作 DLL 的包内相对路径；不显式带模块+数据目录，冻结后会悄悄退回 Edge。
+
+**修复（PC 2.59.13；手机端未改仍 2.108）**：
+- **新增 `audiomixing/native_window.py`（`NativePanel`）**：主线程 `webview.create_window(..., confirm_close=False, width=1000,height=700,min_size=(760,520))` + `webview.start(gui="edgechromium", private_mode=False, storage_path=..., http_server=False, debug=False)`；本机 WebUI 继续提供页面与 121 个接口，前端零改动；加载完成回调写 `启动耗时: 打开原生监控窗（页面加载完成）`。
+  - 关闭语义：`window.events.closing` 中托盘可用时返回 `False` 取消关闭并用 `threading.Timer(0.02, hide)` 隐藏到托盘（不杀服务）；托盘不可用或托盘退出置 `_quitting` 后返回 `None` 真正关闭；`show()/hide()/close()` 可从托盘线程调用（内部切回 UI 线程）。
+  - **WebView2 数据目录不放 TEMP**：安装版（exe 位于 `%LOCALAPPDATA%\Programs\AudioMixing`）放 `<安装目录>\webview-data`，卸载器 `RMDir /r` 一并删除；便携版/单文件放 `%LOCALAPPDATA%\Audio Mixing\webview-data`，用户可在资源管理器直接看到并删除。
+  - 新增冻结自检入口 `AudioMixing.exe --webview-selftest <json>`（`run_selftest()`）：真实创建窗口→加载本地页→PostMessage WM_CLOSE 验证点 X 隐藏到托盘→`show()` 重新显示→`close()` 退出，结果写文件，不碰配置/单实例锁/运行中旧版。
+- **启动器 `audiomixing_launcher.py`**：
+  - `run_service()` 先 `node.start()`→`ui.start()`→后台电平表，再 `NativePanel.create("")`；成功则置 `_NATIVE_PANEL`、托盘放后台线程（`Tray(..., on_ready=...)`，托盘图标真正显示后才允许“点 X 隐藏到托盘”），主线程跑 `native_panel.run()` 消息循环；浮窗仍在后台线程后置启动；`stop_everything()` 统一停浮窗/面板/节点/蓝牙并可重入（`RLock`+`stopped`）。
+  - 原生窗口消息循环异常启动失败时记录日志并退回旧 Edge 应用窗口（`open_monitor`）保持可用；`NativePanel.create()` 失败（无 WebView2/pywebview 导入失败）也走原 Edge+主线程托盘回退路径。托盘退出/浮窗清理统一走 `overlay_holder`，避免 native 分支异常时浮窗残留。
+  - `open_monitor()` 优先 `_NATIVE_PANEL.show(page)`；第二次双击 exe 时，`_main()` 在服务已跑但无可见窗时调用 `_signal_running_instance_show()`：`FindWindowW("AudioMixingTrayWnd","Audio Mixing")` + `PostMessageW(WM_APP+2)` 通知托盘线程显示原生窗口（`tray.py` 新增 `WM_SHOW_PANEL` 与 `on_ready` 回调），不再多开 Edge/第二窗口。
+- **打包 `tools/build_nuitka.py`**：
+  - 新增 `webview_args()`：显式 `--include-module=clr`、`webview.platforms.winforms`、`webview.platforms.edgechromium`，并把 `webview/lib`、`webview/js`、`pythonnet/runtime`、`clr_loader/ffi/dlls` 放进冻结目录对应包路径（保证 `webview.__file__` / `pythonnet.__file__` / `clr_loader.__file__` 相对定位命中）。
+  - 新增 `--installer` 与 `installer_args()`：用 Nuitka 内置 NSIS 生成**当前用户**安装包：`--windows-installer-mode=user`、固定目录 `$LOCALAPPDATA\Programs\AudioMixing`（禁止改目录）、桌面+开始菜单快捷方式、自动写 HKCU `Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing` 卸载项和 `uninstall.exe`（卸载删除安装目录/快捷方式/注册表，不删 `%APPDATA%\AudioMixing\config.json`）。
+  - NSIS 脚本无 BOM，输出路径含中文会 `Bad text encoding`：改为让 Nuitka 先生成 `dist_nuitka\AudioMixing-v<ver>-setup.exe`（全 ASCII 脚本），构建完成后 `shutil.move` 改名到 `release\AudioMixing-v<ver>-安装版.exe`。
+  - 版本 `audiomixing/__init__.py` `__version__` 2.59.12→**2.59.13**；Android 未改（2.108 / versionCode 137 / BUILD_TAG `b20261226a`），不升手机版。
+- **交付形态（3 种，推荐安装版/免解包）**：安装版（NSIS，40.1MB）装完是 `--standalone` 目录，运行时**不再往 TEMP 解压**；免解包 zip（40.1MB，解压后 103.2MB，74 个文件）解压到固定目录直接运行，同样不写 TEMP；单文件 exe（28.6MB）仅兼容保留，仍为 onefile（运行期仍解压到 TEMP，正常退出自动清理，**不推荐**怕 TEMP 垃圾的用户）。
+
+**验证/门禁（本次实测）**：
+- 冻结原生窗口自检（隔离 TEMP/LOCALAPPDATA，结果 JSON）：单文件 `ok=true/create/loaded/run/closed/x_hides/show_again=true`，rc 0，4.29s，退出后 TEMP 空；目录版 3.74s、zip 完整解压后 3.76s、NSIS 安装后的 exe 3.75s 全部 `ok=true` 且 TEMP 新增空；zip 内 `AudioMixing/AudioMixing.exe` SHA256 与目录版一致 `541FE0DB…`；安装后 exe SHA256 与目录版一致。
+- 安装包静默闭环（`setup /S /D=<临时目录>` → `uninstall.exe /S`）：安装成功、桌面/开始菜单 `Audio Mixing.lnk` 创建、HKCU 两处注册表创建；卸载后安装目录/快捷方式/两处注册表全部删除；NSIS 卸载器会在 TEMP 短暂生成 `~nsu2.tmp`，测试后已按文件名删除（正式卸载通常自清理；该文件不属于本程序运行残留）。
+- PC 全量单测 **759 项 OK**（新增 `TestNativeWindowAndInstaller` 8 项：WebView2 参数/加载回调、点 X 隐藏/托盘退出真关闭、无托盘关窗退出、show/page/restore、安装版 storage 目录跟随安装目录、open_monitor 优先原生窗口、`--webview-selftest` 入口时序、webview 依赖/安装器参数；原 `TestMonitorWindowReuse.test_startup_opens_the_window_before_optional_overlay_work` 更新为 `test_startup_uses_native_webview_window_not_edge` 断言先 `ui.start()` 再 `NativePanel.create()` 且不调用 Edge）。
+- `selftest_twonode` **44/44 PASS**；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_android_proto`、`check_page_js`、`check_apk --release`（2.108 未改）全 PASS。
+- Nuitka：单文件 AVX-512(zmm) **0 条** PASS（payload 108,150,072→29,797,416 压缩 27.55%）；目录版 AVX-512 **0 条** PASS；`verify_exe` 单文件 **13/13 PASS**（配置指纹前/后 `900ea74825468fac` 一致）、目录版 **13/13 PASS**（配置指纹前/后 `b9dec7048d89f65f` 一致；用户运行中的 2.59.12 会周期性写配置，单次 verify 前后一致）。
+- **未动红线**：未杀/覆盖运行中的 2.59.12（PID 8736/19748），未改真实 `%APPDATA%\AudioMixing\config.json`，未动活跃 `%TEMP%\onefile_8736...`/`audiomixing-bt`，未碰桌面 `31`；本次探针/构建临时目录与缓存已按精确名称清理。
+
+**交付哈希（SHA256）**：
+- 单文件 exe **30,030,848 字节** **`285DEF42E77D40AC87FE271DC31E9A8A1B095D8EDB7C9EDD462E3962539E3766`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.13.exe` / `release\GOGO\` / 桌面 / 归档 五处一致）。
+- 当前用户安装包 **41,999,000 字节** **`C60526CE14228A530E8091F8359974A926CAF473A0E6ACF90381B5967A609915`**（`release\` / `release\GOGO\` / 桌面 / 归档 四处一致；无管理员权限安装到 `%LOCALAPPDATA%\Programs\AudioMixing`）。
+- 免解包 zip **42,077,244 字节** **`93BB8521BB72944D37F4C3100E3D6F2632C06C9510A6EF8C04071210C50D06AB`**（`release\` / `release\GOGO\` / 桌面 / 归档 四处一致；解压后 103.2MB / 74 个文件；内含目录版 exe `541FE0DB3DE1A2DD0FE1F9EABDF42F97BAA9634460831E0AF3DB816C4518482F`）。
+- 归档：`版本备份\电脑端\v2.59.13-20261226-0238-WebView2原生窗口与当前用户安装包\成品\`（单文件 exe + 安装版 + 免解包 zip + 手机 2.108 APK）。
+- APK 未改版：2.108（4,903,756 字节 SHA256 `6DDC259BAAF7DE883A7CAF8C4736C80B545583F34448FD09BE54873F72D4AAAE` 六处一致）。
+
+**边界/待用户验证**：
+- 原生窗口完整主程序双击（含托盘后台线程、二次双击唤出、真实 `run_service` 启动耗时）因用户运行中的 2.59.12 持有单实例锁，本轮只做了冻结 `NativePanel` 自检 + 单元测试 + 冻结 exe 13 项验证；**完整双击/托盘/二次双击需用户退出旧版后现场确认**（`launcher.log` 会有 `已请求打开原生监控窗（WebView2）` 与 `启动耗时:` 日志）。
+- 本机已装 WebView2 Runtime；Windows 10 若缺 WebView2 Runtime 会走 Edge 回退（功能不变）。
+- 安装包无代码签名，首次运行仍需 SmartScreen「仍要运行」；本轮已验证静默安装/卸载到临时目录并清理，未替用户实际装进默认安装目录（用户双击安装包即可）。
+
+## 2026-12-26 PC 2.59.12（启动提速：排除历史 APK 载荷 + 先开窗 + 减少启动同步检查；新增免解包目录版）
+
+### BUG-20261226-03：软件打开要 2 秒以上，单文件 exe 从约 23MB 涨到 41MB
+
+**用户反馈（2026-12-26）**：「咱这个软件打开速度是不是有点慢？从双击到打开需要两秒以上了。我们是轻量化小应用吧？」「做成需要安装的版本能不能有效解决启动慢的问题？」「为什么我们的文件体积从原本的23MB变到现在这么大了」「双管齐下吧」。
+
+**证据链（只读实测）**：
+- `launcher.log` 用户最近一次正常热启动：`01:09:33 启动环境` → `01:09:35 服务已启动`（约 2s）→ `01:09:36 监控窗已出现`（约 1s）；在此之前还有 onefile 解压，日志看不到。`--version` 探针（解压+起 Python+立即退出）旧版实测 **1.04～1.08s**。
+- `audiomixing/ui` 目录里堆了 **57 个历史手机 APK，合计 205.03MB**（v2.50～v2.108）；旧打包参数 `--include-data-dir=audiomixing/ui=audiomixing/ui` 把它们全打进包（上次构建日志：`Included 64 data files due to specified data dir 'audiomixing/ui'`），onefile 解压后 payload **308,539,561 字节**（约 294MiB/308MB），其中约 205MB 是旧 APK；Nuitka 整体压缩把近似 APK 去重，所以 exe 只显示 41MB，但每次启动仍要把 205MB 旧 APK 全解到 `%TEMP%`。
+- 历史归档体积曲线：v2.34 约 21.1MB（APK 仅 0.16MB）→ v2.52.x 约 21.9～22.4MB → v2.54.3 29.7MB（APK 加入 libadb/BouncyCastle/SPAKE2 并开始在 ui 累积）→ v2.54.37 38.4MB → v2.59.11 41.4MB；每版新 APK 与旧版高度重复，压缩增量约 0.3MB，但 ui 目录/解压载荷持续增大。
+- 用户机器当前运行中的旧 exe 持有单实例锁，无法在本机安全复测“双击到窗口出现”的完整 GUI 时间（不能杀用户进程）；以下为构建自检/探针数据 + 新增启动阶段日志（下次真实启动可逐段核对）。
+
+**修复（PC 2.59.12，手机端 2.108 未改）**：
+- **打包排除历史 APK（`tools/build_nuitka.py`）**：
+  - 移除 `--include-data-dir=audiomixing/ui=audiomixing/ui`；新增 `ui_data_args()` 逐文件带入 `audiomixing/ui` 下的网页/脚本（index.html、app/listen/mic/phone.html、kit*.js），**跳过所有 `*.apk`**；当前版手机 APK 只由 `apk_args()` 单独带一份（`AudioMixing-手机版-v2.108.apk`）。
+  - 效果（本次构建实测）：onefile 压缩前 payload **308,539,561 → 98,500,246 字节（94MB，下降约 68%）**；压缩后 onefile 本体 **43,151,064 → 27,680,000 字节**；最终 exe **43,385,856 → 27,913,728 字节（26.62MiB）**；构建日志数据文件从 64 个降为「opus.dll + 当前 APK + 8 个网页文件」。
+  - `--version` 探针：旧单文件 1.04～1.08s → 新单文件 **0.797～0.824s**；新增免解包目录版 **0.199～0.203s**。
+- **启动顺序优化（`audiomixing_launcher.py`）**：
+  - `run_service()`：`node.start()`、`ui.start()` 后**立刻 `open_monitor()` 开监控窗**；原在开窗前的输出电平表初始化改为后台线程（不挡窗）、迷你悬浮窗控制器挪到开窗之后；新增 `启动耗时: <阶段> X ms（累计 Y ms）` 日志，方便后续逐段定位。
+  - `_main()`：`_stop_port_owner()` 前先 `_port_accepting(web_port)` 快速探测，没人监听就不起 `netstat` 子进程；`_existing_node_address` HTTP 探测 timeout 2.5s→1.5s。
+  - `_monitor_process_exists()`：先用原生 Toolhelp 快照 `_any_edge_process()` 判本机有没有 `msedge.exe`，没有就直接 False，跳过 PowerShell `Get-CimInstance`（常规启动省 0.2～0.8s）；有 Edge 才按原逻辑查命令行防重复窗口。
+  - `_wait_for_monitor_window()` 轮询间隔 0.7s→0.25s，窗口出现后更快收尾。
+- **免解包目录版（双管齐下）**：`python tools/build_nuitka.py --onedir --test` 产出 `release/AudioMixing-v2.59.12-免解包版.zip`（解压后是 `AudioMixing/` 文件夹，双击其中 `AudioMixing.exe` 直接运行，**不再每次往 %TEMP% 解压**）；zip 已同步到 `release/GOGO/`、桌面、版本归档。单文件 exe 仍照常交付（已瘦身+提速）。
+- **边界**：安装/解压一次后不再解包是最根治的启动提速；单文件版仍保留 onefile 解压动作（只是从 308MB 降到 98MB）。本轮没有改动业务音视频链路/协议。
+
+**测试/门禁**：
+- 新增回归 `TestTakeOverOldVersion.test_build_only_packs_ui_files_and_current_apk_not_historical_apks`（断言打包参数不再整目录包含 ui、ui_data_args 不含 APK 且含 index.html、apk_args 仅当前 2.108 APK）与 `TestMonitorWindowReuse.test_startup_opens_the_window_before_optional_overlay_work`（断言 `ui.start()` 后先 `open_monitor()`，迷你浮窗后置）；PC 全量单测 **751 项 OK**；`selftest_twonode` **44/44 PASS**；compileall、check_ui_syntax、check_ui_residue、check_android_proto、check_page_js PASS。
+- 单文件自检：AVX-512(zmm) **0 条**；`channel='exe' version='2.59.12' build_time='2026-12-26 01:25' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.12.exe` **13/13 PASS**（配置指纹前/后 `33fa39315e50757e` 一致）。
+- 目录版自检：AVX-512(zmm) **0 条**；`channel='exe' version='2.59.12' build_time='2026-12-26 01:32' 中文配置落盘=True => OK`；`verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（配置指纹前/后 `33fa39315e50757e` 一致）。
+- APK 未改版：仍为 2.108（4,903,756 字节，SHA256 `6DDC259BAAF7DE883A7CAF8C4736C80B545583F34448FD09BE54873F72D4AAAE`，六处一致）。
+
+**交付**：
+- 单文件 exe **27,913,728 字节** SHA256 **`34D450403B3C1D7CC67672E4C8F4AA3C211FA6EE7C18E100EB96C684F75E3C30`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.12.exe` / `release\GOGO\AudioMixing-v2.59.12.exe` / 桌面 `AudioMixing-v2.59.12.exe` / `版本备份\电脑端\v2.59.12-20261226-0125-启动提速清理历史APK载荷与先开窗\成品\` 五处一致）。
+- 免解包目录版 **38,893,390 字节** SHA256 **`E5B75242A16312B31CE3C72407C78D36D2DE6C10349DF8A3E9CCF657AC7BA322`**（`release\AudioMixing-v2.59.12-免解包版.zip` / `release\GOGO\` / 桌面 / 版本归档 四处一致；解压后约 93.9MB，含完整 `AudioMixing\` 文件夹与当前 2.108 APK）。
+- 归档：`版本备份\电脑端\v2.59.12-20261226-0125-启动提速清理历史APK载荷与先开窗\成品\`（单文件 exe + 免解包 zip）。
+- 操作：想最速启动请用桌面 `AudioMixing-v2.59.12-免解包版.zip`，解压到固定目录（不要放临时目录/反复编译目录）后双击里面 `AudioMixing.exe`；习惯单文件的继续用桌面 `AudioMixing-v2.59.12.exe`（体积已回落到 27MB 且解压量少 2/3）。旧版（含运行中 2.59.11）未删除未覆盖。
+
+## 2026-12-26 PC 2.59.11 / 手机 2.108（域跨网段中继：成员互见 + 音频互通；手机送音默认静音档走 shell 采音）
+
+### BUG-20261226-01：域里只插 USB 的手机被电脑听见、但另一台 Wi-Fi 手机域里看不到它；域内设备不能互相听到
+
+**用户反馈（2026-12-26）**：「域要真实显示在这个空间内有的设备，被听但是却不知道他的存在这不应该。域就应当像是真实世界一样只要加入中这个域每个设备都能互相听到」。
+
+**现场拓扑（用户确认）**：真我只插 USB 网络共享、没连 Wi-Fi；电脑网线 + Wi-Fi 都连着；三台设备都在域中。此前 2.59.10 只修了 USB 链路本身，真我（USB 网段 192.168.42.x）与另一台手机（Wi-Fi 网段 192.168.0.x）仍分属不同子网，电脑直接看见双方而两边互相看不见、直连音频也不通。
+
+**根因（代码级 / 已证实）**：
+1. 域页只显示本机 Discovery 直接收到的设备（`MainActivity.buildZoneCard` 的 `peerList`），PC 与私域服务端都不把“我发现的域成员”同步给其它成员；跨网段设备没有直连信标 → 永远不出现在另一台手机的域页。
+2. 域音频是成员之间按对方 host 直发广播口/私域口；USB-only 与 Wi-Fi-only 两台手机之间没有三层可达路径，电脑只是“另一个节点”不转发。
+3. 协议里已预留扩展段 `origin_id/hop`（防自环/多跳），但没有任何一跳实际做跨网段转发。
+
+**修复（PC 2.59.11 + 手机 2.108）**：
+- **PC 跨网段域中继（`audiomixing/engine.py`、`audiomixing/net/rtpaudio.py`）**：
+  - `Receiver` 新增 `on_audio_packet` 钩子：已准入的音频包回调引擎 `_relay_domain_audio()`。
+  - `_relay_domain_audio()`：只处理域通道、`hop==0` 的原始包；按源 host 解析域成员；只有在电脑本地子网判断出“源与目标在不同网段”时才转发给目标（同网段直连不转，避免重复回声）；用 `proto.Packet` 重建转发包，保留原 `ssrc/seq/ts/payload/codec`，补齐来源 `origin_id`（老端无扩展时用其 device_id 计算）、`hop+1`，经独立 UDP socket 发给目标实际广播口（公域）或私域协商端口；`hop>0` 不再二次转发防环。
+  - `_zone_relay_tick()`（随 `_zone_tick` 每 ~1.5 秒）：把“电脑能看见、但对端因跨网段看不见”的域成员名单通过控制消息 `t=zone_relay` 发给每台成员；成员下线/离开域时发空名单或由接收端 8 秒过期自动摘除；名单附带真实名称/平台/版本/设备 id/`origin_id`/域模式/域状态/域角色/域音量/端口。
+  - 新增 `ZONE_RELAY_CMD`：手机域页对中继成员点「出声」/调「域音量」时，手机把 `zone_role`/`zone_vol` 包一层交给中继电脑，电脑校验发送者是同域成员后以自己身份转给真正的目标设备（目标设备只认它直连且同域的电脑），角色/音量变化再经信标→中继名单同步回所有成员。
+  - `Engine.stop()` 关闭中继 socket。
+- **手机端域成员显示与中继音频归属（`Discovery.java`、`Engine.java`、`AudioRecv.java`、`MainActivity.java`）**：
+  - `Discovery.Peer` 新增 `originId`（由 device_id/node_id 计算）与中继标记 `relayed/relayHost/relayNodeId`、`markAliveForRelay()`（虚拟成员存活时间）。
+  - `Engine.handleZoneControl` 新增 `zone_relay` 分支：只接受本机当前域内、直连的电脑发来的名单；每条远端设备建成 `relayed` 虚拟 Peer（host=真实远端地址，8 秒过期），`Engine.zonePeers()` 返回“真实直连 + 中继成员（与直连去重）”；域页 `MainActivity.refreshNow` 改用 `engine.zonePeers()` 渲染，点对点/发送目标仍只用直连 `peers()`（避免重复发送）。
+  - `Engine.peerByHost()`/`syncZonePeerGainsLocked()` 同时识别中继成员；`AudioRecv` 新增 `OriginHostResolver`：中继包源 IP 是电脑，但按扩展段 `originId` 还原成真实设备 host（PC 自己发出的流仍归 PC，真实设备直连流映射结果不变）→ 域准入、HostGate 多流、每设备域音量、界面统计全部按真实设备生效，不再把中继来的真我声音错记到电脑名下或被 HostGate 当“同一台设备第二条流”压掉。
+  - `Engine.sendCtlTo()`：目标为 `relayed` 成员时自动改发 `zone_relay_cmd` 包装给中继电脑（复用其发现端口），带 target id，由电脑转发。
+  - 后台 `statsLoop` 每 ~2 秒清理过期中继成员并刷新 originId→host 映射。
+- **边界（重要）**：本中继依赖**域内有一台同时连着多张网的电脑**；电脑自己必须也在域中。公共/私域都可中继音频与成员显示；若私域服务端是一台跨网段手机、被邀请方只在另一网段，跨网段邀请/踢出仍由服务端与电脑直连路径决定（本轮只转发角色/音量控制）。单网段（Wi-Fi 手机↔Wi-Fi 手机）仍直连，不经电脑。
+
+**回归测试**：`tests/test_audiomixing.py::Test20261220PrivateZone` 新增 3 项：`test_zone_relay_subnet_detection_and_member_list`（跨网段判定/目标端口/名单内容与 origin_id）、`test_zone_relay_forwards_audio_across_subnets_with_origin_and_hop`（只转原始包、保留 payload/seq/ssrc、origin_id 正确、hop+1、hop>0 与点对点不转）、`test_zone_relay_cmd_forwarded_for_relayed_member`（同域成员的角色指令转发、非成员拒绝）。
+
+### BUG-20261226-02：手机送音每次先落外放档、必须点一次才切静音档，强迫多走一次投屏授权弹窗
+
+**用户反馈（2026-12-26）**：「手机送音先外放后静音的逻辑改一下。因为大多数人是喜欢静音档，静音档直接走shell采音就好了省去跳一次采音弹窗的麻烦」。
+
+**根因（代码级 / 已证实）**：
+1. `Engine` 的 `sendModePref` 默认值为 1（外放档），`loadSendMode()` 缺省也读成 1；`effectiveSendMode()` 用 `sendModePref == 2 ? 2 : 1`、`sendWouldPlayOutLoud()` 用 `sendModePref != 2` —— 停止送声后 `setSendMode(0)` 会把 `sendModePref` 写成 0，下次送声又按外放档(1)起送。
+2. 外放档的本机声音采集按设计必须走系统投屏授权（MediaProjection），于是每次新起送声都会先弹「录制或投放」窗口；即使手机已配对无线调试、静音档本可走 shell 采音（`AudioSend` 里静音档已优先 Elevated/REMOTE_SUBMIX），也会被第一拍外放档拦一次。
+3. 发送按钮的循环顺序固定 0 停止 → 1 外放 → 2 静音 → 0，用户想静音必须点两次且第一下必弹窗。
+
+**修复（手机 2.108）**：
+- 默认/启动即静音档：`Engine.sendModePref` 初始值改 2；`loadSendMode()` 固定按 2 启动（不再沿用上次停止时存的 0 或残留 1）；`effectiveSendMode()` 改为 `sendModePref == 1 ? 1 : 2`（0/未选都按静音档）；`sendWouldPlayOutLoud()` 未送声时改判 `sendModePref == 1` —— 停止后再点送声直接走静音档。
+- 静音档采集继续走既有链路：`AudioSend.openCapture` 在 `!preferProjection` 时优先 `ElevatedAdb`（REMOTE_SUBMIX shell 采音），已配对且路由允许时不弹投屏窗口；未配对/不可用时才按原逻辑弹配对/授权提示。
+- 循环顺序改为 **0 停止 → 2 静音（默认，shell 采音免弹窗）→ 1 外放 → 0**：点一次起送＝静音档；再点从静音切外放（若是本机声音且未授权，弹一次应用内说明框，取消则保持静音档继续送声，不中断）；再点停止。`Engine.requestSendWithPlayback(peer, mode)` 新增待授权档位，授权回来后在 `onProjectionGranted` 里切 `sendModePref` 并刷新 `AudioSend.setPreferProjection/setSendMode`；取消/失败清理待办档位。
+- 广播起送预检与点对点对齐：默认静音档已配对时不弹窗；未配对同样给出配对/授权提示。长按提示文案同步改为“0 停止 → 2 静音 → 1 外放 → 0”。
+
+**验证/门禁**：
+- PC 全量单测 **749 项 OK**（新增域中继 3 项）；`selftest_twonode` 单独运行 **44/44 PASS**；compileall、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_android_proto`、`check_page_js` PASS。
+- Android `gradle :app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL；`run_netpick_test.sh` **15/15**、`run_beacon_test.sh` **40/40**、`run_fanout_test.sh` **36/36**、`run_policy_test.sh` **72/72** PASS；`check_apk --release` PASS（2.108 / versionCode 137 / BUILD_TAG `b20261226a`；新增 dex 符号 `zonePeers`、`zone_relay_cmd`、`handleZoneRelayLocked`、`markAliveForRelay`；18 项权限一致；六处同哈希 `6ddc259baaf7de883a7caf8c4736c80b545583f34448fd09be54873f72d4aaae`）。
+- Nuitka onefile AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59.11' build_time='2026-12-26 00:58' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.11.exe` **13/13 PASS**（用户配置指纹前/后一致，本次实测 `33fa39315e50757e`；用户运行中的旧版会周期性写配置，故单次 verify 前后一致即可；运行中的旧 exe 未被打断）。
+- **边界/待现场验证**：域跨网段中继是在静态逻辑与单元测试级别验证，本轮现场没有真我 USB + 第二台 Wi-Fi 手机同时在线的条件，**真机三设备域显示与双向音频仍需现场实测**；静音档 shell 采音依赖手机已配对无线调试且当前音频路由不被蓝牙阻断（未配对仍会走原配对/投屏兜底）。
+
+**交付**：
+- exe **43,385,856 字节** SHA256 **`ED683E8603FA908CD9BB007DC27921AFC9F046BEE4596F54334CB015763D9D69`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.11.exe` / `release\GOGO\AudioMixing-v2.59.11.exe` / 桌面 / `版本备份\电脑端\v2.59.11-20261226-0048-域跨网段中继与默认静音档送声\成品\` 五处一致，内嵌 2.108 APK）。
+- APK **4,903,756 字节** SHA256 **`6DDC259BAAF7DE883A7CAF8C4736C80B545583F34448FD09BE54873F72D4AAAE`**（构建输出 / `release\GOGO\` / `release\` / `tools\installer_payload\` / `audiomixing\ui\` / 桌面 六处一致）。
+- 归档：`版本备份\电脑端\v2.59.11-20261226-0048-域跨网段中继与默认静音档送声\成品\`（2.59.11 exe + 2.108 APK）。
+- 操作：退出运行中的 2.59.10（或旧版 2.59.9），运行桌面 `AudioMixing-v2.59.11.exe`；手机更新 `AudioMixing-手机版-v2.108.apk`。三台设备都进域、电脑同时连着 USB 网络共享与 Wi-Fi，手机端域页应显示全部三台并可互相调「出声/音量」；手机送音默认静音档，点一下即 shell 采音（已配对无线调试时不弹投屏窗口），再点切外放、再点停止。
+
+## 2026-12-26 PC 2.59.10 / 手机 2.107（USB 网络共享音频/发现绑定 Network + 同一设备多链路地址识别）
+
+### BUG-20261225-01：真我手机只插 USB 网络共享时，电脑听不到它点对点送的声音；三设备入域后另一台 Wi-Fi 手机域里看不到它、也发现不了
+
+**用户反馈（2026-12-25，配图1）**：「如图1，这台设备是通过USB有线连接的电脑，然后通过我们的USB数据传输的话是可以发现的。但是当三个设备都进入域时在另外一台手机上，通过无线的域上是看不到它。更重要的一个问题是，现在USB不传输音频文件，我的电脑听不到REALME手机点对点传的声音，另外一台手机也发现不了」。
+
+**现场确认（用户回答 + 只读核查）**：
+- 真我手机插 USB 时**只插 USB、没连 Wi-Fi**；电脑当时**网线和 Wi-Fi 都连着**；电脑运行配置只读核对 `link_preference="wireless"`。
+- 用户选择修复范围：先修「同局域网与 USB 链路」（要求真我与另一台手机处于同一 Wi-Fi 才能域内互通；本轮不做 PC 跨网中继）。
+- 只读检查运行中的 2.59.9：`AudioMixing-v2.59.9.exe` 的自动入站规则只覆盖 Private；`profile=any` 的 `Audio Mixing UDP` 规则指向旧路径 `AudioMixing-v2.59.exe`；电脑当前网络均为 Private（RNDIS 网卡未插入，现场网络类别待插线确认）。
+
+**根因（代码级 / 已证实）**：
+1. **Android 出口 socket 未绑定 `Network`**：`SendFanout.ensureSocket()`/`AudioSend` 用普通 `new DatagramSocket()`；`AudioRecv` 绑定 `0.0.0.0`；整个 Android 工程没有任何 `Network.bindSocket`。USB 网络共享（rndis0）在 Android 上是非默认 `Network`，未绑定 socket 发往 USB 对端子网（如 192.168.42.x）的音频包会按默认 Wi-Fi/蜂窝网络出口路由出去丢失 → 电脑收不到手机点对点音频。
+2. **Android 发现信标把组播出口钉在首选网卡**：`Discovery.joinGroups()` 取 `ifaceScore` 最高的接口（auto = USB 6 > 有线 5 > Wi-Fi 4）调 `s.setNetworkInterface(preferred)`，USB 网络共享在线时组播信标只从 USB 出去；广播/单播信标未绑定目标网络，能否从 Wi-Fi 出去取决于默认网络 → Wi-Fi 侧另一台手机收不到它的信标。
+3. **两端只认一个 `peer.host`**：PC `engine._node_id_for_host()` 只比对 `other.host`（不看 `peer.hosts`）；Android `Engine.peerByHost()` 只比对 `p.host`，`applyAllowedHosts()` 只放行单个 `listenHosts` 地址。同一台设备 USB/Wi-Fi 两条链路发来的音频从另一地址到达时：PC 认不出 node_id → 流挂不上具名路由（静音）或域通道拒收；Android 域准入 `zoneChannelHostAllowed` / 点对点白名单直接拒收。
+4. **域页只展示本机直接发现的设备**：`MainActivity.buildZoneCard()` 的 `peerList` 来自 `engine.peers()`；PC/私域服务端都没有转发“我发现的域成员”. 真我只在 USB 网段（如 192.168.42.x）而另一台只在 Wi-Fi 网段（192.168.0.x）时两者无 Layer-2/路由直连，按当前“无跨网中继”的定位不可能直接发现；PC 因向各网段广播所以两边可见，造成“电脑看得到、Wi-Fi 手机看不到”.
+5. **Windows 防火墙 Public 配置文件缺口（环境条件）**：`v2.59.9` 自动入站规则只覆盖 Private；USB 共享新网卡若被 Windows 归为“公用网络”，手机发来的 UDP（发现/音频）会被系统丢弃。需用户点一次「放行防火墙（需管理员）」（批处理写 `profile=any`）或把该网络设为专用。
+
+**修复**：
+- **PC 多地址识别（`audiomixing/engine.py`、`audiomixing/net/discovery.py`）**：
+  - `_node_id_for_host()` 把 `peer.host` 与 `peer.hosts` 全部算作同一台设备的来源地址（`host in {peer.host} ∪ peer.hosts`）。
+  - `DiscoveryRegistry.resolve()` / `resolve_locked()` 增加 `peer.hosts` 精确匹配；`BeaconService._unicast_targets()` 对同一台设备的每个已知地址都发单播信标（上限 16 保持）。
+  - 回归：`tests/test_audiomixing.py` 新增 `test_secondary_link_address_still_resolves_to_the_same_peer`（同一 device_id 先后从 USB/Wi-Fi 两地址报到，两个来源地址都能解析到同一 node_id）。
+- **Android 多地址（`Discovery.java`、`Engine.java`）**：
+  - `Discovery.Peer` 新增 `hostList`、`rememberHost()`、`hasHost()`、`knownHosts()`（上限 8 条）；`handleBeacon()` 在选主地址前先 `rememberHost(host)`，主地址排序逻辑不变；`knownPeerTargets()` 对每条已知链路地址发单播。
+  - `Engine.peerByHost()` 改用 `p.hasHost(host)`（域准入/控制消息/统计都按整台设备匹配）；`applyAllowedHosts()` 对每台收听设备放行 `knownHosts()` 全部地址，并在 `statsLoop()` 每 ~2 秒后台同步一次（不依赖界面刷新）。
+  - 回归：`android/tools/BeaconProbe.java` 新增多链路地址断言（`run_beacon_test.sh` 40 项全过）。
+- **Android 按目标网络绑定 socket（新增 `NetPick.java` / `NetBind.java`）**：
+  - `NetPick`（纯 Java）：`kindOf()`（网卡名优先：rndis/usb→usb、wlan/swlan/ap→wireless、eth→wired；结合 NetworkCapabilities）、`score()`（auto/wired：USB>有线>Wi-Fi；wireless：Wi-Fi>USB>有线）、`ipv4ToInt()`（无符号 32 位）、`inSubnet()` / `broadcastOf()`（支持任意前缀，/21 正确）、`pickBest()` 按目标 IP 所在子网选本地网络。
+  - `NetBind`（Android）：`ConnectivityManager.getAllNetworks()` + `NetworkCapabilities` + `LinkProperties.getLinkAddresses()` 枚举全部带 IPv4 的网络，跳过 VPN / 纯蜂窝 / 169.254，按目标 IP 子网选 `network`；`openForFace()` 新建 `DatagramSocket` 并 `network.bindSocket()`（失败保留默认出口并记错误）；`openMulticastForFace()` 同时设置 `setNetworkInterface(iface)` 并绑定 Network；实现 `SendFanout.SocketOpener`。
+  - `SendFanout`：新增 `SocketOpener` 接口与 `setSocketOpener()`；每个 `Target` 持有自己的 socket（按目标网络绑定）；打开失败/发送失败 1 秒退避后重建；目标移除/`close()`/替换 opener 时逐个关闭绑定 socket（不泄漏）。
+  - `AudioSend` 构造（有 Context 时）注入 `fanout.setSocketOpener(new NetBind(appCtx))`；`LinkPolicy` 纯 JVM 探针不受影响。
+  - `Discovery`：信标改为按 `NetBind.faces()` 每张本地网络分别发组播（per-face MulticastSocket + `setNetworkInterface`）和受限/定向广播（per-face 绑定 Network 的 socket），不再只从首选 USB 网卡发；单播已知/手动地址按目标子网选网络绑定 socket；`sendControl()` 同样按目标网络绑定发送（控制消息/统计/邀请不再从默认网络丢）；`closeSocket()` 同步关闭全部发送 socket；保留无 ConnectivityManager 时旧单 socket 兜底（离线探针路径不变）。
+  - 回归：新增 `android/app/src/test/java/com/audiomixing/app/NetPickTest.java`（15 项：rndis 分类、USB 目标选中 USB 网络、Wi-Fi 目标选中 Wi-Fi、/24 /21 子网与广播、IP 解析等）+ `android/tools/run_netpick_test.sh`；`run_beacon_test.sh` 补 `NetBind/NetPick` 与 `android.net.*` 桩；`run_fanout_test.sh` 36 项全过。
+- **未改动/边界**：
+  - 未加 PC 域中继/跨子网转发。真我只插 USB（192.168.42.x）而另一台只连 Wi-Fi（192.168.0.x）时仍不会互相发现/直传——这是物理网段隔离 + 当前无跨网中继的定位；要让域里看到它，请让真我也连同一个 Wi-Fi，或后续单独立项做 PC 域中继。
+  - 未改默认值/协议字段/旧版兼容语义；老版本对端忽略新逻辑不变。`AudioRecv` 接收仍是通配 0.0.0.0 绑定（入站不受出口 mark 影响；真机 USB 双向听感仍需现场实测确认）。
+
+**验证/门禁**：
+- PC 全量单测 **746 项 OK**（新增 1 项）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_android_proto`、`check_page_js` PASS；`selftest_twonode` 单独运行 **44/44 PASS**；`check_phone_stream.py` 对着用户运行中的旧 2.59.9 报帧长不符（脚本期望 480 字节、旧进程实际 1908~1920 字节，非本轮改动引起，留待单独核对）。
+- Android `gradle :app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL；`bash android/tools/run_netpick_test.sh` **15/15 PASS**；`run_beacon_test.sh` **40/40 PASS**；`run_fanout_test.sh` **36/36 PASS**；`run_policy_test.sh` **72/72 PASS**；`check_apk --release` PASS（2.107 / versionCode 136 / BUILD_TAG `b20261225a`；新增 dex 符号 `NetBind`、`NetPick`、`knownHosts`；18 项权限与权限页一致；六处同哈希 `62669bab128d3c57ed80dd202d6c8a18339b1052c1c3d8408463f4d2efec62d8`）。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59.10' build_time='2026-12-26 00:19' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.10.exe` **13/13 PASS**（用户配置指纹前/后 `96ccb27a81871a6f` 一致；用户运行中的 2.59.9 未被打断）。
+
+**交付**：
+- exe **43,011,072 字节** SHA256 **`CBE8FBA5968DF147B4D82847BB491461DE29FC74C9E9CB7DB4F30EA8F4A9D734`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.10.exe` / `release\GOGO\AudioMixing-v2.59.10.exe` / 桌面 / `版本备份\电脑端\v2.59.10-20261226-0008-USB网络共享音频绑定与多链路地址识别\成品\` 五处一致，内嵌 2.107 APK）。
+- APK **5,255,270 字节** SHA256 **`62669BAB128D3C57ED80DD202D6C8A18339B1052C1C3D8408463F4D2EFEC62D8`**（构建输出 / `release\GOGO\` / `release\` / `tools\installer_payload\` / `audiomixing\ui\` / 桌面 六处一致）。
+- 归档：`版本备份\电脑端\v2.59.10-20261226-0008-USB网络共享音频绑定与多链路地址识别\成品\`（含 2.59.10 exe + 2.107 APK）。
+- 操作：退出运行中的桌面 `AudioMixing-v2.59.9.exe`，运行 `AudioMixing-v2.59.10.exe`；手机装/自动更新 `AudioMixing-手机版-v2.107.apk`。若插 USB 后 Windows 把新网卡判为「公用网络」，请在电脑上点一次「放行防火墙（需管理员）」或在诊断页确认入站规则覆盖当前网络类型，否则入站音频/发现仍会被系统防火墙拦。**真机 USB 双向音频与同 Wi-Fi 下第三台手机可见性需用户现场复测；本轮无真我 USB 连接，未做真机实测**。
+
+## 2026-12-25 PC 2.59.9（左栏自适应加宽；滚动条改 TRAE 风细圆角跟随主题）
+
+### BUG-20261224-19：图1 左栏写死 172px 出横向滚动条/文字折行；默认白色粗滚动条太挡视野
+
+**用户反馈（2026-12-25，配图1/图2）**：「能不能左边这个侧边栏可以自适应加宽。还有这个滚动条能不能做的像和 TRAE 的一样，小小的不挡视野也不和主题冲突。」
+
+**根因 / 现状**：
+- `.rail{flex:0 0 172px;overflow:auto}` 宽度写死 172px：logo nowrap（约 154px）与两列诊断小节点在扣掉 24px 内边距后超出内容宽度，`.rail` 横纵都滚，于是出现一条白色粗横向滚动条；诊断节点「快速上手自检」等 6 字也折成两行。
+- 页面没有任何滚动条样式，Chromium 默认 Windows 滚动条是 16-17px 白底带轨道/箭头，在暗色主题里非常刺眼；诊断 iframe 同样如此。
+
+**修复（PC 2.59.9，仅升第三位；Android 2.106 不改）**：
+- `audiomixing/ui/index.html`：
+  - `.rail{flex:0 0 auto;width:clamp(204px,18vw,256px);...;overflow-y:auto;overflow-x:hidden}`：随窗口宽度自适应加宽（1180px 窗口→212px、1600→256px、900→204px），去掉横向滚动条；204px 下限是按「9px 滚动条占位 + 24px 内边距 + 两列缩进」实测反推，保证 6 字诊断节点单行不折行。`@media(max-width:860px)` 的 `.rail` 追加 `width:auto;overflow:visible`，窄屏仍回到横排全宽。
+  - 全局滚动条：`::-webkit-scrollbar{width:9px;height:9px}`、`-track{background:transparent}`、`-thumb{background:rgba(var(--surf-rgb),.16);border-radius:999px;border:2px solid transparent;background-clip:content-box}`（可见滑块 5px，圆角）、hover 颜色 `.3`、`-corner{background:transparent}`、`-button{display:none;width:0;height:0}`；不写标准 `scrollbar-width/scrollbar-color`，避免 Chrome 121+ 用标准属性覆盖 `::-webkit-scrollbar` 样式；`--surf-rgb` 在 kit.js 里暗色=白/亮色=深，滚动条自动跟随主题。
+- `audiomixing/webui.py` 诊断嵌入页 CSS 同步同一套 TRAE 风滚动条（`--surf-rgb,255,255,255` 兜底），诊断页 iframe 内滚动条不再是默认白条。
+- 其余交互（自适应宽度不影响大标题/节点跳转、折叠箭头、诊断两列）保持不变。
+
+**回归/验证**：
+- 测试：新增 `test_pc_sidebar_adaptive_width_and_trae_scrollbar`（断言 `width:clamp(204px,18vw,256px)`、`overflow-y:auto;overflow-x:hidden`、无 `flex:0 0 172px`、窄屏 `width:auto`、主面板 6 条与诊断页 4 条滚动条规则）；全量 **745 项 OK**（108.666s）。
+- `check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_apk --release`（2.106 不变，六处同哈希）全 PASS；`selftest_twonode` 单独运行 **44/44 PASS**。
+- **源码沙箱 + 无头 Chrome CDP 实测**：
+  - 1180×920：`railW=212`、`scrollWidth=202<=clientWidth=202`（无横向溢出）、滚动条占位 `9px`、诊断「快速上手自检」与「进程」高度均 24px（单行）；截图确认左栏加宽、滚动条为细圆角半透明。
+  - 1600×920：`railW=256`（上限）；900×920：`railW=204`（下限，仍单行无溢出）；800×920：`.rail` 横向全宽 791px、`flex-direction:row`、页面无横向溢出。
+  - `getComputedStyle(rail,'::-webkit-scrollbar')`：width `9px`；`::-webkit-scrollbar-button` display `none`；`::-webkit-scrollbar-thumb` bg `rgba(255,255,255,0.16)`、radius `999px`。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59.9' build_time='2026-12-25 22:41' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.9.exe` **13/13 PASS**（用户配置指纹前/后 `ee34e48ea1dea24e` 一致，用户运行中的旧版未被打断）。
+
+**交付**：
+- exe **42,659,328 字节** SHA256 **`2807B895147DEF34F7B21DC44BFE897BCAC5B366879E54223D07B24982C37D03`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.9.exe` / `release\GOGO\AudioMixing-v2.59.9.exe` / 桌面 / 归档 五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 归档：`版本备份\电脑端\v2.59.9-20261225-2252-左栏自适应加宽与TRAE风滚动条\成品\`（含 2.59.9 exe + 2.106 APK）。
+- 桌面：新增 `AudioMixing-v2.59.9.exe` 最新；此前各版本（含运行中旧版）均未触碰、保留作回退。
+
+**边界/操作**：仅 PC 主面板/诊断嵌入式页 CSS 改动，未改 HTML 结构/接口/协议/默认值/音频链路；Android 2.106 不变。退出旧版后运行桌面 `AudioMixing-v2.59.9.exe`：左栏随窗口加宽（204~256px）且无横向滚动条，诊断节点单行；主面板与诊断页滚动条为 9px 细圆角半透明、跟随明暗主题。
+
+## 2026-12-25 PC 2.59.8（诊断/设置大标题恢复 ▼ 展开按键：标题点击进页面，右边 ▼ 收起/展开）
+
+### BUG-20261224-18：2.59.7 去掉 ▼ 后，设置/诊断标题与节点连成一片，太丑
+
+**用户反馈（2026-12-25，配图1）**：「诊断和设置的展开按键我个人认为还是得保留的。不然如图1这样子，太丑了」——图1 左栏只有「工具 ▼」带箭头，诊断/设置标题变成纯文字/大按钮，长列表收不起来，层次也不一致。
+
+**根因 / 现状**：
+- 2.59.7 为实现「点大标题跳对应画面」，把「设置」「诊断」从原来的折叠按钮改成纯跳转按钮（`#railSettingsTitle`/`#railDiagTitle`），删除了 `toggleRailGroup('railGroupSettings'/'railDiagSub')`、箭头 `▼` 与折叠动画/记忆；`railDiagSub` 也不再有 `.open` 控制 grid 显隐。于是标题不能折叠、外观和 `工具 ▼` 不一致。
+
+**修复（PC 2.59.8，仅升第三位；Android 2.106 不改）**：
+- `audiomixing/ui/index.html` 左栏大标题改为拆分胶囊 `.tab.rail-group-head.rail-head-split`（外层沿用 `.tab` 圆角/边框/底色与 `.on` 高亮）：
+  - 「设置」：`<div class="tab rail-group-head rail-head-split" id="railSettingsHead">` 内左侧 `<button class="rail-head-main" id="railSettingsTitle" onclick="openSettingsTitle()">设置</button>`（点击仍进设置页顶），右侧 `<button class="rail-head-ar" onclick="toggleRailGroup('railGroupSettings')" aria-expanded="true"><span class="ar">▼</span></button>`（点击收起/展开设置节点）。
+  - 「诊断」：`<div class="tab rail-group-head rail-diag-head rail-head-split" id="railDiagHead">` 内同样左 `#railDiagTitle`（`openDiagTitle()` 进诊断页顶）+ 右 `.rail-head-ar`（`toggleRailGroup('railDiagSub')`，26px 宽）。
+  - CSS：`.rail-head-split` 内部主按钮/箭头按钮透明无边框、继承字号颜色，箭头 `▼` 在 `.rail-group:not(.open)` 时旋转 -90°（▶）；恢复 `.rail-tabs .rail-diag-block:not(.open) .rail-diag-grid{display:none}`；诊断标题高度/字号沿用 12px 紧凑风格。
+  - JS：`toggleRailGroup` 同时给 `.rail-group-head` 与 `.rail-head-ar` 写 `aria-expanded` 并存 `wl-group-*`；`initRailGroups()` 恢复 `['railGroupTools','railDiagSub','railGroupSettings']` 读取折叠记忆（旧 `'0'` 会真正收起）；`expandRailGroupForPane()` 进诊断自动展开 `railGroupTools+railDiagSub`、进设置/二维码/报官自动展开 `railGroupSettings`，并把 `'1'` 写回 localStorage；`applyPane()` 未选具体节点时同时给外层胶囊 `.rail-head-split` 和标题按钮加 `.on`，选节点时标题熄灭。
+- 其余 2.59.7 改动保留：标题点击仍跳页顶；节点单击/双击只跳转+高亮不隐藏；高级设置 5 块直接展开；设置 9 节点/诊断 12 节点两列；开机自启动真实状态补写与按钮刷新。
+
+**回归/验证**：
+- 测试更新（`tests/test_audiomixing.py`，保持 **744 项**）：`test_pc_sidebar_layout_matches_sketch_and_advanced_visible`（按钮文本提取跳过箭头空文本；断言 `toggleRailGroup('railGroupSettings'/'railDiagSub')` 恢复、`#railSettingsHead/#railDiagHead`、2 个 `.rail-head-ar`、3 个 `▼`）；`test_pc_settings_section_titles_click_jump_dblclick_hide`（断言设置标题拆分胶囊/箭头/`aria-expanded`）；`test_pc_diagnose_nodes_in_rail_two_columns_and_js`（断言诊断拆分胶囊、箭头旋转/折叠 CSS、`initRailGroups` 三组、`expandRailGroupForPane` 自动展开、标题胶囊+按钮同时高亮、`ar` aria 同步）。
+- PC 全量单测 **744 项 OK**（109.03s）；`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_apk --release`（2.106 不变，六处同哈希）全 PASS；`selftest_twonode` 单独运行 **44/44 PASS**。
+- **源码沙箱 + 无头 Chrome CDP 实测**（临时 `AUDIOMIXING_HOME`、随机端口、1180×920）：
+  - 设置初始：`#railGroupSettings.open=true`、标题条 `on=true`、箭头文字 `▼`、`aria-expanded=true`、`.rail-sub` 可见、箭头 30×38px；截图外观与「工具 ▼」一致。
+  - 点设置 ▼：组 `open=false`、`.rail-sub` `display:none`、节点不可见、箭头 rotate `matrix(0,-1,1,0,0,0)`（▶）、`aria=false`、`localStorage['wl-group-railGroupSettings']='0'`；切「本机状态」仍保持收起；再点「设置」大标题 → 回设置页顶（`scrollY=0`）、组自动展开（`open=true`、`.rail-sub` 可见、`aria=true`、localStorage 写回 `'1'`）、外层高亮。
+  - 点「诊断」大标题 → 进诊断页、工具+诊断子组展开、箭头 `▼`/aria=true/可见；点诊断 ▼ → 收起（grid `display:none`、箭头转 ▶、aria=false、localStorage `'0'`）；折叠状态下点「诊断」大标题 → 自动重新展开（grid 恢复、localStorage `'1'`、标题高亮）。
+  - 点诊断节点「网络自检」→ 仍跳转+高亮节点、标题熄灭、无 `.off`。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59.8' build_time='2026-12-25 03:14' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.8.exe` **13/13 PASS**（用户配置指纹前/后 `787ef808e60c87a5` 一致，用户运行中的旧版未被打断）。
+
+**交付**：
+- exe **42,657,792 字节** SHA256 **`E3A0D6506273D4953DAFD4D4EDB2A1414989AC3A77080C804B39AEC7D0B69413`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.8.exe` / `release\GOGO\AudioMixing-v2.59.8.exe` / 桌面 / 归档 五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 归档：`版本备份\电脑端\v2.59.8-20261225-0324-诊断与设置标题恢复展开按键\成品\`（含 2.59.8 exe + 2.106 APK）。
+- 桌面：新增 `AudioMixing-v2.59.8.exe` 最新；此前各版本（含运行中旧版）均未触碰、保留作回退。
+
+**边界/操作**：仅 PC 左栏标题/折叠 UI 改动，未改协议、默认值、音频链路；Android 2.106 不变。退出旧版后运行桌面 `AudioMixing-v2.59.8.exe`：「设置」「诊断」标题条恢复「文字 + ▼」胶囊——点文字进对应页面顶，点 ▼ 收起/展开子节点（箭头转 ▶，状态记住，进入对应页面自动展开）；其余 2.59.7 的简化交互与节点精简保持不变。
+
+## 2026-12-25 PC 2.59.7（开机自启动按钮修复；大标题跳转；节点双击只跳转+高亮不隐藏；高级设置直接展开；精简节点）
+
+### BUG-20261224-17：图1 开机自启动按钮不变；图2 双击变跳转+高亮非隐藏；大标题不跳画面；图3 高级设置折叠多余；节点太多
+
+**用户问题（2026-12-25，配图1/图2/图3）**：
+1. 图1：点开机自启动只弹提示（「已开启开机自启动」）、顶部按钮仍显示「开机自启动：关」；
+2. 图2：设置的双击是跳转+高亮，不是隐藏；
+3. 诊断和设置这类应当点大标题（「设置」「诊断」）就能跳转对应的画面；
+4. 图3：高级设置那几块折叠根本没有隐藏的必要；
+5. （非强制）诊断和设置的小节点太多，试着减少一些。
+
+**根因 / 现状**：
+- **开机自启动（图1）**：`webui._apply_settings_payload()` 只在 `want != node.config.launch_at_login` 或 `autostart_method` 变化时调用 `set_windows_autostart()`。旧版残留被启动时 `normalize_autostart()` 清掉后，`config.launch_at_login` 仍是 `true` 但注册表/启动文件夹实际为空：前端 `autostartState.enabled=false` → 点顶部按钮发 `launch_at_login:true` → 后端比较 `want(true) == config(true)` 跳过写入 → 注册表仍没有 → `/api/config` 返回 `autostart.enabled=false`，`renderTopLaunch` 把按钮写回「关」；前端 toast 却只看 `!on` 固定报「已开启…」，看起来就是只弹提示按钮不变。
+- **双击隐藏（图2/图4）**：2.59.4~2.59.6 为节点加了 230ms `click` pending + `dblclick` 隐藏（`setTocHide`/`diagHide`、`.off`/`is-hidden`）；双击时第一次点击 pending 若先到点就跳转+高亮，用户期望双击也是跳转+高亮、不需要隐藏/变淡。
+- **大标题（问题3）**：左栏「设置」「诊断」大标题仍是 `toggleRailGroup()` 折叠开关，不跳页面；`expandRailGroupForPane` 还会按旧 localStorage 把组折叠藏掉。
+- **高级设置（图3）**：2.59.6 把高级设置拆成 5 个 `<details class="set-fold">` 默认折叠，用户认为没必要隐藏内容。
+- **节点太多（问题5）**：左栏设置 13 颗 + 诊断 17 颗，超出实际需要。
+
+**修复（PC 2.59.7，仅升第三位；Android 2.106 不改）**：
+- **开机自启动（`webui.py` + `index.html`）**：
+  - `_apply_settings_payload()` 的 `launch_at_login/autostart_method` 分支：先算 `prev_want/prev_method`、`need_write = (want != prev_want) or (method != prev_method)`；当 `want` 为真且暂不需要写时再查 `cur = autostart_state(method)`，只有 `cur.enabled && cur.ok` 才跳过，否则 `need_write = True`；`need_write` 时（`want` 则先 `normalize_autostart(method)`）调用 `set_windows_autostart(want, method)`，失败照旧抛错。
+  - 前端 `toggleLaunchAtLogin()`：读取 `/api/config` 后用 `renderAutostartHint/renderTopLaunch` 按真实状态刷新按钮与提示；成功/失败按 `!!asc.enabled === wantOn` 判断，失败 toast 显示 `'开机自启动没有生效：' + (asc.problem || '请检查系统权限后重试')`，不再盲目报成功。
+- **大标题跳转（`index.html`）**：
+  - 「设置」大标题 `#railSettingsTitle onclick="openSettingsTitle()"`：清 `activeSetTarget` → `setRail('ver')`（或 `applyPane`）→ `window.scrollTo({top:0,behavior:'instant'})`；「诊断」大标题 `#railDiagTitle onclick="openDiagTitle()"`：清 `activeDiagTarget/pendingDiagJump` → `setRail('diagnose')` → 父页面与诊断 iframe 都滚到顶。
+  - `applyPane()`：有具体节点目标时高亮节点，否则高亮对应大标题（`.on`）；`initRailGroups()` 只恢复 `railGroupTools` 折叠，`expandRailGroupForPane('diagnose')` 只展开工具组；设置/诊断不再受旧 `wl-group-*` 折叠状态影响。
+- **节点单击/双击统一为跳转+高亮（`index.html` + `webui.py`）**：
+  - 删除设置节点 230ms pending、`dblclick` 监听、`setTocHide`、`.rail-set-btn.off`、`.set-sec.is-hidden`；`btn.addEventListener('click', ()=>setTocJump(btn))`，单击/双击都立即切页+`scrollIntoView`+flash+高亮。
+  - 删除诊断 `diagHidden`/`diagHide`/`setDiagBtnState`、`.rail-diag-btn.off`、pending/dblclick 隐藏；`#railDiagGrid` 事件委托 click 直接 `diagJump(btn)`（iframe 未加载完仍由 `pendingDiagJump` 在 load 后 80ms 补跳，`behavior:'instant'`）。
+  - `webui.render_diagnose_html()` 页内折叠（现在只在监控模式原地诊断显示）同步简化：tooltip/summary 去掉“双击隐藏”，`toc-btn` 去掉 `aria-pressed`，删除 `hide()`/`dblclick`/`is-hidden`/`toc-btn.off`/230ms pending，click 直接 `jump(btn)`（`scrollIntoView({behavior:'instant'})`）。
+- **高级设置直接展开（`index.html`）**：
+  - `#cardSettings` 5 个 `<details class="set-fold set-sec">` 改成 `<div class="set-block set-sec" id="...">` + `<div class="set-bh">标题</div>`（局域网令牌 / 声音与编码 / 启动方式 / USB 连接（进阶）/ AI 控制（MCP）），内容默认全部可见；新增 `.set-block`/`.set-block>.set-bh` 样式，删除 `.set-fold` 旧折叠样式与 `.set-sec.is-hidden`。控件 id/语义不变。
+- **精简节点（`index.html`）**：
+  - 设置组 `rail-set-btn` 13→9：外观与主题、节点名称、迷你悬浮窗、开机自启动、点对点链路、高级设置（`data-target=setsec-token`，定位到高级块第一块）、端口设置、版本与运行、设备关系图；简洁档仍隐藏端口设置/设备关系图，可见 7 颗。
+  - 诊断组 `rail-diag-btn` 17→12（仍两列）：保留 `DIAG_RAIL_KEEP = ['sec-0','sec-1','sec-2','sec-3','sec-5','sec-6','sec-8','sec-9','sec-10','sec-12','sec-13','sec-16']`（进程/适配/本机/对端/路由/发送端/快速上手自检/接收端/播放端/蓝牙/网络自检/最近日志），去掉控制面、频道广播音源判定、本机声音来源与直通、音源状态、发送端判定依据（这些分区仍在诊断页里，可直接滚动查看）；`syncDiagRail()` 按 `DIAG_RAIL_KEEP` 过滤重建，避免 iframe 同步时把删掉的节点加回来。
+- 版本：PC 2.59.6→**2.59.7**（仅第三位）；Android 2.106 不变。
+
+**回归/验证**：
+- 测试（`tests/test_audiomixing.py`，743→**744 项**）：
+  - 新增 `test_pc_autostart_click_writes_when_real_state_missing_and_refreshes_button`：用 mock `autostart_state=False/ok=False` 调 `_apply_settings_payload({"launch_at_login": True})` 断言 `set_windows_autostart(True,"registry")` 被调用、配置落盘；再 mock 真实 `enabled=True, ok=True` 断言不重复写；静态断言前端按 `!!asc.enabled === wantOn` 提示与失败文案。
+  - 重写 `test_pc_settings_section_titles_click_jump_dblclick_hide`（9 节点、无 aria-pressed/双击隐藏/off/is-hidden/pending、`openSettingsTitle`、大标题高亮、5 个 `.set-block.set-sec` 直接展开、页面无 `<details>`）。
+  - 重写 `test_pc_diagnose_nodes_in_rail_two_columns_and_js`（12 节点/`DIAG_RAIL_KEEP`、`openDiagTitle`、无 diagHide/diagHidden/off/pending、只有工具组可折叠）。
+  - 更新 `test_pc_sidebar_layout_matches_sketch_and_advanced_visible`（顺序/数量/5 块内容归属/无 set-fold）与诊断页 2.59.4 测试（单击即跳转、无 hide/dblclick/is-hidden/aria-pressed）。
+- PC 全量单测 **744 项 OK**（105.03s）；`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_apk --release`（2.106 不变，六处同哈希）全 PASS；`selftest_twonode` 单独运行 **44/44 PASS**。
+- **源码沙箱 + 无头 Chrome CDP 实测**（临时 `AUDIOMIXING_HOME`、随机端口、1180×920）：
+  - 设置简洁档：9 颗节点可见 7（隐藏端口设置/设备关系图），5 个高级块 `DIV.set-block` 全部 `display:block`、页面 `#cardSettings details` 数为 0；左栏 905 可视 / 1071 滚动（比 2.59.6 的 1328 缩短，仍需滚动）。
+  - 单击「开机自启动」节点→跳到该区并高亮（标题不亮）；双击「高级设置」节点（两次 click + dblclick）→仍是跳转+高亮「高级设置」、分区可见、节点无 `.off`；点「设置」大标题→切到设置页顶、标题高亮、无节点高亮、`window.scrollY=0`。
+  - 诊断：12 个节点两列；从设置页单击「网络自检」→切到诊断页、iframe 带 `railnav=1`、页内折叠 `display:none`、目标 `sec-13` 在视口内（top=12，iframe scrollY≈2960）、节点高亮、无 `.off`；双击「最近日志」→仍跳转+高亮、分区显示；点「诊断」大标题→回页顶、标题高亮、iframe/window scrollY=0。
+  - 开机自启动（不碰真实注册表，用 mock `api`）：`renderTopLaunch(off)` 显示「开机自启动：关」→ `toggleLaunchAtLogin()` 后 mock 返回 `enabled:true`，按钮变「开机自启动：开」且 `.on`；再 mock 返回 `enabled:false, problem:'写入被拦截'` → 按钮「关」、toast「开机自启动没有生效：写入被拦截」。
+  - 详细档：9 颗设置节点全部可见。截图人工核对高级块直接展开、大标题/节点高亮、两列诊断节点。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59.7' build_time='2026-12-25 02:53' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.7.exe` **13/13 PASS**（用户配置指纹前/后 `0dc1c175737f30af` 一致，用户运行中的旧版未被打断）。
+
+**交付**：
+- exe **42,655,744 字节** SHA256 **`13F884CCF77D881F8421BEAFF835B422E6334F2CA5A37EFF2915BD1BCDB039B4`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.7.exe` / `release\GOGO\AudioMixing-v2.59.7.exe` / 桌面 / 归档 五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 归档：`版本备份\电脑端\v2.59.7-20261225-0303-左栏大标题跳转双击不隐藏高级展开精简节点与自启动按钮修复\成品\`（含 2.59.7 exe + 2.106 APK）。
+- 桌面：新增 `AudioMixing-v2.59.7.exe` 最新；此前各版本（含运行中旧版）均未触碰、保留作回退。
+
+**边界/操作**：仅 PC 左栏/设置/诊断嵌入页 UI 与自启动写入判断改动，未改协议、默认值、音频链路；Android 2.106 不变。退出旧版后运行桌面 `AudioMixing-v2.59.7.exe`：点左栏「设置」「诊断」大标题直接进对应页面顶；小节点单击/双击都只是跳转+高亮（不再隐藏/变淡）；高级设置 5 块直接展开显示；设置节点 9 颗（简洁档 7 颗可见）、诊断节点 12 颗两列；开机自启动点一次若真实没登记会自动补写并刷新顶部按钮为「开」。左栏条目仍较多，窗口较矮时可滚动。
+
+## 2026-12-25 PC 2.59.6（诊断 17 个小节点搬到左栏两列；高级设置拆成 5 个独立折叠/节点）
+
+### BUG-20261224-16：图一的诊断小卡片没在左侧（太长要两列）；「高级设置」一个大折叠没有拆开
+
+**用户要求（2026-12-25，配图一 + 追问/答复）**：
+1. 图一那排诊断小卡片（进程/适配/本机/对端/控制面/路由/发送端/频道广播音源判定/快速上手自检/接收端/播放端/本机声音来源与直通/蓝牙/网络自检/音源状态/发送端判定依据/最近日志）像设置一样放到左侧；
+2. 左栏太长塞不下就做两列；
+3. 「高级设置」拆开（不再一个折叠包住全部技术项）。
+
+**根因 / 现状**：
+- 诊断页 `render_diagnose_html()` 的小卡片还留在诊断 iframe 内的「诊断」折叠里（2.59.4 位置）；左栏「工具 ▼」里仍是一颗「诊断」按钮，没有分区子节点。
+- 诊断是独立 iframe（`/diagnose?embed=1`），节点列表/异常态由诊断内容生成，不能像设置分区那样在主页面写死成最终状态；而且监控模式原地诊断（`monitorShowDiagnose`）与主控制台诊断共用同一页面，需要区别处理。
+- 设置页技术项仍收在单个 `<details id="advancedSettings">` 折叠里（2.59.3 起），用户认为应该拆成独立分区。
+
+**修复（PC 2.59.6，仅升第三位；Android 2.106 不改）**：
+- **`audiomixing/ui/index.html` 左栏「工具 ▼」→ 诊断改「诊断 ▼」+ 两列小节点**：
+  - 删除原 `data-tab="diagnose" onclick="setRail('diagnose')"` 单按钮；在「工具」`.rail-sub` 里新增嵌套 `<div class="rail-group open rail-diag-block" id="railDiagSub">` + `<button class="tab rail-group-head rail-diag-head" onclick="toggleRailGroup('railDiagSub')">诊断 ▼</button>` + `<div class="rail-diag-grid" id="railDiagGrid">`，预置 17 颗 `<button class="tab rail-diag-btn" data-diag-target="sec-0..16" aria-pressed="true">`（文案与图一一致），位于「放行防火墙」下方、「恢复声音」上方。
+  - CSS：`.rail-diag-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;...}` 两列（窄列里长标题自动折行）、`.rail-tabs .tab.rail-diag-btn{...font-size:10.5px;line-height:1.3;padding:4px 2px;...}`、`.on` 高亮、`.abn` 异常黄色、`.off` 隐藏变淡、`.rail-diag-block:not(.open) .rail-diag-grid{display:none}`。
+  - `initRailGroups()` 增加 `railDiagSub`；`expandRailGroupForPane('diagnose')` 同时展开 `railGroupTools` 与 `railDiagSub`；`applyPane()` 对 `.rail-diag-btn` 单独高亮（`activeDiagTarget` 优先，回退第一颗可见）。
+- **诊断 iframe 与左栏同步/跳转**：
+  - `diagnoseEmbedSrc(railnav)` 支持追加 `railnav=1`；`ensureDiagnoseFrame()` 改为 `diagnoseEmbedSrc(true)` 并挂 `load` 监听 `syncDiagRail()`（只挂一次）。
+  - `syncDiagRail()` 从 `diagnoseFrame.contentDocument` 读 `.grid .sec`（`id`、`.sec-h .sec-t` 标题按 `（` 截短、`.tone-warn` 异常态），重建 `#railDiagGrid` 按钮并套用 `diagHidden` Set（iframe 刷新后仍保持隐藏）；`applyPane()` 刷新高亮。
+  - 单击（230ms pending）`diagJump()`：设 `activeDiagTarget`/`pendingDiagJump`，不在诊断页先 `setRail('diagnose')` 再 `doDiagJump()`；`doDiagJump` 从 iframe 找 `sec` 并 `scrollIntoView({behavior:'instant', block:'start'})` + flash，若 iframe 未加载完则等 `load` 后 80ms 执行（诊断页 CSS `html{scroll-behavior:smooth}` 会让加载当帧的平滑滚动被后续布局打断只滚一小段，所以用 instant）。
+  - 双击取消 pending 后 `diagHide()`：`diagHidden.add(id)` + 分区加 `is-hidden` + 节点 `.off`/`aria-pressed=false`；单击同一节点恢复并跳转。
+  - 静态预置 17 项保证首次打开前也能点；iframe 加载后按真实分区重建（分区数量/标题/异常变化都能跟上）。
+- **`audiomixing/webui.py render_diagnose_html()`**：`<head>` 脚本按 `railnav=1` 加 `html.railnav`；CSS 新增 `html.railnav .diag-fold{display:none!important}`——主控制台诊断页内不再重复显示「诊断」折叠，监控模式原地诊断（`monitorShowDiagnose` 仍调用 `diagnoseEmbedSrc()` 不带 railnav）保留原页内折叠。
+- **`audiomixing/ui/index.html` 高级设置拆开（`#cardSettings`）**：
+  - 删除 `<details id="advancedSettings">`（「高级设置（一般不用动）」），拆成 5 个独立默认折叠 `.set-fold.set-sec`：`setsec-token`（局域网令牌：setLanToken/copyLanTokenBtn/rotateLanTokenBtn）、`setsec-audio`（声音与编码：setJitter/setCodec/setSilentVolHint/testBtn）、`setsec-autostart`（启动方式：setAutostartMethod/Hint）、`setsec-usb`（USB 连接（进阶）：setUsbAuto/setUsbTether/Hint）、`setsec-mcp`（AI 控制（MCP）：mcpConfigBox/Pre/Hint）；控件 id 仍唯一、无 `.more` 类（简洁档可见）。
+  - 左栏「设置 ▼」`.rail-set-btn` 由 9 颗改 13 颗：常规 5 颗（外观与主题/节点名称/迷你悬浮窗/开机自启动/点对点链路）+ 原高级拆出的 5 颗（局域网令牌/声音与编码/启动方式/USB 连接/AI 控制）+ 端口设置/版本与运行/设备关系图（后两颗简洁档隐藏规则不变）。单击跳转并自动展开对应折叠，双击隐藏该折叠（节点变淡，单击恢复）。
+- 版本：PC 2.59.5→**2.59.6**（仅第三位）；Android 2.106 不变。
+
+**回归/验证**：
+- 测试（`tests/test_audiomixing.py`，742→**743 项**）：
+  - `test_pc_sidebar_layout_matches_sketch_and_advanced_visible`：左栏按钮顺序改为含诊断 17 节点两列与设置 13 节点；断言无 `advancedSettings`、5 个拆分折叠各自默认关闭、常用项在折叠外、各技术控件落在对应分区内。
+  - `test_pc_settings_section_titles_click_jump_dblclick_hide`：目标/文案 9→13、5 个拆分折叠均带 `set-fold set-sec`。
+  - 新增 `test_pc_diagnose_nodes_in_rail_two_columns_and_js`：17 节点目标/文案/顺序、两列网格与 `.on/.abn/.off` 样式、`railnav=1` 与 webui 隐藏页内折叠、同步/跳转/隐藏/刷新保持 JS 令牌、分组自动展开。
+- PC 全量单测 **743 项 OK**（104.21s）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_apk --release`（2.106 不变，六处同哈希）全 PASS；`selftest_twonode` 单独运行 **44/44 PASS**。
+- **源码沙箱 + 无头 Chrome CDP 实测**（临时 `AUDIOMIXING_HOME`、随机端口、1180×920）：
+  - 设置简洁档：13 颗节点中可见 11（端口/关系图隐藏），5 个折叠区默认关闭、无 `advancedSettings`；左栏 `clientHeight=905 / scrollHeight=1328`（条目变多需滚动，见边界）；两列诊断网格 `gridTemplateColumns` 为 2 列。
+  - 设置交互：单击「声音与编码」→ 分区打开、滚到可视、高亮、flash；双击「局域网令牌」→ `is-hidden`/节点 `off`/`aria-pressed=false`/`opacity:0.4`；单击恢复→展开、取消 `.off`、高亮。
+  - 诊断交互：从设置页单击「发送端判定依据」→ 切到 `diagnose`、iframe 带 `railnav=1`、页内 `.diag-fold` computed `display:none`、17 节点从真实分区重建、iframe `scrollY=3071` 目标分区可见（`top=412`，已滚到底部上限）；双击「最近日志」→ iframe 分区 `display:none`、节点变淡；`contentWindow.location.reload()` 刷新后隐藏仍保持、节点重建 17 项；单击恢复→显示并高亮。
+  - 监控模式：`setRail('monitor')` 后点监控左栏「诊断」→ `monitorFrame` 加载 `/diagnose?embed=1...`（不带 railnav），页内 `.diag-fold` 仍 `display:block`、默认展开。
+  - 详细档：13 颗设置节点全部可见；截图人工核对两列诊断节点换行、设置 5 个折叠与展开效果。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59.6' build_time='2026-12-25 02:14' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.6.exe` **13/13 PASS**（用户配置指纹前/后 `1d0d737e3f4330b7` 一致，用户运行中的旧版未被打断）。
+
+**交付**：
+- exe **42,657,792 字节** SHA256 **`6B85EDA023BCBB71279919BCBD0ED5B0F2A21A497070A79C4FBA4476AC5276FB`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.6.exe` / `release\GOGO\AudioMixing-v2.59.6.exe` / 桌面 / 归档 五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 归档：`版本备份\电脑端\v2.59.6-20261225-0223-诊断分区节点左栏两列与高级设置拆分\成品\`（含 2.59.6 exe + 2.106 APK）。
+- 桌面：新增 `AudioMixing-v2.59.6.exe` 最新；此前各版本（含运行中的旧版）均未触碰、保留作回退。
+
+**边界/操作**：仅 PC 左栏/设置/诊断嵌入页 UI 与脚本改动，未改诊断数据、设置项语义、协议、默认值或音频链路；Android 2.106 不变。退出旧版后运行桌面 `AudioMixing-v2.59.6.exe`：左栏「工具 ▼ → 诊断 ▼」为两列 17 个分区节点（单击切诊断页并跳转、双击隐藏并刷新后保持），「设置 ▼」为 13 个分区节点（其中原高级设置拆成局域网令牌/声音与编码/启动方式/USB 连接/AI 控制 5 块各自折叠，单击跳转并自动展开、双击隐藏）；诊断页内不再重复显示「诊断」折叠（监控原地诊断仍保留）。左栏条目较多，窗口较矮时请用左栏滚动条；简洁档端口设置/设备关系图及其节点仍隐藏，切「详细」可见。
+
+## 2026-12-25 PC 2.59.5（诊断小卡片位置确认；设置分区小标题搬到左栏原「通用设置」位置）
+
+### BUG-20261224-15：设置左栏仍是「通用设置」总入口，图3 那排分区小节点还摊在设置页顶部
+
+**用户要求（2026-12-25，配图1/图2/图3）**：
+1. 图1：诊断页的小卡片就放在红框位置（「诊断已就绪」下方、「进程」分区上方，「诊断」折叠下）；
+2. 图2/图3：左栏「设置 ▼」里不要「通用设置」，而是把图3 那排小节点（外观与主题/节点名称/迷你悬浮窗/开机自启动/点对点链路/高级设置/版本与运行，详细档再加端口设置/设备关系图）放到原本「通用设置」的位置。
+
+**根因 / 现状**：
+- 2.59.4 把 9 个设置分区小标题放在 `#cardSettings` 顶部 `<details id="settingsTocFold">` 里，左栏「设置」分组仍是一颗「通用设置」总入口（`#railVer`），与用户预期相反：小节点应直接出现在左栏原「通用设置」位置。
+- 诊断页 `render_diagnose_html()` 的「诊断」折叠 + 17 个小按键已经位于图1 红框位置（`rec` 之后、`.grid` 之前），本轮无需改动。
+
+**修复（PC 2.59.5，仅升第三位；Android 2.106 不改）**：
+- `audiomixing/ui/index.html` 左栏 `#pageTabs` → `#railGroupSettings`：
+  - 删除 `#railVer`（`data-tab="ver"` 的「通用设置」总入口）。
+  - 在原位置（`.rail-sub` 开头）直接放 9 颗设置分区小标题：`<button class="tab rail-sub-btn rail-set-btn" type="button" data-target="..." aria-pressed="true" title="…：单击跳转到本分区；双击隐藏本分区">`，顺序与图3 一致：`setsec-appearance`(外观与主题)、`setsec-name`(节点名称)、`setsec-overlay`(迷你悬浮窗)、`setsec-launch`(开机自启动)、`setsec-link`(点对点链路)、`advancedSettings`(高级设置)、`settingsPorts`(端口设置)、`settingsVersion`(版本与运行)、`settingsRel`(设备关系图)；其后仍是「我要报官」「手机端二维码」。
+  - `#cardSettings` 里 2.59.4 的 `<details id="settingsTocFold">` 折叠条整块移除（节点是搬走不是复制），页面只保留分区内容与既有 `<h2>通用设置</h2>`。
+- CSS：
+  - 删除 `.set-toc` / `.set-toc-btn` / `.set-toc-btn.off` 旧样式；新增 `.rail-tabs .tab.rail-set-btn{padding:4px 10px;font-size:12px;line-height:1.4}` 与 `.rail-tabs .tab.rail-set-btn.off{opacity:.4}`（隐藏分区后节点变淡，单击可恢复）。
+  - 简洁档隐藏规则由 `.set-toc-btn[data-target="settingsPorts|settingsRel"]` 改为 `.rail-set-btn[data-target="settingsPorts|settingsRel"]{display:none!important}`（与端口/关系图卡片隐藏同步）。
+  - 左栏子项与间距收紧，避免 9 颗小标题把「自动化」和版本号挤出首屏：`.rail{gap:6px;padding:12px 12px 12px}`、`.rail .logo` 下边距 10→6、`.rail .node` 下边距 8→6、`.rail-tabs{gap:5px}`、`.rail-group{gap:5px}`、`.rail-sub{gap:4px}`、`.tab.rail-sub-btn{font-size:12px;padding:5px 10px}`。
+- JS（`initPane()` 前挂载，原 `setToc*` 系列改造）：
+  - 作用对象从 `.set-toc-btn` 改为 `.rail-set-btn`；监听仍为 `click` 设 230ms pending、`dblclick` 取消 pending 后隐藏。
+  - `setTocJump(btn)`：记录 `activeSetTarget = btn.dataset.target`；若当前不在设置页（`activePane !== 'ver'`）先 `setRail('ver')`（否则 `applyPane()` 刷新高亮）；随后移除目标 `is-hidden`（`DETAILS` 自动 `open=true`）、去 `.off`、`aria-pressed=true`、`scrollIntoView({behavior:'smooth',block:'start'})` + `flash`。
+  - `setTocHide(btn)`：目标加 `is-hidden`、按钮加 `.off`、`aria-pressed=false`。
+  - 高亮：新增顶层 `let activeSetTarget = ''`；`applyPane()` 对 `.rail-set-btn` 单独处理——不带 `data-tab`（否则 9 颗会一起点亮/熄灭），优先高亮 `data-target === activeSetTarget` 且 `offsetParent !== null` 的那颗，否则回退第一颗可见项（简洁档端口/关系图被 CSS 隐藏时不会选中隐藏项）。
+- 版本：PC `audiomixing/__init__.py` `__version__` 2.59.4→**2.59.5**（仅第三位）；`__phone_version__`、`android/app/build.gradle`、`tools/check_apk.py` 保持 2.106 不动。
+
+**回归/验证**：
+- 测试更新（`tests/test_audiomixing.py`）：
+  - `test_pc_sidebar_layout_matches_sketch_and_advanced_visible`：左栏顺序改用真实 `<button>` 文本提取核对（`… 工具/放行防火墙/诊断/恢复声音/设置/外观与主题/节点名称/迷你悬浮窗/开机自启动/点对点链路/高级设置/端口设置/版本与运行/设备关系图/我要报官/手机端二维码/自动化`），断言 `#railVer` 与 `>通用设置</button>` 已移除、`rail-set-btn` 与 `data-target` 各 9 个、简洁档隐藏规则改 `.rail-set-btn`。
+  - `test_pc_settings_section_titles_click_jump_dblclick_hide`：重写为断言页面无 `settingsTocFold`/`set-toc-btn`、左栏 9 颗目标与文案顺序齐全且带 `aria-pressed` 与「单击…双击…」tooltip、目标 id 与 `.set-sec` 仍在、JS/CSS 令牌（`.rail-set-btn` 监听、`setRail('ver')`、`activeSetTarget`、`applyPane()`、aria-pressed true/false、`.rail-set-btn.off`、230ms pending）。
+- PC 全量单测 **742 项 OK**（109.36s）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop` 全 PASS；`check_apk --release` PASS（2.106 不变，六处同哈希）；`selftest_twonode` 单独运行 **44/44 PASS**。
+- **源码沙箱 + 无头 Chrome CDP 实测**（临时 `AUDIOMIXING_HOME`、随机端口、1180×920）：
+  - 简洁档：左栏设置组 9 颗中显示 7 颗（端口设置/设备关系图 `display:none`），无「通用设置」按钮、无 `settingsTocFold`/`.set-toc-btn`，`body[data-pane=ver]`，当前项高亮「外观与主题」；左栏 `clientHeight=920 / scrollHeight=920`，一屏内看到「自动化」与版本号（截图确认）。
+  - 交互：双击「迷你悬浮窗」→ 分区 `is-hidden`/`display:none`、按钮 `.off`/`aria-pressed=false`/`opacity:0.4`；单击同一项 → 恢复显示、高亮、flash；高级设置折叠状态下单击 → `open=true` 并跳转、高亮；从「本机状态」页单击「版本与运行」→ 自动切到 `ver` 并滚到该分区（`top≈790`，`scrollY=209`）、高亮该项。
+  - 详细档：9 颗全部可见，单击「端口设置」→ 切到设置页 `display:block`、高亮该项。
+  - 诊断页（图1位置）：`diag-fold` 默认展开、summary「诊断 单击跳转 · 双击隐藏」、17 个小按键，位置在 `#rec` 之后、第一个 `.sec` 之前，`.sec` 透明无圆角，未变。
+- 构建：Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59.5' build_time='2026-12-25 01:35' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.5.exe` **13/13 PASS**（用户配置指纹前/后 `2a5da7b981d5ab32` 一致；用户运行中的桌面 `AudioMixing-v2.59.4.exe` PID 41820/42400 未打断）。
+
+**交付**：
+- exe **42,655,232 字节** SHA256 **`A1F03DAAF809B0F2620808B37D7575A2143A82435E7DC25D8FD9590FE617860E`**（`dist_nuitka\AudioMixing.exe` / `release\AudioMixing-v2.59.5.exe` / `release\GOGO\AudioMixing-v2.59.5.exe` / 桌面 / 归档 五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 归档：`版本备份\电脑端\v2.59.5-20261225-0147-设置分区小标题移入左栏原通用设置位\成品\`（含 2.59.5 exe + 2.106 APK）。
+- 桌面：新增 `AudioMixing-v2.59.5.exe`（最新）；运行中的 `AudioMixing-v2.59.4.exe`（PID 41820/42400）与 `AudioMixing-v2.59.3.exe` 均未触碰、保留作回退。
+
+**边界/操作**：仅 PC 左栏/设置页 UI 与脚本改动，未改诊断数据、设置项语义、协议、默认值或音频链路；Android 2.106 不变。退出运行中的 2.59.4 后运行桌面 `AudioMixing-v2.59.5.exe`：左栏「设置 ▼」直接列 9 颗分区小标题（简洁档隐藏端口设置/设备关系图），单击切到设置页并跳转、双击隐藏该分区（节点变淡，单击恢复）；设置页顶部不再有「设置」折叠条；诊断页小卡片保持在「诊断」折叠下。
+
+## 2026-12-25 PC 2.59.4（诊断分区小标题收进「诊断」+去卡片化；设置分区小标题收进「设置」+单击跳转双击隐藏）
+
+### BUG-20261224-14：诊断小卡片/卡片外框与设置分区小标题交互重排
+
+**用户要求（2026-12-25，配图1/图2）**：
+1. 图1诊断页顶部那排小卡片（进程/适配/本机/对端/…）全部塞到「诊断」下面展开可见；逻辑改为**单击跳转、双击隐藏**；
+2. 图2那种分区卡片形式不要了；
+3. 设置页也这样：每个分区的小标题都塞到「设置」的展开页下面，**单击跳转、双击隐藏**。
+
+**根因 / 现状**：
+- 诊断页 `render_diagnose_html()`（`webui.py`）顶部 `<nav class="toc">` 直接平铺在摘要下方；`toc-btn` 旧逻辑是单击延时 230ms 切换显隐、双击跳转（与用户要求相反），且异常分区被硬禁止隐藏；每个诊断分区 `.sec` 带圆角边框/卡片底色/阴影。
+- 设置页 `index.html` 无分区小标题导航；各区散落在一张长卡里/多个卡片，无法快速跳转或临时隐藏。
+
+**修复（PC 2.59.4，仅升第三位；Android 2.106 不改）**：
+- **诊断页（`webui.py render_diagnose_html`）**：
+  - `<nav class="toc">` 收进 `<details class="diag-fold" open><summary>诊断 <span class="fold-tip">单击跳转 · 双击隐藏</span></summary>…</details>`，默认展开可见、点「诊断」可收起；新增 `.diag-fold` 样式（圆角折叠条、箭头）。
+  - 小卡片逻辑反转：`click` 延时 230ms 后 `jump(btn)`（移除 `is-hidden`、取消 `.off`、`scrollIntoView` + flash）；`dblclick` 取消 pending 后 `hide(btn)`（加 `is-hidden`、`.off`、`aria-pressed=false`）；`hide()` 不再拦截 `.abn` 异常分区（异常只标黄，可隐藏，单击随时恢复）；tooltip 改「此分区有异常 · 单击：跳转到本分区；双击：隐藏本分区」/「单击：跳转到本分区；双击：隐藏本分区」；摘要副标题同步。
+  - **去卡片化（图2）**：`.grid` 从多列卡片网格改为单列竖向流式（`display:flex;flex-direction:column;gap:16px`）；`.sec` 背景透明、无边框/圆角/阴影（`background:transparent;border:0;border-radius:0;box-shadow:none;overflow:visible`）；`.sec-h` 只留底部细分隔线、透明背景；`.sec-b` 去掉左右卡片内边距；`.sec.flash` 改为背景闪烁。内部蓝牙/步骤/自检结构保留。
+- **设置页（`audiomixing/ui/index.html`）**：
+  - `#cardSettings` 顶部新增 `<details class="set-fold set-toc-fold" id="settingsTocFold" open><summary>设置 <span class="fold-tip">单击跳转 · 双击隐藏</span></summary><div class="set-toc">…</div></details>`，列出 9 个分区小标题按钮（`.set-toc-btn` + `data-target`）：外观与主题(`setsec-appearance`)、节点名称(`setsec-name`)、迷你悬浮窗(`setsec-overlay`)、开机自启动(`setsec-launch`)、点对点链路(`setsec-link`)、高级设置(`advancedSettings`)、端口设置(`settingsPorts`)、版本与运行(`settingsVersion`)、设备关系图(`settingsRel`)。简洁档隐藏端口/关系图分区时对应小标题也一起隐藏（CSS `html:not(.fullui) .set-toc-btn[data-target="settingsPorts|settingsRel"]{display:none!important}`），避免点了没反应。
+  - 给上述分区加对应 `id` + `.set-sec`：kitprefs 包 `setsec-appearance`；节点名称区包 `setsec-name`；迷你悬浮窗 `.fields` 加 id/class；开机自启动与点对点链路两个 `.f` 分别加 id/class；高级设置 details 加 `set-sec`；端口/版本/关系图 `<section>` 加 id + `set-sec`。
+  - JS（在 `initPane()` 前挂载 `.set-toc-btn`）：`setTocJump(btn)` 移除目标 `is-hidden`（若目标是 `DETAILS` 自动 `open=true`）、取消 `.off`、`scrollIntoView({behavior:'smooth',block:'start'})` + flash；`setTocHide(btn)` 加 `is-hidden` + `.off`；单击延时 230ms 触发 jump、双击取消 pending 后 hide（与诊断一致）。CSS 新增 `.set-toc` / `.set-toc-btn` / `.set-sec.is-hidden` / `.set-sec.flash`。
+- 版本：PC 2.59.3→**2.59.4**（仅第三位）；Android 2.106 未改不重打。
+
+**回归/验证**：
+- 测试更新：诊断测试断言 `diag-fold open` + summary、新 tooltip、`if(b)jump(b)`/`hide(btn)`、无异常禁隐藏拦截、`sec` 透明无圆角无边框、grid 单列；设置测试新增 `test_pc_settings_section_titles_click_jump_dblclick_hide`（9 个按钮目标齐全/目标 id 存在/容器带 set-sec/JS 令牌/CSS 简洁档隐藏端口关系图标题），并修正旧断言 class 名。
+- PC 全量单测 **742 项 OK**（101.23s）；UI 语法/残留、各静态门禁、`check_apk --release`（2.106 不变）、`selftest_twonode` **44/44 PASS**。
+- **实测截图**（源码沙箱 + 无头 Chrome）：诊断页 `?diagnose?embed=1` 显示「诊断」折叠下 17 个小标题、正文透明无卡片；设置页顶部「设置」展开区 9 个小标题 + 常用设置+高级折叠+版本。
+- **实测运行时交互**（Chrome CDP）：设置页双击 `setsec-overlay` 小标题→`is-hidden=true`，单击→恢复显示；`settingsTocFold.open=true`、按钮数 9、简洁档端口小标题 `display:none`；诊断页分区 computed `backgroundColor=rgba(0,0,0,0)`/`borderRadius=0px`/`borderTopWidth=0px`，双击→隐藏、单击→恢复、`diag-fold` 展开且 summary 为「诊断 单击跳转 · 双击隐藏」。
+- Nuitka onefile baseline：AVX-512(zmm) **0 条** PASS；构建自检 `version='2.59.4' build_time='2026-12-25 01:10' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.4.exe` **13/13 PASS**（配置指纹前/后 `10223a5f8569ece2` 一致；用户运行中的 2.59.3 未打断）。
+
+**交付**：
+- exe **42,655,744 字节** SHA256 **`75332E6E77DB1EE8D4C548D582E508B9D350B892F13B3A33A31AF386DC1B1A81`**（五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 归档：`版本备份\电脑端\v2.59.4-20261225-0117-诊断去卡片与设置分区小标题单击跳转双击隐藏\成品\`。
+- 桌面保留 2.59.4 最新 + 运行中的 2.59.3 回退；旧 2.59.2 移到 `版本备份\电脑端\桌面旧版清理-20261225-0117\`（未删）。
+
+**边界/操作**：仅 PC 诊断页与设置页 UI/脚本改动，未改诊断数据/协议/默认值/音频链路；Android 2.106 不变。退出运行中的 2.59.3 后运行桌面 `AudioMixing-v2.59.4.exe`。诊断分区小标题在「诊断」折叠下，设置分区小标题在「设置」折叠下；单击小标题跳转（隐藏的会恢复显示；高级设置会自动展开），双击隐藏分区；简洁档端口/关系图小标题随分区一起隐藏，切「详细」可见。
+
+## 2026-12-25 PC 2.59.3（通用设置页精简：常用项外露 + 技术项高级折叠 + 简洁档去噪）
+
+### BUG-20261224-13：用户反馈通用设置内容太多、不像人类能操作的软件
+
+**现象/用户要求（2026-12-25）**：2.59.2 把令牌/缓冲/编码/静音档/自启动/链路/USB/AI 控制等全部摊在「通用设置」页且带大段说明，外加端口设置/版本/关系图卡片全部同页显示，第一屏密密麻麻（截图可见主题色后还有流动灯效/自定义取色、悬浮窗四行说明、令牌/缓冲直接铺开）。
+
+**根因**：
+- 2.59.2 为回应“高级设置藏太深”把 `<details>` 全部拆开，但没有区分“常用”与“技术项”，也没有利用现有简洁/详细模式：`.hint` 不在简洁档隐藏名单里，大段说明在简洁档全部显示；主题色行的自定义取色/渐变/流动灯效也默认可见；端口设置、设备关系图卡片在简洁档仍显示。
+- 注意 `.more` 类在简洁档被 `html:not(.fullui) .more{display:none!important}` 整块隐藏，因此新折叠不能复用 `.more`。
+
+**修复（`audiomixing/ui/index.html`，PC 2.59.3，仅升第三位；Android 2.106 不改）**：
+- `#cardSettings` 精简为“常用项直接显示 + 技术项默认折叠”：
+  - 常用（折叠外）：语言/外观/主题色（简洁档只留 4 个预设色圆点；自定义取色/渐变/流动灯效改由 CSS `html:not(.fullui) .kitprefs .kitrow:nth-child(4)/.kitcolor/.kitlbl` 隐藏，详细档仍可见）、节点名称+保存、迷你悬浮窗（开启/允许拖动/不透明度；长说明改为 `.note` 简洁档隐藏，标签加 tooltip）、开机自启动、点对点链路偏好按钮。
+  - 高级设置：`<details class="set-fold" id="advancedSettings">` 默认折叠、summary「高级设置（一般不用动）」；内含 局域网令牌 / 抖动缓冲 / 默认编码 / 静音档音量 / 自启动方式 / USB 连接（setUsbAuto/setUsbTether）/ 测试音箱 / AI 控制（MCP）。`.set-fold` 不使用 `.more`，简洁档也可展开；`.set-fold>summary/.fold-body[open]` 样式新增。
+  - 简洁档隐藏技术卡片：`html:not(.fullui) .card[data-card="ports"]`（端口设置）与 `[data-card="rel"]`（设备关系图）互相不显示；切「详细」照常显示。版本与运行卡片保留（版本号必须可见）。
+  - 搬家后关键控件全页唯一（setLaunchAtLogin/linkPrefSeg/setMiniOverlay 等各 1 个），避免重复 id。
+- 文案：顶部说明改为“这页只留常用项；高级/技术项收在下面…；工具/报官/二维码在左栏”；AI MCP/静音档等说明压缩。
+
+**回归/验证**：
+- 更新 `test_pc_sidebar_layout_matches_sketch_and_advanced_visible`：断言 `<details class="set-fold" id="advancedSettings">` 默认折叠（无 open）、summary 文案、常用控件（setName/setMiniOverlay/setMiniOverlayInteractive/setMiniOverlayOpacity/setLaunchAtLogin/linkPrefSeg）在折叠外且不在折叠内、9 个技术控件在折叠内、长说明为 `.note`、`.set-fold` 样式、简洁档隐藏 kit 流动/取色与 ports/rel 卡 CSS、关键 id 全页唯一。
+- PC 全量单测 **741 项 OK**（113.89s）；`check_ui_syntax`/`check_ui_residue`/各静态门禁/`check_apk --release`（2.106 不变）PASS；`selftest_twonode` **44/44 PASS**。
+- **实测截图**（源码沙箱 + Chrome 无头 1280×1100，`?pane=ver`，默认简洁档）：首版确认常用项外露/高级折叠/主题行只剩色点/长说明消失；再加隐藏 ports/rel 后重截，页面只剩 通用设置（常用项+高级设置折叠）+ 版本与运行，空白干净、无端口/关系图。
+- Nuitka onefile baseline：AVX-512(zmm) **0 条** PASS；构建自检 `version='2.59.3' build_time='2026-12-25 00:43' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.3.exe` **13/13 PASS**（启动前/后配置指纹 `9219555a18ddfa47` 一致；用户运行中的 2.59.2 未打断）。
+
+**交付**：
+- exe **42,655,744 字节** SHA256 **`9EFC586714D36B8D35DFD16BCCF562D948C8285369877DB011622A272A6DA272`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 归档五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 版本归档：`版本备份\电脑端\v2.59.3-20261225-0052-设置页精简常用与高级折叠\成品\`（2.59.3 exe + 2.106 APK）。
+- 桌面：保留 `AudioMixing-v2.59.3.exe`（最新）+ `AudioMixing-v2.59.2.exe`（回退，用户正在运行）；旧 `2.59.1` 移到 `版本备份\电脑端\桌面旧版清理-20261225-0052\`（未删）。
+
+**边界/操作**：只改 PC 设置页布局/样式与测试，未改协议/默认值/音频链路；Android 2.106 不变。退出运行中的 2.59.2 后运行桌面 `AudioMixing-v2.59.3.exe`；常用设置默认可见，技术项点「高级设置（一般不用动）」展开；端口设置/设备关系图切顶部「详细」查看。详细档保留全部主题自定义/流动灯效/AI MCP 等原功能。
+
+## 2026-12-25 PC 2.59.2（左栏按用户图2分组重排 + 通用设置不再折叠深藏）
+
+### BUG-20261224-12：电脑左栏排布按图2重排；“高级设置”折叠藏太深；简洁档子项被全局 `.sub` 规则误隐藏
+
+**用户要求（2026-12-24/25）**：电脑排布按图2：
+```
+[简洁] [详细]
+本机状态
+设备与路由
+广播
+声音总控
+域
+工具 ▼
+  放行防火墙
+  诊断
+  恢复声音
+设置 ▼
+  通用设置
+  我要报官
+  手机端二维码
+自动化
+```
+并指出“你的高级设置藏的太深了”。
+
+**根因 / 位置**：
+- `audiomixing/ui/index.html` 左栏 `#pageTabs` 仍是平铺：设置/二维码单独按钮，放行防火墙/诊断/恢复声音/我要报官/测试音箱塞在设置页 `<details id="advancedSettings">` 折叠里的维护行；用户进入设置还要再展开“高级设置”才能找到维护工具，层级过深。
+- 新增分组子项按钮最初用 `class="tab sub"`，与现有简洁档全局规则 `html:not(.fullui) .sub{display:none}`（用于隐藏副标题/细节）冲突：DOM 中 `railGroupTools` 有 `open`、`.rail-sub` 计算 `display:flex`，但子按钮计算 `display:none`（无头 Chrome CDP 实测 `sheight=0, bdisp=none`），导致截图里分组像空壳。改为独立类名 `rail-sub-btn` 后中招解除。
+- 版本号遵循用户 2026-12-24 规则：只递增第三位（2.59.1→**2.59.2**），需求修改段由用户决定；Android 2.106 不改不重打。
+
+**修复（`audiomixing/ui/index.html`，PC 2.59.2）**：
+- 左栏 `#pageTabs` 按图重排：本机状态 / 设备与路由 / 广播 / 声音总控 / 域 / 分隔线 / 工具组 / 设置组 / 分隔线 / 自动化。
+  - 工具组 `#railGroupTools`（默认展开、`open`）：放行防火墙（`runFirewall()`）、诊断（`data-tab="diagnose" onclick="setRail('diagnose')"`）、恢复声音（`recoverAudio()`）。
+  - 设置组 `#railGroupSettings`（默认展开、`open`）：通用设置（`#railVer data-tab="ver" onclick="setRail('ver')"`）、我要报官（`data-tab="report" onclick="reportBug()"`）、手机端二维码（`data-tab="qr" onclick="setRail('qr')"`）。
+  - 自动化保留在组后；简洁/详细仍在顶部工具行（原有快捷键/监控/自启动/快速上手全部保留）。
+- 分组折叠：`toggleRailGroup(id)` 切换 `.open`/`aria-expanded` 并写 `localStorage['wl-group-'+id]`；`initRailGroups()` 在 `initPane()` 初始化默认展开；`expandRailGroupForPane(pane)` 在 `applyPane()` 自动展开当前页所在分组（diagnose→工具，ver/qr/report→设置）。CSS 子项独立类 `.rail-sub-btn`（不再用 `.sub`），`.rail-group:not(.open) .rail-sub{display:none}`。
+- 设置页：`<h2>设置</h2>`→`<h2>通用设置</h2>`；删除 `<details class="more" id="advancedSettings">` 与 summary，改成直接显示的 `<div id="advancedSettings">`；令牌/缓冲/编码/静音档/自启动/开机自启/点对点链路/AI MCP/端口等全部直接可见；维护按钮从设置页移到左栏分组，设置页只保留「测试音箱」`#testBtn`；提示文案同步说明左栏工具/设置入口。
+- 子项按钮样式：`class="tab rail-sub-btn"`，高亮 `.tab.rail-sub-btn.on`；修掉简洁档被 `.sub` 隐藏的实际故障。
+
+**回归/验证**：
+- 新增 `test_pc_sidebar_layout_matches_sketch_and_advanced_visible`：断言左栏顺序（本机状态→…→工具→放行防火墙→诊断→恢复声音→设置→通用设置→我要报官→手机端二维码→自动化）、两个分组默认 `open` + 可折叠 JS、子项 `data-tab` 映射、无 `<details ... id="advancedSettings">`、`<h2>通用设置</h2>` 与全部直接显示、设置页不再重复放工具按钮但保留 `testBtn`、`.rail-sub-btn` 不用 `.sub`、`expandRailGroupForPane`/`initRailGroups`/localStorage 持久化。
+- PC 全量单测 **741 项 OK**（103.51s，新增 1 项）；`check_ui_syntax`/`check_ui_residue` RESULT: PASS；`check_apk --release` PASS（2.106 六处一致未改）；各静态门禁 PASS；`selftest_twonode` **44/44 PASS**。
+- **实测截图验证**（沙箱 exe `dist_nuitka\AudioMixing.exe` + 无头 Chrome，1280×1650，`?pane=ver`）：先发现简洁模式下分组子项空白（CDP 测得 `.rail-sub` display:flex 但子按钮 display:none，定位为 `.sub` 全局规则冲突）；改类名重建后重截，左栏「工具」下放行防火墙/诊断/恢复声音、「设置」下通用设置（高亮）/我要报官/手机端二维码、分隔线、自动化全部可见；通用设置页标题与全部字段直接显示，无折叠。
+- Nuitka onefile baseline：AVX-512(zmm) **0 条** PASS；构建自检 `version='2.59.2' build_time='2026-12-25 00:15' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.2.exe` **13/13 PASS**（启动前/后配置指纹 `b290cbeb49a42ece` 一致；用户运行中的桌面 2.59.1 未动）。
+
+**交付**：
+- exe **42,656,256 字节** SHA256 **`58E5017ACC123D2E5E91DADABB38DCCC402F5129690D8D5ADBEC2748CF335CF9`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 版本归档：`版本备份\电脑端\v2.59.2-20261225-0023-左栏按图重排与通用设置直接展开\成品\`（2.59.2 exe + 2.106 APK）。
+- 桌面按“最新版 + 一个回退版”规则：保留 `AudioMixing-v2.59.2.exe`（最新）+ `AudioMixing-v2.59.1.exe`（回退）+ APK 2.106/2.105；旧 `AudioMixing-v2.59.exe` 移到 `版本备份\电脑端\桌面旧版清理-20261225-0024\`（未删）。
+
+**边界/操作**：仅 PC 界面布局改动，Android 2.106 不变；退出运行中的 2.59.1 后运行桌面 `AudioMixing-v2.59.2.exe`。监控模式左栏仍是老监控快捷键（本机/恢复声音/诊断/重载监控），顶部「控制台」切回本控制台排布；设置页只保留「测试音箱」，其余维护工具在左栏「工具」，报官/二维码在左栏「设置」。未改协议/默认值/音频链路。
+
+## 2026-12-24 PC 2.59.1（悬浮窗贴上下自动横排 + 放行防火墙批处理进度/结果 + 监控三键与诊断原地防连点）
+
+### BUG-20261224-11：PC 悬浮窗不能自动横排；放行防火墙窗口空白约30秒后消失；监控左栏三键位置与诊断跳转/连点
+
+**用户要求（2026-12-24）**：
+1. 电脑悬浮窗依旧不能自动横排；
+2. 放行防火墙弹出管理员窗口后三十几秒消失、什么都不显示；
+3. 图2三键位置调整：放行防火墙与我要报官放设置里；诊断按键点一次后直接变灰10秒不让再次触发，且按完不要跳转晃眼；
+4. 命名规则：需求修改段由用户决定，AI 只能改第三位（本轮 PC 2.59→**2.59.1**，Android 不改不重打）。
+
+**根因（代码级）**：
+- `audiomixing/mini_overlay.py` 只支持 `left/right` 吸附与竖排：`edge_hover_active` 仅处理左右；`_metrics` 固定返回竖排尺寸；`_on_drag_end` 只判左右边；`_render` 胶囊/圆点也只按竖排画，所以拖到顶部/底部仍竖排且不吸附。
+- `audiomixing/tray.py add_firewall_rules()` 生成的批处理在 PowerShell 里对每条匹配规则循环调用一次 `Get-NetFirewallApplicationFilter`（每条都查一次慢 CIM），规则/过滤器多时约 30 秒；批处理 `@echo off` 无步骤提示、成功只 `timeout /t 2` 自动关闭；`webui.py /api/firewall` 只返回“已请求”，`index.html runFirewall()` 只 toast 一句不轮询 `/api/firewall/result`，所以用户看到窗口卡一阵消失、无进度无结果。
+- `index.html` 监控左栏 `#monitorRail` 放行防火墙/诊断/我要报官三键并排；诊断 `onclick="setRail('diagnose')"` 切走页面（左侧栏与内容跳变），可反复点击；设置维护区缺“我要报官”。
+
+**修复**：
+- **PC 悬浮窗四边自动横竖排（`mini_overlay.py`、`config.py`）**：
+  - `mini_overlay_dock` 合法值扩为 `left/right/top/bottom/""`；`config.load`、`make_provider`、`make_saver`、`_refresh_data` 同步接受。
+  - `_is_horizontal()` = `dock in ("top","bottom")`；`_metrics()` 按方向返回 `cross=60*scale, length=20*scale+n*42*scale`（竖排 60×length，横排 length×60）；`_clamp_x/_clamp_y` 分别沿上/下与左/右夹紧。
+  - `edge_hover_active(dock, screen_w, win_x, win_y, win_w, win_h, cx, cy, was_expanded, scale, screen_h)` 扩展支持上/下边：顶边触发 `cy<=36*scale`、底边触发 `cy>=screen_h-36*scale`，横向按窗口 `win_x..win_x+win_w ±70*scale`；展开保持区同样分四边。
+  - `_position_update()` 交互/非交互定位支持四边：左右贴边距 8 竖排、上下贴边距 8 横排；隐藏态左/右为 `-(w-peek)`/`sw-peek`，上/下为 `-(h-peek)`/`sh-peek`；`_on_drag_end()` 按距四边最近且 ≤56*scale 吸附并保存 dock/x/y。
+  - `_render()` 胶囊底按方向绘制（竖向上下半圆+中间矩形 / 横向左右半圆+中间矩形）；完整态圆环按方向排列（竖排 cx=w/2,cy=pad+i*slot+slot/2；横排 cy=h/2,cx=...）；隐藏态圆点也按方向排列（上/下横向排点 cy=peek/2 或 h-peek/2，左/右竖向排点 cx=...），颜色/光晕/空心灰不变。
+- **放行防火墙可观察、加速（`tray.py`、`index.html`）**：
+  - 批处理清理 PowerShell 改为先一次性 `Get-NetFirewallApplicationFilter` 建 `$app[$_.InstanceID]=Program` 哈希，再在规则循环里 O(1) 取程序路径（不再每条规则单独查一次），只删 Program 确属本程序/旧 WaveLink 文件已不存在的规则；本机只读基准：1111 个过滤器批量映射约 1.8s。
+  - 批处理加 `title Audio Mixing Firewall`、`[1/5]`~`[5/5]` 中英步骤行、每步写 `RUNNING:clean/del/tcp/udp/verify` 到结果文件，成功打印结果并 `timeout /t 8 /nobreak`（原 2 秒）；失败仍 `FAIL:rules` + `pause`；批处理仍不带 `chcp` 避免中文路径乱码。
+  - `tray.firewall_result_state()` 新增 `RUNNING:` → `state:"running", detail` 中文阶段映射（待清理/删旧规则/加 TCP/加 UDP/校验）。
+  - `index.html runFirewall()` 加 `firewallBusy` 防重入，发请求后每 750ms 轮询 `/api/firewall/result`（最多约 90 秒），把 running 阶段、成功“防火墙放行完成”、失败原因用 toast 显示。
+- **监控左栏三键与诊断（`index.html`）**：
+  - `#monitorRail` 移除「放行防火墙」「我要报官」；「诊断」移到原放行防火墙位置（顺序：本机 / 恢复声音 / 诊断 / 重载监控）。
+  - 设置页维护区改为：放行防火墙 / 我要报官 / 恢复声音 / 诊断 / 测试音箱，并在提示里说明。
+  - 新增 `monitorShowDiagnose(btn)`：不调用 `setRail`、不滚动切页，只把当前 `#monitorFrame` 的 `src` 换成 `diagnoseEmbedSrc()`（原地在监控框显示诊断）；按钮 `disabled=true` 并在 10 秒后恢复，配合 `.monitor-act:disabled{opacity:.42;filter:grayscale(1);cursor:not-allowed}` 变灰；`reloadMonitor()` 仍切回监控。
+- **版本**：PC 2.59→**2.59.1**（仅递增第三位，遵循用户规则）；Android 2.106 未改、不重打 APK。
+
+**回归/验证**：
+- `tests/test_audiomixing.py`：新增 `test_pc_monitor_buttons_firewall_feedback_and_diagnose_cooldown`（监控栏不再有放行/报官、诊断原位置、原地 iframe 不 setRail、禁用 10s、CSS 置灰、runFirewall 轮询 running/ok/fail）；更新纯函数 `edge_hover_active` 四边悬浮/展开/保持区断言、PC 横竖排静态断言、provider dock top/bottom 归一；防火墙测试改断言批量过滤、`RUNNING:` 进度、8 秒停留及 `firewall_result_state()["state"]=="running"`。
+- PC 全量单测 **740 项 OK**（106.27s）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_android_proto`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop` PASS；`selftest_twonode` **44/44 PASS**；`check_apk --release` PASS（2.106 六处同哈希不变）。
+- PC 真实窗口冒烟（2560×1440，2 链路）：右侧隐藏 60×104 x=2548；切 `top` 后自动变横排 104×60，隐藏 `x=1228,y=-48`，横排圆点截屏颜色绿 `(34,197,94)`/黄 `(234,179,8)`；悬停展开 `y=8`；切 `bottom` 隐藏 `y=1428`；交互拖到顶部边缘松手 `saver('top',500,4)` 后保持横排 `y=8`。
+- 打包 exe 冒烟：沙箱配置 `mini_overlay_dock=top, listen=true` 启动 `release\AudioMixing-v2.59.1.exe`（随机端口），只读 EnumWindows 见到新进程创建横排贴顶隐藏窗 `rect=(1249,-48,1311,12)`（62×60，1 条链路），`exstyle=0x080800A8`（Layered|Transparent|TopMost|ToolWindow|NoActivate），点击穿透不变；用户运行的 2.59 进程未触碰。
+- Nuitka onefile baseline：AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59.1' build_time='2026-12-24 22:59' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.1.exe` **13/13 PASS**（启动前/后用户配置指纹 `48c9292b9c79811e` 一致；用户运行中的桌面 2.59 未打断）。
+
+**交付**：
+- exe **42,656,768 字节** SHA256 **`7A10B0246E914AE16BD7E8A93172B781D3482227BB00735916614DD95EF7FC58`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（未改，六处一致）。
+- 版本归档：`版本备份\电脑端\v2.59.1-20261224-2307-悬浮窗自动横排与防火墙反馈按键调整\成品\`（含 2.59.1 exe + 2.106 APK）。
+
+**边界/操作**：Android 端本轮无改动、不重打 APK。用户需退出正在运行的旧版后运行桌面 `AudioMixing-v2.59.1.exe`；PC 浮窗现在拖到顶部/底部（56px 内）会吸附并自动横排，拖到左/右自动竖排，隐藏圆点也随方向排列；监控左栏只留诊断（原地显示+10秒置灰），放行防火墙和我要报官在设置维护区，防火墙窗口显示 5 步进度并停留 8 秒、面板同步提示最终结果。真机/实际鼠标拖拽手感与 UAC 窗口显示仍需用户现场确认；未改音频链路/协议/默认值。
+
+## 2026-12-24 PC 2.59 / 手机 2.106（手机浮窗可拖动+四边吸附+横竖两排不隐藏；PC 贴边隐藏改为每链路彩色圆点）
+
+### BUG-20261224-10：手机浮窗位置固定不能调、贴边只能竖排且会隐藏；PC 贴边隐藏只有一条色条看不到各链路
+
+**用户要求（2026-12-24 补充）**：
+1. 手机悬浮窗位置不能调，需要可调；手机贴边要同时支持横排、竖排两种形式；手机不要贴边隐藏；
+2. 电脑贴边隐藏时把原本的圆变成各链路颜色的点（红/黄/绿，未测到/无反馈仍空心灰）；
+3. 鼠标（光标）移过去再完整显示；点击穿透时圆点也要正常显示。
+
+**根因/改前状态**：
+- Android `LinkOverlay.java` 固定 `WindowManager.LayoutParams.gravity = Gravity.END | Gravity.CENTER_VERTICAL`，`onTouchEvent` 未实现且窗口恒带 `FLAG_NOT_TOUCHABLE`，无法拖动；`OverlayView.onMeasure/onDraw` 只按竖排写死尺寸/圆心；位置不可保存。
+- PC `mini_overlay.py` 2.58 贴边隐藏时只画整条 `peek=8*scale` 边条并取“最差链路”一个颜色，多设备时看不出每条链路各自颜色；点击穿透状态用 `UpdateLayeredWindow` 显示已正常。
+
+**修复**：
+- **Android 2.106（`LinkOverlay.java` + `MainActivity.buildOverlaySettings`）**：
+  - 新增偏好 `interactive`（默认 false）、`horizontal`（默认 false）、`dock`（默认 right）、`x/y`（默认 -1 居中/自动）；新增 `setInteractive/setHorizontal/setDockPosition`、`computePos`、`finishDrag`、`handleTouch`。
+  - 默认仍 `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN` 点击穿透；设置页新增“允许拖动浮窗位置（关闭点击穿透；贴四边自动吸附）”开关：开启时窗口去掉 `FLAG_NOT_TOUCHABLE`、改为 `Gravity.TOP | Gravity.START` + 绝对 x/y，`OverlayView.onTouchEvent` 处理 DOWN/MOVE/UP 拖动，松手按距左/右/上/下四边最近且 ≤28dp 自动吸附并保存，否则为自由位置；每次 tick 未被拖动时从偏好重算位置并 `updateViewLayout`（支持屏幕旋转夹紧），拖动中暂停自动回位。
+  - 布局支持竖排（宽 54dp、高 10+40n+10dp）与横排（高 54dp、宽 10+40n+10dp），`OverlayView.setHorizontal/onMeasure/onDraw` 按方向排列圆环与首字，超过 6 个仍画 +N；**贴边不隐藏**，始终保持完整胶囊显示（不实现边条收纳/悬停隐藏）。
+  - 设置页新增“横排显示浮窗（不勾选为竖排；贴边横竖都可用，不隐藏）”复选框；未开启浮窗时勾选拖动会提示先开启悬浮窗监控；说明文案同步（位置调整/四边吸附/不隐藏）。
+- **PC 2.59（`audiomixing/mini_overlay.py`）**：
+  - 贴边隐藏分支不再画整条边条/最差色，改为每个条目画一个小圆点：绿/黄/红实心圆点（半径 `max(2.4, 4*scale)`，外加深色半透明光晕保证亮/暗桌面都可见），索引 0（未测到/无反馈）画灰色空心圆环，超过 6 项末位灰点代表更多；`peek` 由 `8*scale` 调整为 `12*scale`（可见区域容纳圆点，窗口位置随之为 `sw-peek` / `-(w-peek)`）；完整浮窗胶囊背景只在非隐藏态绘制。
+  - 圆点颜色仍来自 `overlay_items()` + 2 次同色去抖；颜色更新每 1 秒刷新圆点；`edge_hover_active` 悬停展开逻辑与 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 点击穿透保持不变，鼠标靠近边条仍展开完整浮窗、移开收回；点击穿透时圆点/展开窗均通过 `UpdateLayeredWindow` 正常显示。
+- **版本/交付**：PC 2.58→**2.59**（`__version__="2.59"`、`__phone_version__="2.106"`）；Android 2.105→**2.106**（versionCode 134→**135**、versionName `2.106`、BUILD_TAG `b20261224j`→**`b20261224k`**）；`tools/check_apk.py` 路径/版本同步 `v2.106`，`REQUIRED_SYMBOLS` 新增 `setInteractive/setHorizontal/setDockPosition`。
+
+**验证**：
+- 回归 `Test20261224MiniOverlayAndroidAndPc` 3 项通过：新增手机拖动/四边吸附/横竖排/不隐藏/设置复选框静态断言；PC 新增 `halo_r`/`semantic == COLOR_GRAY`/`GdipFillEllipse` 圆点断言；保留 `edge_hover_active` 纯函数与 provider/引擎快照断言。
+- PC 真实窗口冒烟（临时进程，2560×1440，4 条链路 绿/黄/红/灰）：贴边隐藏 `visible=True, 60×188, x=2548, hidden=True`；截屏采样圆点中心颜色分别 `(34,197,94)`/`(234,179,8)`/`(239,68,68)`，灰球圆心透明暗底+边缘 `(148,163,184)` 空心环；悬停展开 `x=2492, hidden=False`；离开收回 `x=2548, hidden=True`；点击穿透 exStyle 不变。
+- 打包 exe 冒烟：临时沙箱 `serve` 启动 `release\AudioMixing-v2.59.exe`（随机端口、不碰 17801/用户运行中的 2.58），新进程创建可见 `AudioMixingMiniOverlayWnd` `rect=(2548,300,2608,362)`、`exstyle=0x080800A8`（Layered|Transparent|TopMost|ToolWindow|NoActivate），说明贴边圆点态正常显示且仍穿透。
+- Android `:app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL（2.106 / versionCode 135 / `b20261224k`）；4 个纯 JVM 自检 `ProtoTest=PASS`、`HostGateTest 8/8`、`WifiAutomationTrackerTest 20/20`、`AutomationSharePolicyTest 9/9`；`check_apk --release` PASS（权限全集 18 项一致，六处同哈希 `6879e2c2ab8bfd4ac28d1a40c39f14ce3841dc69e392db2529b7658f2cf49594`，4,903,756 B）。
+- PC 全量单测 **739 项 OK**（105.11s）；`compileall`、`check_android_proto`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop` PASS；`selftest_twonode` **44/44 PASS**。
+- Nuitka onefile baseline：AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.59' build_time='2026-12-24 21:42' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.59.exe` **13/13 PASS**（启动前/后用户配置指纹 `ee1542c35763eb9c` 一致；用户运行中的桌面 2.58 两进程未被打断）。
+
+**交付**：
+- exe **42,647,552 字节** SHA256 **`C3E703F46CE2C745C2D30D9AE9FE09C75BE56783C7384054C008C6FC79179FF3`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.106 APK）。
+- APK **4,903,756 字节** SHA256 **`6879E2C2AB8BFD4AC28D1A40C39F14CE3841DC69E392DB2529B7658F2CF49594`**（`release/GOGO` / `release/` / `tools/installer_payload` / `audiomixing/ui` / 桌面 / 构建输出六处一致）。
+- 版本归档：`版本备份\电脑端\v2.59-20261224-2149-手机浮窗拖动横竖排与电脑贴边圆点\成品\`（含 2.59 exe + 2.106 APK）。
+
+**边界/操作**：用户正在运行的 2.58 未杀/未覆盖，退出旧版后运行桌面 `AudioMixing-v2.59.exe`（若 2.58 里已开启拖动模式并拖到左侧，配置会沿用 `mini_overlay_interactive=true/dock=left`，可在托盘/设置里恢复点击穿透）；手机安装 `AudioMixing-手机版-v2.106.apk`。手机位置调整需在设置勾“允许拖动浮窗位置”→切到桌面拖动→拖好后回设置取消勾选恢复点击穿透；横排/竖排在设置切换。Android 真机拖动/四边吸附/横竖排显示效果尚需真机确认；PC 圆点像素颜色与悬停已实测，点击穿透仍为同一套 `WS_EX_TRANSPARENT + HTTRANSPARENT`。未改音频链路/协议/默认值。
+
+## 2026-12-24 PC 2.58 / 手机 2.105（悬浮窗清晰度提升 + PC 吸附边缘只露边条/悬停展开 + 鼠标穿透位置调整开关）
+
+### BUG-20261224-09：悬浮窗模糊、PC 浮窗固定占边挡路且点击穿透后没有调位置入口
+
+**用户要求（2026-12-24）**：
+1. 「能不能提升一下这个悬浮窗的清晰度」——手机侧边小球与 PC 迷你浮窗文字/圆环都要更清晰；
+2. 「电脑端的吸附边缘直接隐藏下去就漏一点边就好了」——贴边后不要整块常驻，平时只露一条带状态色的边，鼠标靠边再展开、移开收回；
+3. 「给一个用于位置更改的鼠标穿透按键吧，固定位置有时候挡路」——默认仍点击穿透，但用户可临时关闭穿透拖动浮窗（支持贴左/右边缘吸附），拖好后恢复点击穿透。
+
+**现象/根因（跨端完整审计）**：
+- PC `audiomixing/mini_overlay.py` 原用 GDI `SetLayeredWindowAttributes(LWA_ALPHA)` 绘制 + 位图字体，无抗锯齿、未按 DPI 缩放，在 2560×1440/高 DPI 下圆环锯齿、文字发虚；窗口固定贴近右侧常驻显示，没有边缘收纳/悬停展开；扩展样式恒带 `WS_EX_TRANSPARENT` + `WM_NCHITTEST=HTTRANSPARENT`，用户想调位置时鼠标完全穿透、无处可拖。
+- 手机 `LinkOverlay.java` 2.103/2.104 小球/文字偏小（宽 48dp、内圆 7dp、外圈 10dp、文字 9sp、环宽 2.5dp），侧边条在小屏上辨识度低。
+- 位置/交互状态需要持久化，但不能破坏默认值/旧配置：新增配置字段必须从旧配置安全读盘并能保存；关闭悬浮窗总开关时必须同步退出“位置调整模式”，否则界面/后端/托盘会出现“已关闭但穿透仍关闭，重新开启意外可拖动”的状态不一致。
+- 首版悬停判定只用“距屏幕边缘 36px”一个阈值：鼠标从边缘移到已展开的浮窗上（浮窗本体距边 8~68px）会立刻超出触发区导致浮窗反复收回/展开；需把「收起态触发区」与「展开态保持区」分开并补纯函数回归。
+
+**修复**：
+- **PC 清晰度（`audiomixing/mini_overlay.py`）**：改用 GDI+ flat API 抗锯齿绘制（`GdipCreateBitmapFromScan0(PixelFormat32bppPARGB)` → `GdipSetSmoothingMode(AntiAlias)`/`GdipSetTextRenderingHint(AntiAliasGridFit)` → `GdipFillEllipse/GdipDrawEllipse/GdipDrawString`）+ `UpdateLayeredWindow(ULW_ALPHA, AC_SRC_ALPHA)` 像素级透明输出；新增 `_dpi_scale()`（`GetDpiForWindow` 回退 `GetDeviceCaps(LOGPIXELSX)`，夹紧 1~3）按 DPI 缩放窗口/圆环/字号/间距；每次渲染在 `finally` 逐项 `GdipDeleteBrushes/Pens/Font/FontFamily/StringFormat`、`DeleteObject(hbm)`、`DeleteDC/ReleaseDC`、`GdipDeleteGraphics`、`GdipDisposeImage`。
+- **PC 边缘收纳 + 悬停展开**：新增 `edge_hover_active(dock, sw, w, y, h, cx, cy, was_expanded, scale)` 纯函数——收起态靠边 36px×scale 触发展开；展开态保持区为展开浮窗矩形外扩 18px×scale，避免鼠标移到浮窗上被收回；吸附后默认只露 `peek=max(4, round(8*scale))` 像素边条并用最差链路颜色绘制（`_render(..., hidden=True)`，窗口位置右侧 `sw-peek` / 左侧 `-(w-peek)`），鼠标靠近自动滑出到距边 8px，移开收回。
+- **PC 位置调整（关闭穿透拖动）**：新增配置字段 `mini_overlay_interactive=False`、`mini_overlay_dock="right"`（left/right/空）、`mini_overlay_x=0`、`mini_overlay_y=0`（`config.py load` 夹紧/归一化，`save`/`to_json` 同步）；`_apply_interactive_style()` 在交互模式移除 `WS_EX_TRANSPARENT`，`_position_update` 在交互模式固定显示在吸附边距边 8px 或自由位置；`WM_LBUTTONDOWN` 触发 `ReleaseCapture()+WM_NCLBUTTONDOWN(HTCAPTION)` 走系统原生拖动，`WM_EXITSIZEMOVE`/拖动返回后 `_on_drag_end()` 按距左/右边缘 `56*scale` 内自动吸附，并把 dock/x/y 通过 `make_saver(node)` 写回 config；恢复点击穿透时重新加回 `WS_EX_TRANSPARENT` 并回到边条收纳。
+- **PC 设置/托盘接线**：`webui._apply_settings_payload` 处理 `mini_overlay_interactive`（勾选时自动打开 `mini_overlay`；显式关闭 `mini_overlay` 时同步清零 `mini_overlay_interactive`，`explicit_off` 防止“关闭浮窗又被自动勾回”）；`ui/index.html` 设置页新增“允许鼠标拖动（关闭点击穿透调整位置，可拖到左/右边缘吸附）”复选框，`saveMiniOverlay()`/`saveSettings()`/加载配置三处同步，关闭总开关自动取消；`tray.py` 新增 `ID_OVERLAY_MOVE=1010`，菜单按状态显示“调整浮窗位置（关闭鼠标穿透）”/“恢复点击穿透（位置已调整）”；`cli.cmd_serve` 与 `audiomixing_launcher.run_service` 都注入 `on_toggle_overlay_move`/`overlay_move_enabled`，关闭浮窗时同步清 `mini_overlay_interactive`。
+- **手机清晰度（`LinkOverlay.java`）**：尺寸/对比度提高——背景 `0xEB0B1220`、环宽 3.5dp、内圆 8.5dp/外圈 12.5dp、文字 10.5sp、侧边条宽 54dp、slot 40dp、圆角 20dp、`lp.x=dp(3)`；显示条件、点击穿透、30%~100% 透明度、2 秒去抖、锁屏/前台/无链路隐藏等逻辑保持不变。
+- **版本/交付**：PC 2.57→**2.58**（`audiomixing/__init__.py` `__version__="2.58"`、`__phone_version__="2.105"`）；Android 2.104→**2.105**（versionCode 133→**134**、versionName `2.105`、BUILD_TAG `b20261224i`→**`b20261224j`**）；`tools/check_apk.py` 路径/版本同步 `v2.105`。
+
+**回归**：
+- `tests/test_audiomixing.py::Test20261224MiniOverlayAndroidAndPc` 3 项更新并通过：静态钉住 GDI+（`GdipSetSmoothingMode`/`GdipDrawString`/`UpdateLayeredWindow`）、`edge_hover_active`、`_hover_near_edge`/`_on_drag_end`/`WM_NCLBUTTONDOWN`、`mini_overlay_interactive`、`ID_OVERLAY_MOVE`、`setMiniOverlayInteractive`、启动器 move 回调、关闭时清 `explicit_off`；单测断言 `edge_hover_active` 右侧/左侧、收起态与展开态保持区、Y 轴范围；provider 返回 dock/x/y/interactive/opacity；引擎快照（监听灰“听”、广播灰“播”、空场 []）。
+- 真实窗口冒烟（临时进程，2560×1440）：初始右侧吸附 `visible=True, 60×104, x=2552, hidden=True`；交互模式 `x=2492, hidden=False` 且 exStyle 去掉 `0x20`；程序化拖到 (200,150) 释放 `saver('',200,150)`；拖到左边缘吸附 `saver('left',3,240)` 并复位 `x=8,y=240`；恢复点击穿透 `x=-52, hidden=True` 且 `0x20` 恢复；悬停展开 `x=8, hidden=False`、离开收回 `x=-52, hidden=True`；关闭开关 `visible=False`；`_hover_near_edge` 另由纯函数覆盖保持区。
+- 打包 exe 浮窗冒烟：临时沙箱按 `serve --web-port <随机> ...` 启动 `release\AudioMixing-v2.58.exe`，只读 `EnumWindows` 观察到新进程创建可见 `AudioMixingMiniOverlayWnd`（`rect=(2552,300,2612,362)`，`exstyle=0x080800A8`=Layered|Transparent|TopMost|ToolWindow|NoActivate），用户运行中的 v2.57 窗口未被触碰/未杀。
+- PC 全量单测 **739 项 OK**（105.49s）；`compileall`、`check_ui_syntax`、`check_ui_residue`、`check_volume_chain`、`check_quality_curves`、`check_multi_output`、`check_self_loop`、`check_android_proto` PASS；`selftest_twonode` **44/44 PASS**。
+- Android `:app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL（2.105 / versionCode 134 / `b20261224j`）；4 个纯 JVM 自检 `ProtoTest=PASS`、`HostGateTest 8/8`、`WifiAutomationTrackerTest 20/20`、`AutomationSharePolicyTest 9/9`；`check_apk --release` PASS（权限全集 18 项一致，六处同哈希 `fc451d900e4b809a8329057a0b0383e1dea9a67f11b7146c4244a6e833aa36e9`，4,887,372 B）。
+- Nuitka onefile baseline：AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.58' build_time='2026-12-24 20:57' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.58.exe` **13/13 PASS**（启动前/后用户配置指纹 `c325753c2c5f55aa` 一致；未打断运行中的 v2.57）。
+- 说明：`tools/check_phone_stream.py` 是连接运行中节点（默认 17800）的实时自检，本轮运行到用户正在运行的 v2.57 上因既有帧长度口径不一致返回 FAIL；它不属于离线门禁，本轮未改它，也不再对用户实例执行。
+
+**交付**：
+- exe **42,302,976 字节** SHA256 **`8C8E955407463A12BBECB2B233386A9C322B27C70AFD09534832CDFA41AFBC89`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.105 APK）。
+- APK **4,887,372 字节** SHA256 **`FC451D900E4B809A8329057A0B0383E1DEA9A67F11B7146C4244A6E833AA36E9`**（`release/GOGO` / `release/` / `tools/installer_payload` / `audiomixing/ui` / 桌面 / 构建输出六处一致）。
+- 版本归档：`版本备份\电脑端\v2.58-20261224-2105-浮窗清晰度与吸附边条及穿透调整位置\成品\`（含 2.58 exe + 2.105 APK）。
+
+**边界/操作**：用户正在运行的 v2.57 未杀/未覆盖，退出旧版后运行桌面 `AudioMixing-v2.58.exe`；手机安装 `AudioMixing-手机版-v2.105.apk`。PC 浮窗仍是默认点击穿透：平时吸附左/右边缘只露 8×DPI 像素边条，鼠标靠近该边展开、移开收回；要调位置在设置页勾“允许鼠标拖动”或托盘菜单点“调整浮窗位置（关闭鼠标穿透）”，拖到左/右边缘自动吸附，再取消勾选/点“恢复点击穿透（位置已调整）”。不透明度仍 30%~100%。真机鼠标拖动手感、Android 高 DPI 清晰度与 ROM 悬浮窗权限/显示仍待现场确认；未改音频链路/协议/默认值。
+
+## 2026-12-24 PC 2.57 / 手机 2.104（浮窗不可见修复：PC 双击启动器漏接浮窗控制器 + 手机设置页显示浮窗前置状态）
+
+### BUG-20261224-08：用户反馈电脑和手机悬浮窗都没看见
+
+**现象与排查证据（2026-12-24）**：
+- 电脑端：只读检查到用户实际运行的是桌面 `AudioMixing-v2.56.exe`（20:18 启动，launcher.log 显示服务已启动），配置 `mini_overlay=true, mini_overlay_opacity=35, routes=[]`。只读 `EnumWindows` 只找到隐藏托盘窗 `AudioMixingTrayWnd`，**没有** `AudioMixingMiniOverlayWnd`；而临时沙箱直接走 `exe serve` 路径能创建隐藏的浮窗窗口。根因：双击 exe 走 `audiomixing_launcher.run_service()`，与 `cli.cmd_serve()` 是两条启动路径；2.56 只在 `cli.cmd_serve` 里调用了 `mini_overlay.start(node)`，启动器路径漏接，所以桌面双击启动永远不会创建浮窗控制器。此外用户当前 `routes=[]` 没有活动链路；按既定规则“无活动链路不显示”，即使修好启动路径也要先建立点对点/域/只听/广播活动才会显示。
+- 手机端：2.103 浮窗必须同时满足“权限已允许 + 设置开关已开启 + 存在活动链路 + 已切后台且未锁屏”才显示；设置页此前只有开关/透明度，没有把当前权限/开关/活动链路数写出来，无法判断停在哪一步。2.104 在设置页直接显示这四项状态。
+
+**修复**：
+- `audiomixing_launcher.py run_service()`：在服务启动后调用 `mini_overlay.start(node)` 并写日志“迷你悬浮窗控制器已启动”；`stop_everything` / 托盘退出 / 异常 / KeyboardInterrupt 全部 `overlay.stop()`；托盘注入 `on_toggle_overlay`/`overlay_enabled` 回调（与 `cli.cmd_serve` 对齐）。
+- Android `MainActivity.buildOverlaySettings()` 新增当前状态行：“权限已允许/未允许 · 开关已开启/已关闭 · 活动链路 N 个（切后台后显示 / 无活动链路时不会显示）”；版本升至 **2.104**（versionCode 133 / BUILD_TAG `b20261224i`）。
+- PC 版本升至 **2.57**（`__phone_version__` 2.104）；`check_apk.py` 路径/版本同步 `v2.104`；回归测试补启动器路径接线断言。
+
+**验证**：
+- 临时沙箱按启动器路径（monkeypatch 单实例、`AUDIOMIXING_NO_PANEL=1`、随机端口、临时 home）实测创建 `AudioMixingMiniOverlayWnd`，日志出现“迷你悬浮窗控制器已启动”。
+- PC 全量单测 **739 项 OK**（110.59s）；`selftest_twonode` **44/44 PASS**；`compileall` / `check_ui_syntax` / `check_ui_residue` / `check_volume_chain` / `check_quality_curves` PASS。
+- `check_apk --release` PASS（2.104 权限全集 18 项与权限页一致，六处同哈希 `3c12d3bf4a46be52230803f3901be1d0f2308cb35acd0cd6aebedf0c6384a286`，4,887,372 B）。
+- Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.57' build_time='2026-12-24 20:24' 中文配置落盘=True => OK`；`verify_exe --exe release\AudioMixing-v2.57.exe` **13/13 PASS**（用户配置指纹前/后 `bee10d1479776392` 一致；未杀/未覆盖用户正在运行的 2.56 进程）。
+
+**交付**：
+- exe **41,956,352 字节** SHA256 **`6CC8D9B9E5BB1DBC1D30A26869FD1CADBBFE2CDD927C2500E53A3B37B107FC43`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档 五处一致，内嵌 2.104 APK）。
+- APK **4,887,372 字节** SHA256 **`3C12D3BF4A46BE52230803F3901BE1D0F2308CB35ACD0CD6AEBEDF0C6384A286`**（`release/GOGO` / `release/` / `tools/installer_payload` / `audiomixing/ui` / 桌面 / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.57-20261224-2032-修复双击启动未拉起PC浮窗与手机浮窗状态提示\成品\`（含 exe + 2.104 APK）。
+
+**边界/操作**：旧 2.56 进程未被打断；需退出旧版后运行桌面 `AudioMixing-v2.57.exe`，手机安装 `AudioMixing-手机版-v2.104.apk`。浮窗仍按既定规则“开启 + 有活动链路 + 后台（手机还需系统允许显示在其他应用上层且未锁屏）”才显示；手机悬浮窗仍需真机确认 ROM/权限/显示效果。
+
+## 2026-12-24 PC 2.56 / 手机 2.103（可选后台链路小浮窗：手机侧边 + PC 迷你置顶，点击穿透、不透明度 30%~100%、权限页 18 项）
+
+### BUG-20261224-07：后台/最小化时看不到各链路稳定情况；新增可选悬浮窗（点对点活动设备 / 域成员 / 只听广播源 / 广播发送无反馈灰球）
+
+**用户要求（2026-12-24）**：
+1. 手机加一个贴在屏幕侧边的小浮窗，App 进后台时监控各链路稳定情况；点对点每个设备一个「小球 + 外圈」红/绿/黄；广播发送缺乏反馈不编造；只听可以表示；域按设备显示（后确认域内各设备链路并不相同，不能共用一个颜色）；
+2. 补充决定：接受新增**可选**悬浮窗权限；浮窗只后台 + 有活动链路时显示；点对点只显示当前活动设备；同意加空心灰“未测到/无反馈”和域收起用“最差链路”；设置里必须能手动开关；不透明度 **30%~100%** 可调；**点击可以穿透**；
+3. PC 也做一个小的置顶悬浮窗，供最小化时看链路状态；手机 + 电脑一起做。
+
+**改前 / 审计结论**：
+- 手机权限页虽已列 17 项，但没有“后台链路浮窗”能力；Android 想覆盖在其他应用上层必须申请 `SYSTEM_ALERT_WINDOW`（特殊权限，只能在系统设置授权，不能在启动时自动请求），与之前“不申请悬浮窗”的静态口径冲突，必须改成“可选、默认关闭”。
+- 现有链路分可复用：Android `Engine.peerQualityFor(host)`（收流丢包/缓冲优先，无流时用心跳新鲜度，`-1=不可测`）、`LinkPolicy.qualityScore/heartbeatScore`、`recvStats()`、`peerStats(host)`；PC `node.signals_state()`（stream/rtt/heartbeat 取最差）与 `overlay_items()`。广播发送没有逐听众回执，不能编造每个听众的红黄绿。
+- PC 已有 `ctypes` Win32 托盘（无第三方 GUI 库），可复用同套原生窗口/GDI 实现置顶、点击穿透、不透明度，不新增端口/网络轮询。
+
+**修复**：
+- **Android 可选浮窗（手机 2.103）**：
+  - `AndroidManifest.xml` 增加 `SYSTEM_ALERT_WINDOW`（可选特殊权限，默认关闭；仅设置里手动开启才用）；权限白名单从 17 项变 **18 项**，权限页完整清单同步改为“18 项（10 自动 + 7 手动 + 1 可选悬浮窗）”，不再把“悬浮窗”写进“不申请”列表；`PermissionOverlayCard` 明示用途/缺失影响/默认关闭。
+  - `LinkOverlay.java`：`WindowManager` 添加 `TYPE_APPLICATION_OVERLAY`（API<26 用 `TYPE_PHONE`），flags 含 `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE | FLAG_NOT_TOUCH_MODAL` → **点击完全穿透**；参数 `gravity=END|CENTER_VERTICAL`、透明度 `view.setAlpha(opacity/100f)`；只在 `serviceRunning && 设置开启 && canDrawOverlays && !MainActivity.uiForeground && !锁屏/息屏` 且 `Engine.overlayItems()` 非空时显示；回前台/无活动链路/锁屏自动移除；每 1 秒刷新，颜色经「连续 2 次同色才切换」去抖；`OverlayView` 绘制圆角半透明侧边条 + 每个球外圈颜色（绿/黄/红/空心灰）+ 设备首字，超过 6 个画 `+N`；GDI/Canvas 不泄露。
+  - `Engine.overlayItems()`：域（公域/私域允许成员）每成员一项（各设备独立颜色）；只听广播显示当前广播源（无源灰球“听”）；广播发送只显示灰球“播”（无逐听众反馈）；点对点只放当前活动设备（`isListening/isSending`）；颜色：收包丢包/缓冲分 ≥75 绿、40~74 黄、<40 红；对端统计 `recv>0` 用于送声方向；兜底心跳；离线活动设备红；未知/无反馈空心灰。
+  - `MainActivity`：设置页新增「悬浮窗监控（可选）」手动开关 + 不透明度 `SeekBar`（30%~100%，默认 80%）；开启时若无权限跳 `ACTION_MANAGE_OVERLAY_PERMISSION`（回来自动续开），绝不自动弹窗请求；`MixService` 启动/停止驱动 `LinkOverlay.onServiceStarted/Stopped`；`MainActivity.onResume/onPause` 更新前台标志并刷新。
+  - `check_apk.py`：`ALLOWED_PERMISSIONS` 增 `SYSTEM_ALERT_WINDOW`（18 项）；`CLASSES` 增 `LinkOverlay`；`REQUIRED_SYMBOLS` 增 `buildOverlaySettings/openOverlayPermissionSettings/overlayItems`。
+- **PC 迷你浮窗（电脑 2.56）**：
+  - 新增 `audiomixing/mini_overlay.py`：独立线程创建 Win32 无边框置顶窗口，扩展样式 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + `WM_NCHITTEST` 返回 `HTTRANSPARENT` → **点击穿透、不抢焦点**；`SetLayeredWindowAttributes(LWA_ALPHA)` 控制 **30%~100%** 不透明度；GDI 画圆角深色条、每个球外圈颜色+设备首字，超过 6 个 `+N`；1 秒定时读 `node.overlay_items()`，不建端口、不发 HTTP 轮询；连续 2 次同色去抖；无活动链路/关闭自动隐藏；GDI 对象每次画完逐个 `DeleteObject`。
+  - `Engine.overlay_items()` 与手机同口径：域按成员（各链路独立）、只听列广播源（无源灰“听”）、广播发送灰“播”、点对点活动设备（`desired_senders()` 非广播/域 + `_listening_peer_targets()`），颜色复用 `signals_state()` 的 0~100 分与阈值。
+  - `Config` 新增 `mini_overlay=False`、`mini_overlay_opacity=80`（读盘夹紧 30~100）；`webui._apply_settings_payload` 校验 30~100；PC 设置页加「迷你悬浮窗」勾选 + 不透明度滑杆（立即保存 `saveMiniOverlay()`）；托盘菜单加「开启/关闭迷你悬浮窗（点击穿透）」；`cli.cmd_serve` 启动/停止控制器并注入托盘回调。
+- **版本/交付**：PC 2.55→**2.56**、`__phone_version__` 2.100→**2.103**；手机 2.102→**2.103**（versionCode 131→132、BUILD_TAG `b20261224g`→`b20261224h`）；`check_apk.py` 路径/版本同步 `v2.103`。
+
+**验证**：
+- Android `gradle testDebugUnitTest assembleDebug` BUILD SUCCESSFUL（2.103 / versionCode 132 / BUILD_TAG `b20261224h`）；`aapt2 dump permissions` 18 项含 `SYSTEM_ALERT_WINDOW`、无存储/电话状态；`check_apk --release` PASS（“APK 权限全集与权限页清单一致（18 项）：✓ 与权限页 18 项完全一致”，六处同哈希 `5b2f91d3287f5b8d8360d7acd55e563c65a135be178905c98e2680f7a98a9518`，4,887,372 B）。
+- PC 全量单测 **739 项 OK**（108.07s，含新增 `Test20261224MiniOverlayAndroidAndPc` 3 项：Android 可选穿透/权限 18 项、PC 点击穿透/透明度/设置托盘接线、颜色去抖/30~100 夹紧/provider 与引擎快照）；`TestApkReleaseGate` 2/2 OK。
+- 门禁：`compileall` OK；`check_ui_syntax` PASS；`check_ui_residue` PASS；`check_volume_chain` PASS；`check_quality_curves` PASS；`selftest_twonode` **44/44 PASS**；`verify_exe --exe release\AudioMixing-v2.56.exe` **13/13 PASS**（用户配置指纹前/后 `c4376d5ca421689d` 一致）；Nuitka onefile baseline，AVX-512(zmm) **0 条** PASS；构建自检 `channel='exe' version='2.56' build_time='2026-12-24 19:51' 中文配置落盘=True => OK`。
+- PC 浮窗线程本机实测：`mini_overlay.start(node)`/`stop()` 启动、定时绘制、退出无异常（`mini_overlay start/stop OK`）。
+
+**交付**：
+- exe **41,618,944 字节** SHA256 **`6C3EABDAD74C680A93689EF307FF4668418FB561F06FD7670A7D35431EF53A92`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档 五处一致，内嵌 2.103 APK）。
+- APK **4,887,372 字节** SHA256 **`5B2F91D3287F5B8D8360D7ACD55E563C65A135BE178905C98E2680F7A98A9518`**（`release/GOGO` / `release/` / `tools/installer_payload` / `audiomixing/ui` / 桌面 / 构建输出 六处一致）。
+- 版本归档：`版本备份\电脑端\v2.56-20261224-1959-可选后台链路悬浮窗手机与PC\成品\`（含 exe + APK）。
+
+**边界/兼容**：未操作真机；Android 悬浮窗需用户在设置里开启并去系统页允许「显示在其他应用上层」，部分国产 ROM 可能还要额外“后台弹出界面/悬浮窗”开关，且权限/锁屏/点击穿透/显示效果需真机确认；PC 浮窗为点击穿透只读窗，开关在设置页/托盘，开启后即使面板在前台也会置顶显示（PC 主界面是浏览器，程序无法可靠感知浏览器最小化，故不做自动最小化检测）；PC/手机均未改音频链路/协议/默认值；README/GitHub 侧版本与测试数同步待上传侧完成。
+
+## 2026-12-24 PC 2.55（不变） / 手机 2.102（权限页完整清单：17 项系统权限逐项可见 + 10 项自动授予 + 不申请清单；交付门禁锁定权限全集）
+
+### BUG-20261224-06：权限页只列 8 项手动权限，未展示系统自动授予的基础权限与“不申请”边界
+
+**用户要求（2026-12-24）**：「就这个状态，我要求你完整的查一遍手机真实使用的所有权限。在权限那一栏必须写清楚，让用户对于手机上哪些权限被使用一目了然。」
+
+**改前 / 审计结论**：
+- 最终 APK 实际权限 17 项（2.101 加固后）：10 项安装时自动授予普通权限（`INTERNET`、`ACCESS_NETWORK_STATE`、`ACCESS_WIFI_STATE`、`CHANGE_WIFI_MULTICAST_STATE`、`MODIFY_AUDIO_SETTINGS`、`WAKE_LOCK`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`FOREGROUND_SERVICE_MICROPHONE`、`FOREGROUND_SERVICE_MEDIA_PROJECTION`），7 项需用户授权/允许（`RECORD_AUDIO`、`ACCESS_FINE_LOCATION`、`ACCESS_COARSE_LOCATION`、`NEARBY_WIFI_DEVICES`、`POST_NOTIFICATIONS`、`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`、`REQUEST_INSTALL_PACKAGES`）；另有 2 项系统级授权（MediaProjection 共享屏幕读取、无线调试配对，非清单权限）。
+- 权限页原来只列 8 个手动项（电池、位置、麦克风、共享屏幕、无线调试、通知、附近设备、安装未知应用），未展示那 10 项普通权限，也没写明“不申请存储/电话状态等”的边界；用户看不出手机到底用了哪些权限。
+- 源码静态审计确认：无 `getExternalFilesDir`/`getExternalStorageDirectory`/`MediaStore`/`TelephonyManager`/`getDeviceId`/`getImei`/`getSubscriberId` 调用，文件只写应用私有目录；最终 APK 已固定 17 项权限。
+
+**修复**：
+- `MainActivity.java` 新增 `buildAutoPermissionsSection()`：逐项列出 10 项系统自动授予基础权限（中文名 + 原始权限名 + 用途），底部写明“本应用不申请：存储（外部存储/照片/视频/媒体库）、电话状态/通话记录、通讯录、短信、相机、日历、后台定位、悬浮窗；最终 APK 权限清单固定为上述 17 项系统权限，交付门禁会逐项核对”。
+- 权限页简洁/详细两种模式都渲染该完整清单；简洁顶部汇总改为“需要手动开启/确认：8 项 · 已开启/缺少”；详细头部补充“17 项系统权限（10 自动 + 7 手动）+ 2 项系统级授权”说明，并新增“手动项对应系统权限”映射行（RECORD_AUDIO、FINE/COARSE_LOCATION、NEARBY_WIFI_DEVICES、POST_NOTIFICATIONS、REQUEST_IGNORE_BATTERY_OPTIMIZATIONS、REQUEST_INSTALL_PACKAGES、MediaProjection、无线调试）。
+- `tools/check_apk.py` 新增 `ALLOWED_PERMISSIONS`（17 项唯一白名单）与 `_manifest_permissions()`（从二进制 AndroidManifest 字符串池提取全部 `android.permission.*`）；`--release` 门禁要求最终 APK 权限全集与白名单完全一致（多一项/少一项都 FAIL），并保留 `FORBIDDEN_PERMISSIONS` 拦截；`REQUIRED_SYMBOLS` 增加 `buildAutoPermissionsSection`。
+- 版本/交付（仅 APK）：手机 2.101→**2.102**（versionCode 130→131，BUILD_TAG `b20261224f`→`b20261224g`）；`check_apk.py` 路径/版本同步 `v2.102`；PC 2.55 不重做。
+
+**验证**：
+- Android `gradle testDebugUnitTest assembleDebug` BUILD SUCCESSFUL（2.102 / versionCode 131 / BUILD_TAG `b20261224g`）；`check_apk --release` PASS（输出“APK 权限全集与权限页清单一致：✓ 与权限页 17 项完全一致”，六处同哈希 `e3ce310f46ede0cb65f5aac1d5b42ece85e8281c975b3e2040f29bb292efcf11`，4,887,340 B）。
+- PC `TestApkReleaseGate` 2/2 OK（新增断言：源清单声明权限 == ALLOWED_PERMISSIONS、最终 APK 权限全集 == ALLOWED_PERMISSIONS、dex 含 buildAutoPermissionsSection、源码无存储/电话状态 API 调用）；权限页源码包含完整清单文案；`aapt2 dump permissions` 为 17 项（无存储/电话状态）。
+
+**边界/兼容**：未操作真机；权限页仅展示说明、不改变实际权限申请时机（仍只在权限页或使用功能时按需请求）；PC 2.55 exe 不重做；README/GitHub 版本同步留给上传侧；绝对安全不存在，本轮把“真实权限全集 + 权限页说明 + 门禁”对齐。
+
+## 2026-12-24 PC 2.55（不变） / 手机 2.101（Android 安全加固：剔除依赖合并的存储/电话权限 + 关闭系统备份 + 配对回执校验）
+
+### BUG-20261224-05：手机 APK 实际带入存储/电话状态权限；系统备份未关闭；通知栏配对回执未校验 Action
+
+**用户要求 / 现象（2026-12-24）**：用户提出「现在加强防御，我们手机应该没有存储权限吧？存储权限是一个影响手机安全性的重要指标。」
+
+**改前 / 根因**：
+- 源清单 `android/app/src/main/AndroidManifest.xml` 本身没有声明存储/电话权限，但最终交付的 2.100 APK 合并清单实测带有 `android.permission.READ_EXTERNAL_STORAGE`、`WRITE_EXTERNAL_STORAGE`、`READ_PHONE_STATE`（`aapt2 dump permissions release/AudioMixing-手机版-v2.100.apk` 共 20 项权限）；当前 libadb AAR 清单本身只声明 INTERNET，说明这是旧合并产物/历史依赖残留，**只看源清单或依赖清单都不能保证最终 APK 权限干净**，必须检查最终 APK。
+- `<application>` 未设置 `allowBackup`/`fullBackupContent`，默认允许系统备份应用数据；应用私有目录保存了无线调试配对私钥（`ElevatedKey` 的 `noBackupFilesDir` + `filesDir/elevated_adb_backup`）与 SharedPreferences，不应进入云备份/设备迁移。
+- `PairingReplyReceiver.onReceive()` 未校验 `Intent.getAction()`，只依赖 `exported=false` + 显式 PendingIntent；补 Action 校验作为纵深防御。
+
+**修复**：
+- `AndroidManifest.xml` 根节点增加 `xmlns:tools`，在 `<application>` 前用合并移除指令明确剔除上述敏感权限：
+  ```xml
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove"/>
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove"/>
+  <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove"/>
+  ```
+  本应用只用 `filesDir` / `getNoBackupFilesDir()` / SharedPreferences / 应用私有 `ApkProvider` 路径，不调用外部存储或电话状态 API；更新 APK 仍在 `filesDir/updates/`。
+- `<application>` 增加 `android:allowBackup="false"`、`android:fullBackupContent="false"`，禁止应用数据进入系统备份/迁移。
+- `PairingReplyReceiver.onReceive()` 首行增加 `if (!ACTION_REPLY.equals(intent.getAction())) return;`。
+- `tools/check_apk.py` 新增 `FORBIDDEN_PERMISSIONS`（存储/媒体/电话状态共 8 项）并在 `--release` 门禁扫描最终 `AndroidManifest.xml`：命中任意一项即 FAIL，防止以后依赖升级或合并缓存再次带入；`tests/test_audiomixing.py::TestApkReleaseGate::test_the_debug_apk_is_the_current_version_and_has_the_new_symbols` 同步断言源清单 `allowBackup=false`/`fullBackupContent=false`、敏感权限只能以 `tools:node="remove"` 出现、Receiver Action 校验，以及构建产物不含敏感权限。
+- 版本/交付（仅 APK 改动，按规则不升 PC 版本、不重做 exe）：手机 2.100→**2.101**（versionCode 129→130，BUILD_TAG `b20261224e`→`b20261224f`）；`check_apk.py` 路径/版本同步 `v2.101`。PC 保持 2.55 不变。
+
+**验证**：
+- 复现旧包：`aapt2 dump permissions release/AudioMixing-手机版-v2.100.apk` 显示 20 项权限，含 `READ_EXTERNAL_STORAGE`/`WRITE_EXTERNAL_STORAGE`/`READ_PHONE_STATE`。
+- 新包：`aapt2 dump permissions release/AudioMixing-手机版-v2.101.apk` 只剩 17 项，无任何存储/电话状态权限；`aapt2 dump xmltree ... --file AndroidManifest.xml` 确认 `allowBackup=false`、`fullBackupContent=false`。
+- Android `gradle testDebugUnitTest assembleDebug` BUILD SUCCESSFUL（2.101 / versionCode 130 / BUILD_TAG `b20261224f`）；`check_apk --release` PASS（六处同哈希 `f56ddd1bde4ad614c65671a3dc20c816d2b93187cf0e69aad4e41827ae7b6822`，4,887,340 B）。
+- PC `TestApkReleaseGate` 2/2 OK；PC 全量单测 **736 项 OK**（105.80s）；`check_apk.py --release` PASS。
+
+**边界/兼容**：未操作真机；剔除的是本应用未使用的权限，不影响无线调试/更新/音频逻辑，仍需后续真机确认配对与更新流程；PC 2.55 exe 不重做（内嵌 APK 仍为 2.100），仅新增/交付手机 2.101 APK；README 与 GitHub 侧的版本同步由上传侧后续处理。
+
 ## 2026-12-24 PC 2.55 / 手机 2.100（用户测试认可后纯版本重出，无代码改动）
 
 ### 版本重出记录-20261224-01：按用户要求输出 PC 2.55 exe 与手机 2.100 APK
@@ -8167,6 +9342,229 @@ if peer is None or not bool(online):
 - 交付：exe **38,503,936 字节** SHA256 **`1D50A05837A7DD920C23BFC2E298ED3E069C3EC83098BE95148CC3E914FA60A4`**（`dist_nuitka\` / `release\` / `release\GOGO\` / 桌面 / 版本归档五处一致，内嵌 2.91 APK）；版本归档 `版本备份\电脑端\v2.54.31-20261223-2142-一键修复可靠性更新删旧包换新名与网络调度体检\成品\`（含 exe + APK）。
 
 **边界**：未改任何默认值/协议/API 语义，未操作设备；用户桌面运行中的 `AudioMixing-v2.54.30.exe` 未被打断，退出旧版打开 `AudioMixing-v2.54.31.exe` 后生效。自动更新改名后，用户自己固定在任务栏/桌面的旧文件名快捷方式不会自动改（开机自启动会自动迁移），需改指 `AudioMixing-v2.54.31.exe` 或重新固定。原神失败在本轮没有绿天鹅实机复现环境，无法断言外部原因；本轮提供只读体检与 A/B 清单，不自动修改任何系统代理/DNS/路由/hosts。
+
+## 2026-12-27 PC 2.59.24 / 手机 2.114（代码审查三阶段修复：配置健壮性 / 设备 ID 注入 / 资源上限 / 推流令牌 / 路由来源校验）
+
+### BUG-20261227-05 / PC 2.59.24 + 手机 2.114：GPT 跨端审查清单 13 项按三阶段修复（第 11 条大文件拆分除外）
+- **用户要求（2026-12-27）**：GPT 审查的 `docs/代码审查问题清单.md` 有道理，分三个阶段修，每阶段完成核对未完成事项后再次启动；第 11 条大文件拆分除外，用户另行规划。
+- **阶段 1（第 5/6/7/8 条，PC）**：
+  - 第 5 条：`Config.load` 先按 UTF-8 读，捕获 `UnicodeDecodeError` 与 `JSONDecodeError`、顶层非 dict；坏文件先由 `_backup_corrupt` 复制为 `config.json.corrupt-<时间戳>(-N)`（不覆盖旧备份），再写默认配置，并记录 `_load_recovery={reason,backup}`；仍保持启动非严格保存不崩。
+  - 第 6 条：新增 `_cfg_int/_cfg_float/_cfg_bool/_cfg_str`，加载时统一清洗 bool/字符串/数值/端口边界/名称/抖动/增益/悬浮窗等标量；坏类型回落默认值，不再被 `int("abc")` 之类打断启动。
+  - 第 7 条：`AudioMixingNode.set_routes(strict=...)` 持久化失败记录并抛给调用方；用户主动的路由增删改、添加/删除手动设备、蓝牙常开、频道音源保存、主题保存改 `strict=True`；`add_peer`/`delete_peer`/蓝牙断开等失败回滚内存并返回 500，不再假成功。
+  - 第 8 条：`ports.py` 新增统一 `MIN_PORT=1024/MAX_PORT=65534/MAX_WEB_PORT=65533/MAX_AUDIO_PORT=65533` 与 `valid_udp_port/valid_audio_port/valid_web_port`；配置加载、面板 `set_settings`、CLI `cmd_serve`、`ensure_ports` 共用同一判定；非法端口回落默认或中文报错。
+- **阶段 2（第 1/9/10 条，PC+Android）**：
+  - 第 1 条：`index.html` 的 `q()` 改为先做 JS 字符串转义（反斜杠/单引号/换行/U+2028/29）再 `esc()` HTML 属性转义；`discovery.update` 通过 `_safe_peer_id` 拒绝控制字符、`<>"'&\\`、超长 ID（名字仍允许任意文本但显示转义）。
+  - 第 9 条：Android `Updater.serverLoop` 用 `Semaphore(MAX_CLIENTS=4)` 限制更新分发并发，超出直接关闭连接并累计 `rejectedClients`/写日志，线程结束必 `release()`。
+  - 第 10 条：Android `AudioRecv` 新增 `MAX_STREAMS=64`、`MAX_STREAMS_PER_HOST=8`、`streamsRejected` 统计；`HostGate.allow` 占位表满 64 台返回 `REJECT_SSRC`；`handleAudio` PCM/Opus 两路与 `streamFor` 拒绝新流并计数；`Stats/Engine/诊断报告` 透出「流上限已拒绝」。
+- **阶段 3（第 2/3/4/12/13 条，PC+Android+构建）**：
+  - 第 2 条：`engine._apply_pushed_routes` 拒绝空/非法作者、超过 256 条路由、缺少 `_from`、未知节点、`manual:` 占位以及 UDP 来源 IP 与该节点发现表 `host/hosts` 不一致的 `T_ROUTE` 推送，并记 `_note_once`。**保留兼容**：老节点推送仍允许（发现表可查且来源一致即可）。**残余风险**：未做密码学签名/HMAC，能伪造源 IP 的同网段攻击者仍可能冒充；需另立节点配对密钥设计。
+  - 第 3 条：`/api/mic/stream` 强制 `X-AudioMixing-Mic-Token`/`?token=` 短期令牌，`AudioMixingApi.issue_mic_token/check_mic_token/revoke_mic_tokens` 绑定名称、15 分钟未用过期、活跃推流可续、闲置 120 秒失效、最多 64 令牌；单请求 ≤1MB、单令牌每秒 ≤512KB 且 ≤100 请求；`/qr?what=mic` 仅本机面板可生成令牌并生成 `/mic?name=...&token=...`；`phone.html`/`mic.html` 自动带令牌，缺令牌明确提示；`NetMic.describe` 增加 `source_ip`，面板音源行显示来源并提供 `/api/mic/revoke`「断开」按钮立即移除音源+撤销令牌；`app.html` 说明需扫码。
+  - 第 4 条（部分落地）：Android `Updater` 新增 `updatePackageSignerError`，下载校验 SHA256 后、手动打开系统安装器前、静默安装前均显式核对包名与签名证书和当前应用一致，不一致删除待安装包并明确报错；Android 更新弹窗与 PC 版本更新提示均写明「SHA256 只验证文件完整性，不验证发送设备身份」。**未落地**：发布端私钥签名更新清单（需管理发布密钥且 PC/Android 动态分发都要签）、Windows Authenticode 签名（需代码签名证书）；Android `usesCleartextTraffic=true` 因局域网任意 IP 明文更新仍需保留，无法按固定域名白名单收紧。以上列残余风险待产品决策。
+  - 第 12 条：`README.md`/`README.en.md` 去掉过期固定版本号与 745/746 测试数，改为以 `__init__.py`/`build.gradle` 和构建门禁实时结果为准；最低系统修正为 Android 7.0+（minSdk 24，主要在 Android 8.0+ 验证）；补 Android Wrapper 构建步骤。
+  - 第 13 条：提交 Gradle Wrapper（Gradle 8.7：`android/gradlew`、`gradlew.bat`、`gradle/wrapper/gradle-wrapper.jar`、`.properties`）；`docs/开发与设计.md` 更新为优先 `.\gradlew.bat`，本机 Gradle 作离线兜底。
+- **回归测试（新增 8 项，PC 784 项 OK，115.241s）**：
+  - `test_config_load_backs_up_corrupt_json_and_invalid_utf8`、`test_config_load_sanitizes_bad_scalar_fields_and_port_edges`（阶段 1）
+  - `test_add_peer_save_failure_reports_error_and_rolls_back`（阶段 1 严格保存回滚）
+  - `test_discovery_rejects_unsafe_peer_ids`、`test_ui_q_escapes_js_and_html_attribute`（阶段 2）
+  - `test_route_push_from_wrong_or_unknown_source_is_rejected`（阶段 3 第 2 条）
+  - `test_mic_stream_requires_token_and_revoke_stops_stream`、`test_mic_token_rate_limit_and_local_only_qr`（阶段 3 第 3 条）
+  - Android `HostGateTest` 新增满 64 台拒绝/已有设备放行/释放后恢复 4 项；纯 JVM 6 类共 **117 项**全 PASS（NetPick 21 / HostGate 12 / Proto 21 / UsageNotice 34 / AutomationSharePolicy 9 / WifiAutomationTracker 20）。
+- **门禁**：PC 静态门禁 `check_ui_syntax/check_ui_residue/check_android_proto/check_page_js/check_volume_chain/check_quality_curves/check_multi_output/check_self_loop` 全 PASS；Android `testDebugUnitTest assembleDebug` BUILD SUCCESSFUL；`check_apk --release` PASS（v2.114 / versionCode 143 / BUILD_TAG `b20261227b`，新增符号 `rejectedClients/REJECT_SSRC/streamsRejected/updatePackageSignerError`）；`verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（配置指纹 `sha256:923bcd3529e4f0f5` 前后一致）；`selftest_twonode` **44/44**；冻结版 `--webview-selftest` 全 true；Nuitka AVX-512(zmm) **0 条**。
+- **交付**：
+  - PC 安装包 **42,300,142 字节** SHA256 **`DD268C9D51F77FA7CAC1FE54C4E9CE102A355E295C1EA6D7460B429C8D5BB06A`**（`release\` / `release\GOGO\` / 桌面 / 归档 四处一致）；归档 `版本备份\电脑端\v2.59.24-20261227-024145-代码审查三阶段安全与健壮性修复\成品\`（安装包 + 手机 2.114 APK）；旧桌面/release 2.59.23 移入 `回收站\`；运行中的 `E:\AudioMixing\AudioMixing.exe` 未触碰。
+  - APK **4,920,136 字节** SHA256 **`FA01002DABDF4F914D8DCE872012062CC2BB89A9F5B29AFDB81B3FB97767C187`**（`release\` / `release\GOGO\` / `tools\installer_payload\` / `audiomixing\ui\` / 桌面 / 构建输出 六处一致）。
+- **仍需现场确认**：
+  - 旧版浏览器已打开的旧版 `phone.html` 不会带令牌，需刷新/重新扫描「手机当麦克风」二维码；手机 App 原生送声走 UDP 不受影响。
+  - UDP 路由推送来源校验在真实多网卡/中继拓扑下是否误拒（静态测试覆盖 127/192.168. 场景，真机跨网卡中继待验证）；密码学签名、发布私钥清单签名、Windows Authenticode 与 Android 明文限制属残余设计与证书决策，未在本轮硬做。
+  - 第 11 条大文件拆分保持未动，待用户按 `docs/大模块拆分工作指导.md` 另行规划。
+
+## 2026-12-27 PC 2.59.25（大模块拆分：RouteService / ZoneRelay / ZoneController / 页面与纯函数拆分，行为不变）
+
+### REFACTOR-20261227-01 / PC 2.59.25：按《大模块拆分工作指导》完成第 2~5 阶段安全拆分（手机 2.114 未改）
+- **用户要求**：按 `docs/大模块拆分工作指导.md` 执行，先自测再打包；PC 升到 2.59.25，手机无改动不硬升版、不重打 APK；交付只保留桌面最新一份 + 版本备份一份。
+- **拆分内容（只搬职责，不改行为/默认值/协议/UI）**：
+  - 纯函数/页面：`webui.monitor_html()/render_diagnose_html()` 迁入 `audiomixing/web_pages/monitor.py`、`web_pages/diagnose.py`；`route_model.py` 收拢 `codec_for_target/frames_for_target/SELF_KEYWORDS/is_self_token/normalize_route`；旧入口全部保留转发。
+  - 路由：`RouteService`（`audiomixing/route_service.py`）唯一持有 `routes/lock/dropped_ids/route_epoch/push_epochs/pull_busy/pull_lock/last_push_ts`，迁入 `set_routes/local_routes/effective_routes/dedupe_routes/purge_dropped/canonical_route_token/route_equivalence_key/apply_pushed_routes/pull_peer_routes/pull_peer_routes_sync/route_epoch_value/link_routes`；`AudioMixingNode` 用同名属性/方法转发，修复 `route_epoch` 属性与方法同名冲突（服务方法改名 `route_epoch_value`）。
+  - 域：`ZoneRelay`（`audiomixing/zone_relay.py`）唯一持有中继 socket/锁/子网缓存/节流状态并承载跨网段判定、成员名单广播、音频 `origin_id`/`hop` 转发；`ZoneController`（`audiomixing/zone_controller.py`）唯一持有 14 项域会话状态（邀请/申请/移出/控制去重/主节点失联/端口错误/音量待确认等）及 `is_server/on/mode/joined/in_domain/active/peer_enabled/next_req/control_keys` 核心判定；节点保留原字段名/方法入口与测试 monkeypatch 兼容，并补 `__getattr__` 惰性初始化兼容测试 `__new__` 半初始化节点。
+  - 测试：`TestAudioFormat` 17 项迁至 `tests/test_audio_format.py`；公共沙箱/临时目录/端口/`_pull_peer_routes` 隔离移入 `tests/audiomixing_test_support.py`；测试发现数保持 **784**。
+  - 拆分中发现并修正：搬移带 `@classmethod` 方法时残留装饰器导致 `_zone_peer_mode` 变成不可调用 classmethod 对象（3 项域/中继测试报错）；改为保留原 `@classmethod` 并让静态 `_zone_peer_enabled` 直接委托 `ZoneController.peer_enabled`；`test_audiomixing.py` 中写死的安装提示版本断言改为跟随 `__version__`。
+- **验证**：
+  - 自测（打包前源码状态）：PC 全量 **784 项 OK**（1 项按环境条件跳过，107~109s）；`selftest_twonode` **44/44 PASS**；8 项静态门禁 (`check_ui_syntax/check_ui_residue/check_android_proto/check_page_js/check_volume_chain/check_quality_curves/check_multi_output/check_self_loop`) 全 PASS；源码启动冒烟（临时 `AUDIOMIXING_HOME`、随机端口、`--simulate`）`/`、`/api/monitor`、`/api/diagnose`、`/api/routes`、`/api/peers`、`/api/status` 全 200；临时目录清理；真实配置指纹 `sha256:923bcd3529e4f0f5` 前后一致。
+  - 打包后：Nuitka `--onedir --installer --test` 成功，AVX-512(zmm) **0 条**，内置自检 `channel='exe' version='2.59.25' build_time='2026-12-27 03:59' 中文配置落盘=True => OK`；`verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（配置指纹前后 `923bcd3529e4f0f5` 一致）；`selftest_twonode` **44/44 PASS**；冻结版 `--webview-selftest`：`ok/create/loaded/run/closed/x_hides/show_again` 全 true。
+  - Android 未改：不升 2.115、不重打 APK；原 2.114 APK 4,920,136 字节 SHA256 `FA01002DABDF4F914D8DCE872012062CC2BB89A9F5B29AFDB81B3FB97767C187` 不变；`check_apk --release` 旧的六处副本门禁未重跑（按用户新规则交付位改为桌面+版本备份，旧 `release\` 已被用户清理）。
+- **交付**：
+  - PC 安装包 **42,345,858 字节** SHA256 **`A79E5ACA2A5C22B215061C674610035636AD8A27FB27BDF845B7B76DD1BAA80D`**，桌面 `AudioMixing-v2.59.25-安装版.exe` 与 `版本备份\电脑端\v2.59.25-20261227-040752-大模块拆分RouteService与ZoneRelay和ZoneController\成品\AudioMixing-v2.59.25-安装版.exe` 两处一致；归档同时保留 `AudioMixing-手机版-v2.114.apk`；旧桌面 2.59.24 移入 `回收站\20261227-040752__AudioMixing-v2.59.24-安装版.exe`；运行中的 `E:\AudioMixing\AudioMixing.exe` 未触碰；`release\` 未再复制新包。
+- **遗留/边界**：Web API handler 分组、Android `MainActivity`/`Engine` 拆分尚未做；域协议处理/复杂状态切换仍在节点中并转发到 `ZoneController`/`ZoneRelay`；严格遵循“单一状态所有者”，没有把路由/域状态复制两份；未做 git commit（按指导不自动提交）。
+
+## 2026-12-27 PC 2.59.26（GPT 拆分审查修复：无 epoch 路由推送时间戳读错对象 / 清理失效图片引用）
+
+### BUG-20261227-06 / PC 2.59.26：拆分后旧版无 epoch 路由推送的时间戳比较失效（手机 2.114 未改）
+- **根因类**：RC-02（判据/字段分散）+ RC-09（拆分后单一状态所有者落实）
+- **位置**：`audiomixing/route_service.py` `RouteService.apply_pushed_routes()`（原第 258 行附近）；节点侧属性转发 `audiomixing/engine.py` `_last_push_ts` getter/setter。
+- **现象**：大模块拆分交付 2.59.25 后，对没有 `epoch` 字段的旧版本对端，较新的 UDP `ROUTE` 消息先被应用、随后延迟到达的较旧消息仍会被再次应用，路由状态可能倒退（可能把已删路由带回/旧路由表覆盖新状态）。
+- **原因**：搬移路由状态到 `RouteService` 时，字段落在 `self.last_push_ts`（节点 `_last_push_ts` 代理到该字段）；但 `apply_pushed_routes()` 判断写成 `getattr(self, "_last_push_ts", 0.0)`。这里的 `self` 是 `RouteService`，没有 `_last_push_ts`，`getattr` 永远返回默认 0，已记录的时间戳从未参与比较；写入却走 `self.node._last_push_ts = ...`（实际写到服务的 `last_push_ts`）。
+- **修复**：判断和写入统一到服务自身唯一状态 `self.last_push_ts`：
+  ```python
+  if stamp and stamp <= self.last_push_ts:
+      return
+  self.last_push_ts = stamp or time.time()
+  ```
+  节点 `_last_push_ts` 的 getter/setter 继续转发 `self._route_service.last_push_ts`，外部/测试读写仍兼容同一位置；`epoch > 0` 的原有 `_push_epochs` 判重不变。
+- **回归**：`tests/test_audiomixing.py` 新增 `test_route_push_without_epoch_rejects_older_timestamp`：先送 `ts=now+20` 的无 epoch 路由（`newer`），确认已应用且 `_last_push_ts` 更新；再送 `ts=now+10` 的旧消息（`older`），断言路由仍为 `newer`、旧消息被丢弃。
+- **[P2] 失效图片引用清理**：用户确认 `docs/images`、`docs/screenshots` 是此前有意删除的旧测试图片，不恢复文件，只清引用——`README.md`/`README.en.md` 各删除 3 张已删图片引用；`docs/版本分类与索引.md` 5 处历史 `docs\screenshots\...` 引用改成“历史截图已随 `docs/screenshots` 清理移除”；`tools/make_source_zip.py` 第 49 行注释同步更新，实测 `--out` 临时包成功（187 文件、5 份入口文档；临时 zip 已删）。
+- **[P3] 服务依赖仍较紧**：`RouteService`/`ZoneController`/`ZoneRelay` 仍接收 `node` 并反向调用节点内部方法/状态，属于有效的第一阶段拆分，本轮不返工；后续可逐个收窄为明确接口（路由表/保存配置/设备查询/同步回调；成员快照/端口选择/socket 生命周期），不一次性重写引擎。
+- **验证**：
+  - 全量：`python -m unittest discover -s tests -q` → **785 项 OK**（skipped=1，142.7s）。
+  - 静态门禁 8 项（`check_ui_syntax/check_ui_residue/check_android_proto/check_page_js/check_volume_chain/check_quality_curves/check_multi_output/check_self_loop`）全 PASS。
+  - 打包：`python tools\build_nuitka.py --onedir --installer --test` 成功；AVX-512(zmm) **0 条**；内置自检 `channel='exe' version='2.59.26' build_time='2026-12-27 15:23' 中文配置落盘=True => OK`。
+  - `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe`：**13/13 PASS**（用户配置 `config.json` 指纹 `sha256:3f56183c3687cd8c` 前后一致）。
+  - `selftest_twonode`：**44/44 PASS**；冻结版 `--webview-selftest`：`ok/create/loaded/run/closed/x_hides/show_again` 全 true。
+  - Android 未改：不升 2.115、不重打 APK；2.114 APK 保持 4,920,136 字节 SHA256 `FA01002DABDF4F914D8DCE872012062CC2BB89A9F5B29AFDB81B3FB97767C187`。
+- **交付**：
+  - PC 安装包 **42,345,634 字节** SHA256 **`A28FAE08BCC7D99BABF6EDCCF39960489F0BF36CDDD51CAAC9F81EF701E3DB6B`**；桌面 `AudioMixing-v2.59.26-安装版.exe`、版本归档 `版本备份\电脑端\v2.59.26-20261227-153609-拆分后修复无epoch路由推送时间戳与文档引用清理\成品\AudioMixing-v2.59.26-安装版.exe` 与构建输出三处一致；归档同时保留 `AudioMixing-手机版-v2.114.apk`。
+  - 旧桌面 2.59.25 移入 `回收站\20261227-153609__AudioMixing-v2.59.25-安装版.exe`（归档仍保留 2.59.25 成品）；用户运行中的 `E:\AudioMixing\AudioMixing.exe` 未触碰；未做 git commit。
+
+## 2026-12-27 PC 2.59.27 / 手机 2.115（多作者路由推送修复、手动节点推送策略、手机全局域网断网收尾）
+
+### BUG-20261227-07 / PC 2.59.27：同一轮多作者路由推送只应用最后一条 + 手动节点推送误拒
+- **根因类**：RC-02（判据/字段分散、来源状态隔离）
+- **位置**：`audiomixing/route_service.py` `RouteService.apply_pushed_routes()` / `_validate_pushed_route_message()` / `reset_push_timestamps()`；`audiomixing/engine.py` `_last_push_ts` setter。
+- **现象/根因**：
+  1. 队列消费处先把所有 `ROUTE` 消息出队，再只处理 `messages[-1]`：同一轮不同节点各推一次时只有最后一条生效，其余已出队丢失；若最后一条作者/来源校验失败，前面有效推送也一起丢失。
+  2. 无 `epoch` 旧对端只有一个 `last_push_ts`，B 节点较新的时间戳会挡掉 C 节点新推送，且一个节点的时间戳可能把另一个节点的路由表压旧。
+  3. 来源校验以 `bool(getattr(peer, 'manual', False))` 一概拒绝；而 `register_identity()` 登记真实身份后仍保留 `manual=True`（用于不参与自动淘汰），导致手动节点即使从已登记的准确 IP 发送合法推送也被拒绝。
+- **修复**：
+  - 拆出 `_validate_pushed_route_message()` 逐条校验作者/长度/UDP 来源地址/来源主机；无效消息仅记录原因并丢弃，不连累同批其他消息。校验通过后按 `origin` 分组，用 `(1 if epoch>0 else 0, epoch, stamp, arrival_index)` 选每个作者最新有效消息；最新无效时自动回退到该作者前面的有效消息。
+  - 新增 `push_timestamps: dict[str, float]` 按作者记录无 epoch 旧对端时间戳；比较/写入各自隔离，`last_push_ts` 保留为兼容最大值，`_last_push_ts=0.0` 复位时清空按作者记录（兼容旧测试/调试）；`epoch > 0` 仍只用按作者的 `push_epochs`。
+  - 手动节点策略按用户确认改为“允许已登记真实身份推送”：仅拒绝 `manual:IP` 占位作者、未知节点、来源 IP 不在该 peer 登记 hosts；已登记真实身份且来源匹配的手动节点可双向推送。
+- **回归**（`tests/test_audiomixing.py`）：
+  - `test_route_push_batch_keeps_each_author_and_isolates_timestamps`：同批 B 有效 + 未知作者坏消息 + C 有效 → 两条都生效；B 旧消息丢弃，C 较小时间戳仍生效。
+  - `test_route_push_same_author_picks_newest_valid_message`：同作者多条取最新；最新 >256 条无效时回退前面有效消息。
+  - `test_registered_manual_peer_can_push_routes_but_placeholder_cannot`：登记真实身份的手动节点推送成功，`manual:IP` 占位仍拒绝。
+  - 原有 `test_route_push_without_epoch_rejects_older_timestamp` / `test_route_push_from_wrong_or_unknown_source_is_rejected` 继续通过。
+- **边界/残余**：仍无密码学签名，来源校验只到 UDP 源地址与登记 hosts 匹配（同网段伪造源 IP 仍是既有残余风险）；手动节点只放行已登记真实身份的，不放行占位身份。
+
+### BUG-20261227-08 / 手机 2.115（PC 2.59.27 同步发版）：全局域网断开自动停止点对点/广播 + 恢复后清除域旧提示
+- **根因类**：RC-05（生命周期/收尾/残留）
+- **位置**：`android/app/src/main/java/com/audiomixing/app/Engine.java` `checkZoneLanWatch()` / `stopP2pForLanLossLocked()` / `clearStaleLanLostMessagesLocked()`；`NetPick.java`；`MainActivity.java`；`android/app/build.gradle`；`tools/check_apk.py`。
+- **现象/原因**：
+  1. 人工测试发现手机点对点和广播在 WiFi 断开后不停止。代码上断网监听 `checkZoneLanWatch()` 只处理域，不在域时直接 `return`；点对点/广播没有收尾路径，全部局域网链路丢失后发送端/接收端/采集/前台服务仍继续运行。
+  2. 人工测试发现 WiFi 恢复后域页仍显示「局域网已断开，已自动退出域」。自动退出时写入 `zoneApplyError` 与 `zoneAutoExitMsg`；前者只在重新开域/取消申请等用户操作路径清除，`checkZoneLanWatch()` 在 `!inZone` 分支直接返回，恢复网络后没有清除路径，旧文案一直挂在域页。
+- **修复**：
+  - 非域状态下也把点对点/广播工作纳入同一 2 秒断网防抖；`NetPick.shouldStopP2pOnLanLoss()` 判定通过后 `stopP2pForLanLossLocked()` 清 `broadcastOn/channelListen/sendIds/listenIds/listenHosts/listenPorts/autoListenHosts`、`syncSenderTargets()` 停发送、`stopReceiver()` + `stopChannelReceiver()`、`syncSilentVolume()`，并设一次性提示 `p2pAutoStopMsg = NetPick.P2P_LAN_LOST_MESSAGE`，`MainActivity` 消费弹 toast。只要还有 WiFi/USB/有线任一局域网链路（`NetPick.isLanKind`）就不停；网络恢复后点对点/广播不自动重开，需用户手动打开。
+  - 局域网恢复后（包括用户不在域页时）按 500ms 节流检查 `hasUsableLanFace()`，清掉 `zoneApplyError`/`zoneAutoExitMsg`/`p2pAutoStopMsg` 的自动退出文案；只清本机自动退出的固定文案，`加入私域被拒绝`/`被移出`等其他错误不误清。
+  - 版本：手机 `2.114 / 143 / b20261227b` → `2.115 / 144 / b20261227c`；PC `2.59.26` → `2.59.27`；`check_apk.py` 同步路径、版本与新增符号（`takeP2pAutoStopMessage / shouldStopP2pOnLanLoss / shouldClearLanLostMessage / P2P_LAN_LOST_MESSAGE`）。
+- **回归**：
+  - Android 纯 JVM `NetPickTest` 28/28（新增 7 项：旧提示清除/未恢复保留/不误清其他错误、点对点广播断网未满2秒不停/满2秒停/USB仍在不停止/无工作不触发）；其余 5 类共 124/124。
+  - PC `tests/test_audiomixing.py::test_android_215_lan_loss_auto_stop_and_clear_stale_zone_message` 钉住 Engine/NetPick/MainActivity/check_apk 调用接线。
+  - 本轮未操作真机（遵守不操作真机约束）；真机 WiFi 断/恢复、USB 共享与 WiFi 并存、前后台切换、toast 与旧提示消失仍需现场验证。
+- **验证**：
+  - PC 全量 `python -m unittest discover -s tests -q`：**789 项 OK**（skipped=1，126.5s）；8 项静态门禁全 PASS。
+  - Android：`E:\Android\gradle\gradle-8.7\bin\gradle.bat --no-daemon --console=plain testDebugUnitTest assembleDebug --offline` BUILD SUCCESSFUL（仓库 `gradlew.bat` 首次下载 Gradle 8.7 超时，改用本机离线 Gradle）；纯 JVM 6 类 124 项全 PASS；`check_apk --release` PASS（2.115 / versionCode 144 / BUILD_TAG `b20261227c`，4,920,140 字节，六处同 SHA256 `6E97BF7F46DC568CA150823B36D072E7D8A0C288DB1671F72880901002D0230A`，权限 18 项一致）。
+  - PC 打包：Nuitka `--onedir --installer --test` 成功；AVX-512(zmm) **0 条**；内置自检 `channel='exe' version='2.59.27' build_time='2026-12-27 16:42' 中文配置落盘=True => OK`；`verify_exe` **13/13 PASS**（用户配置 `config.json` 指纹 `sha256:10a4ca7d57d76e08` 前后一致）；`selftest_twonode` **44/44 PASS**；冻结版 `--webview-selftest` 全 true。
+- **交付**：
+  - PC 安装包 **42,351,778 字节** SHA256 **`E060AA15FE6ED9F50B05F1D67403BCC60BBD14EFCFE3815696CE7458594B8D27`**；桌面 `AudioMixing-v2.59.27-安装版.exe`、版本归档 `版本备份\电脑端\v2.59.27-20261227-165359-多作者路由同步与手机断网自动停止\成品\` 与构建输出三处一致；归档同时保留 `AudioMixing-手机版-v2.115.apk`；旧桌面 2.59.26 移入 `回收站\20261227-165359__AudioMixing-v2.59.26-安装版.exe`。
+  - APK **4,920,140 字节** SHA256 **`6E97BF7F46DC568CA150823B36D072E7D8A0C288DB1671F72880901002D0230A`**：构建输出 / `tools\installer_payload` / `audiomixing\ui` / 桌面 / `release\` / `release\GOGO\` 六处一致，版本归档另留一份；未做 git commit。
+
+## 2026-12-27 第三轮审计修复（未升版，仅改代码/测试，未打包）
+
+### BUG-20261227-11 / 路由推送畸形字段 + Gradle 自检未真正执行 + 自检脚本路径误报
+- **根因类**：RC-09（外部 UDP 输入校验/局部隔离）、RC-08（验证方法失真）
+- **1）路由推送畸形字段（P2，确认）**
+  - 位置：`audiomixing/route_service.py` `_validate_pushed_route_message()` / `apply_pushed_routes()`。
+  - 改前：`epoch=Infinity` 时 `int()` 抛 `OverflowError` 未捕获；`removed=7` 迭代抛 `TypeError`；`ts=NaN` 被 `float()` 接受并写入 `push_timestamps`，让后续 `stamp <= nan` 恒为 False，旧消息不再被丢弃；上述异常还会中断 `tick()` 后续 `apply_routes()` 等维护。
+  - 改后：消息非 dict / `routes` 非 list 或含非 dict 项直接拒绝；`epoch` 拒绝 bool、非有限值、负数、`OverflowError`；`ts` 拒绝 bool / NaN / Infinity / 负数；`removed` 必须是 list（None 视为空）；逐条校验与 `set_routes` 都局部捕获异常，一条坏消息只丢自己；只有路由真正应用成功后才推进该作者的 `push_epochs` / `push_timestamps` / `last_push_ts`。
+  - 回归：`test_route_push_malformed_fields_are_rejected_without_breaking_batch`（同批畸形的 epoch=Infinity / removed=7 / ts=NaN / ts=Infinity / 非 dict 路由 + 另一作者 C 的有效推送；断言不抛异常、C 生效、B 水位仍为有限值且后续旧 ts 被丢弃；B 的 epoch 未被污染）。
+- **2）Gradle 测试 0 项却 SUCCESSFUL（P2，确认）**
+  - 位置：`android/app/build.gradle`、`README.md`。
+  - 改前：6 个 Java 自检类只有 `main()`，`gradlew testDebugUnitTest` 实际 0 tests / 0 failures，BUILD SUCCESSFUL 不能证明检查被跑过。
+  - 改后：新增 6 个 `JavaExec` 任务（`runHostGateTest/runProtoTest/runUsageNoticeTest/runAutomationSharePolicyTest/runWifiAutomationTrackerTest/runNetPickTest`）汇总到 `runAndroidJvmSelfTests`，并让 `testDebugUnitTest` 依赖它；任一自检 `System.exit(1)` 会让 Gradle 构建失败。README 说明同步。
+  - 验证：`gradle.bat --no-daemon --console=plain testDebugUnitTest --offline` 实际执行 6 个自检任务并 BUILD SUCCESSFUL；`runAndroidJvmSelfTests` 输出 6 个任务名、124 项通过。
+- **3）自检脚本误报 README 的 gradlew.bat 不存在（P3，确认）**
+  - 位置：`tools/audit_leftovers.py`。
+  - 改前：只在仓库根查找 README 出现的 `.bat/.ps1`；README 在 Android 段先 `cd android` 再运行 `gradlew.bat`（实际 `android/gradlew.bat`），被误报 ERROR。
+  - 改后：新增纯函数 `readme_missing_scripts(text, root)`：代码块内跟踪 `cd <目录>` 并按当前目录解析脚本，行内文字按仓库根；对实际 README 返回 `[]`。
+  - 回归：`test_readme_script_check_resolves_cd_directory`（cd android + gradlew.bat 不误报；不存在的脚本仍能报出）。
+- **本轮验证**：路由推送相关 5 项 OK、README 检查 1 项 OK；Gradle `testDebugUnitTest` 真实跑完 6 个自检类；py_compile PASS。**未升版、未打包。**
+
+## 2026-12-27 PC 2.59.28 未升版修复（仅改代码，未打包）：托盘右键菜单静默失败
+
+### BUG-20261227-10 / 托盘右键不弹菜单（mini_overlay 覆盖共享 ctypes 函数原型）
+- **根因类**：RC-04（界面状态/交互事件未到达真实处理）
+- **现象**：电脑端 2.59.28 运行中右键任务栏托盘（含 Windows 11 溢出面板）里的 AudioMixing 图标没有任何菜单；托盘图标本身正常、进程和消息线程仍响应。
+- **根因（已实测复现）**：
+  - `audiomixing/mini_overlay.py` 自己定义了 `POINT` 结构，并在 `_declare()` 中设置共享的 `ctypes.windll.user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]`；
+  - `audiomixing/tray.py` 的 `_declare()` 也设置同一个函数 `[c_void_p]`，但托盘菜单 `_show_menu()` 传的是 `ctypes.byref(wintypes.POINT())`；
+  - 真实启动时悬浮窗线程在托盘线程之后执行 `_declare()`，共享 `GetCursorPos` 的 argtypes 被改成 `POINTER(mini_overlay.POINT)`，托盘调用时抛 `ctypes.ArgumentError: expected LP_POINT instance instead of pointer to POINT`；ctypes 窗口回调把异常吞掉，`_show_menu()` 在 `GetCursorPos` 处中断，所以菜单完全不出现；
+  - 单独测试 Tray、或先启动 Tray 再启动悬浮窗（顺序相反）时声明是 `[c_void_p]`，所以此前单测/孤立测试都正常，只有实际启动顺序触发。
+- **修复**：
+  - `mini_overlay.py`：`GetCursorPos.argtypes = [ctypes.c_void_p]`，与托盘统一用通用指针声明，避免进程内共享函数原型互相覆盖；
+  - `tray.py`：窗口回调兼容 `WM_CONTEXTMENU` 并取 `int(lparam) & 0xFFFF` 事件号；`TrackPopupMenu` 返回后补 `PostMessageW(hwnd, WM_NULL, 0, 0)`（Win32 菜单模态推荐做法）。
+- **回归**：
+  - `tests/test_audiomixing.py::test_tray_menu_survives_overlay_ctypes_prototypes_and_context_event`：按 Tray→悬浮窗、悬浮窗→Tray 两种声明顺序各构造一遍，断言 `GetCursorPos(byref(wintypes.POINT))` 与 `_show_menu` 都不抛异常，并断言 WM_CONTEXTMENU/低 16 位事件号与 WM_NULL 补发；
+  - 旧行为验证：手动把 `GetCursorPos.argtypes` 设为 `POINTER(mini_overlay.POINT)` 后调用 `_show_menu`，实测抛 `ArgumentError`，确认根因。
+- **本轮验证**：托盘相关 8 项 OK、悬浮窗相关 5 项 OK；**未升版、未打包**（按用户“先修改，分清楚修改和出包”）。
+
+## 2026-12-27 PC 2.60 发布（手机 2.116 未改）：开放 UI / 换皮接口与公开 API v1
+
+### BUG-20261227-12 / PC 端第三方换皮/自定义 UI 缺少稳定接口 + 实现中发现的接口/无界面边界问题
+- **根因类**：RC-02（判据/入口分散）、RC-09（外部输入/权限边界）
+- **需求**：在不动现有功能和默认 UI 的前提下，只开放 PC 端，让第三方设计者可以给未来每一代应用做换皮/整页自定义 UI（例如用 ComfyUI 式独立前端替代内置界面）。默认 UI、配置、协议与既有 `/api/*` 语义不变；全部新能力 opt-in，失败回退内置 UI。用户随后明确要求“这次打包 2.60，并导出源码，再另外写一份关于 UI 替换的文本说明”，本轮据此升 PC 2.60、手机保持 2.116 并交付安装包/源码包/`UI替换说明.txt`。
+- **实现（新增）**：
+  - `audiomixing/skins.py`：皮肤目录 `%APPDATA%\AudioMixing\skins\<id>\skin.json`（`schema=1`、`api<=1`）；支持 `tokens`（CSS 变量，输出 `html:root{--x:value !important;}` 覆盖内置主题）、`css`（相对路径列表）与 `index`（整页替换 HTML）。状态落 `ui_skin.json`；`AUDIOMIXING_SKIN=<id>` 指定皮肤，`AUDIOMIXING_NO_SKIN=1` 安全模式禁用全部皮肤；清单/路径/大小/令牌值全部校验，越界、隐藏文件、不支持后缀拒绝；皮肤失效自动回退内置页。
+  - `audiomixing/public_api.py`：新增稳定命名空间 `/api/v1/*`，统一信封 `{ok:true,data}` / `{ok:false,error:{code,message,status}}`。覆盖状态、设备、对端、路由增删改/整表、设置、主题、声音总控、恢复声音、测试音、域、广播、日志、流统计、App、网络、监控/断开、快速上手、网络体检、诊断、自动化、蓝牙连接/断开/常开/清理、皮肤列表/启停、手机 APK/麦克风音源、报告/使用须知/支持作者/换令牌/MCP 等；`GET /api/v1/capabilities` 返回版本、能力清单、鉴权说明与皮肤规范。
+  - `audiomixing/ui/audiomixing-sdk.js`：轻量同源 JS SDK（`AudioMixing.status()/setMultout()/subscribeStatus()` 等），自动带 `X-AudioMixing-Token`、解包 data、错误带 `code/status`。
+  - 无界面模式：`serve --headless` 或 `AUDIOMIXING_HEADLESS=1` 不建 WebView/Edge 窗、不启托盘/悬浮窗/使用时长统计、不弹使用须知，只保留引擎与 `/api/v1`；CLI 无界面默认只监听 `127.0.0.1`。`--skin/--no-skin/--api-admin` 及对应环境变量 opt-in；高危（防火墙/更新安装/卸载）默认关闭，必须 `AUDIOMIXING_API_ADMIN=1` 且仅本机。
+  - `audiomixing/webui.py`：`/api/v1/*` 统一入口与 `PUT/PATCH/DELETE`；`/skin/active.css` 与仅当前启用皮肤的 `/skin/<id>/<rel>`；内置 HTML（主页、/listen、/mic、/app、/diagnose、/monitor?embed=1）在启用 CSS 皮肤时注入皮肤链接；整页皮肤在 `/` 返回并注入 `<base href="/skin/<id>/">`。
+- **实现中发现并修复的边界问题**：
+  1. `serve --headless` 下 CLI 仍启动 `UsageTracker` 与无控制台托盘、启动器仍以 `0.0.0.0` 监听 → 改为不启动统计/托盘，headless 默认 `127.0.0.1`（普通 serve/桌面启动仍 `0.0.0.0`）。
+  2. 文档声明支持 `Authorization: Bearer <token>`，但 `_write_allowed()` 只读 `X-AudioMixing-Token`/query → 增加 Bearer 解析并保留原有两种方式；远程 `/api/v1` 仍必须带令牌。
+  3. `/api/v1/mix` 使用 Studio 的 `outputs` 别名时丢 `gain_only` → 保留原 body 字段并补回归。
+  4. 整页皮肤没有 CSS/tokens 时仍注入 `/skin/active.css` 导致 404 → 仅在确有 tokens/css 时注入。
+  5. 能力清单漏登记已实现接口（自动化分享/引导修复/更新状态/MCP/报告等）→ 补齐登记并加断言。
+- **回归**（`tests/test_audiomixing.py::TestPublicUiSkinAndApiV1`）：
+  - `test_skin_manifest_validation_tokens_css_and_safety`：皮肤校验、tokens/css 注入、整页替换、路径越界/隐藏文件/非法后缀拒绝、安全模式、环境变量回退、非法清单列表报错、停用恢复内置 UI。
+  - `test_http_skin_activation_builtin_injection_and_custom_page`：无皮肤 404/不改内置页；CSS 皮肤注入主页与 /listen；整页皮肤替换 `/`；仅当前启用皮肤资源可读；无效/不兼容皮肤 400；DELETE 停用恢复。
+  - `test_public_api_v1_envelope_read_control_and_remote_auth`：v1 信封、能力清单、旧 `/api/routes` 语义不变、路由保存、multout/mix、错误信封/坏 JSON、高危默认关闭、远程令牌（X 头/Bearer/错误令牌）与 admin 仅本机。
+  - `test_headless_flag_parser_sdk_and_cmd_serve_environment`：headless 环境识别、CLI 参数与 cmd_serve 环境落地/不开浏览器、SDK 静态门禁。
+- **验证与 2.60 发布交付**：
+  - 定向测试 4 项 OK；`HttpSecurity` 18 项 OK；静态门禁 8 项（`check_ui_syntax`/`check_page_js`/`check_ui_residue`/`check_android_proto`/`check_volume_chain`/`check_quality_curves`/`check_multi_output`/`check_self_loop`）PASS；`node --check audiomixing\ui\audiomixing-sdk.js` PASS。
+  - 源码进程冒烟（临时 `AUDIOMIXING_HOME` + 随机端口 + `python -m audiomixing serve --headless --simulate`）：进程保持存活，`/api/v1/health`、`/api/v1/capabilities`（`headless=true`）、`/` 内置页均正常，结束后清理临时目录。
+  - PC 全量 `python -m unittest discover -s tests -q`：**796 项 OK**（129.4s）。
+  - Android 未改：不升版本、不重打 APK；`check_apk --release` 2.116 PASS（versionCode 145 / `b20261227d`，4,920,140 字节，六处同 SHA256 `F26B5F4248A243CCBB766764B3DFB07E43BB929EC6E790C9BE86C7BE30AF2F1D`）。
+  - Nuitka `python tools\build_nuitka.py --onedir --installer --test` 成功：AVX-512(zmm) **0 条**；内置自检 `channel='exe' version='2.60' build_time='2026-12-27 22:22' 中文配置落盘=True => OK`；安装包 **42,468,244 字节** SHA256 **`22F5E9ECE0B3971920890E72E1532A3EFAE98DB077FA17A17DC9C531909D99C8`**（`release\` / 桌面 / 版本归档三处一致）。
+  - `verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe`：**13/13 PASS**（用户配置指纹 `sha256:41d57e5b7aaa24db` 前后一致）；`selftest_twonode`：**44/44 PASS**；冻结版 `--webview-selftest`：`ok/create/loaded/run/closed/x_hides/show_again` 全 true。
+  - **冻结版 2.60 无界面/皮肤冒烟**：临时 home + 随机端口启动 `AudioMixing.exe serve --headless --simulate`；`/api/v1/health` 返回 version 2.60，`/api/v1/capabilities` 的 `headless=true`，`/ui/audiomixing-sdk.js` 200；无皮肤 `/` 为内置页；准备临时皮肤并 `PUT /api/v1/skins/active` 后 `/` 为自定义页、`/skin/active.css` 含 tokens 覆盖、`/skin/smoke/app.js` 200。
+  - **源码导出**：`python tools\make_source_zip.py` → 桌面 `AudioMixing-源码-2.60-2.116.zip`；核对包含 `skins.py`/`public_api.py`/`audiomixing-sdk.js`/`__init__.py`(2.60)/启动器/Android 清单/5 份文档，且不含 `_buildmeta.py`/APK/pyc/版本备份/release；归档另留一份（最终文件大小与哈希以导出文件为准）。
+  - **独立文本说明**：`UI替换说明.txt`（项目根 + 桌面 + 版本归档），15,188 字节，SHA256 **`7FF43E8628562AC9FA5C56690D052802D2091E9CD36FFA74607952BB7FB0B504`**；内容覆盖两种换皮方案、`skin.json` 字段/限制、启停/安全模式、`/api/v1` 接口与鉴权、无界面模式、ComfyUI 类前端建议、常见问题与给 AI 改源码的边界。
+  - **交付归档**：`版本备份\电脑端\v2.60-20261227-223500-开放UI换皮接口与公开APIv1\成品\`（2.60 安装包 + 2.116 APK + 源码包 + `UI替换说明.txt`）；桌面旧 2.59.28 安装包移入 `回收站\20261227-223500__AudioMixing-v2.59.28-安装版.exe`；用户运行中的 `E:\AudioMixing\AudioMixing.exe` 未触碰、真实配置未改。
+  - **未验证/仍需现场**：真实浏览器人工操作第三方整页皮肤的观感与未来代际兼容需现场确认（接口/冻结版冒烟已过，未逐屏人工点选）。
+
+## 2026-12-27 PC 2.59.28 / 手机 2.116（支持作者弹窗纯黑底、两端悬浮窗贴边小圆点与靠近弹出）
+
+### BUG-20261227-09 / PC 2.59.28 + 手机 2.116：支持作者弹窗透底 + 悬浮窗贴边隐藏小圆点与靠近弹出
+- **根因类**：RC-04（界面状态/视觉与真实状态不一致）
+- **位置**：
+  - PC：`audiomixing/ui/index.html`（`#supportPopupMask .notice-box` 样式）、`audiomixing/mini_overlay.py`（`hidden_dot_states/_metrics/_position_update/_render`）。
+  - Android：`android/app/src/main/java/com/audiomixing/app/LinkOverlay.java`（`shouldHideAtEdge/hiddenMetrics/flagsFor/expandTemporarily/handleTouch/onHoverEvent/drawHiddenDots`）、`MainActivity.java`（悬浮窗说明）。
+- **现象/原因**：
+  1. 支持作者弹窗在深色主题下底色太淡、透出后面的监控关系图：`.notice-box` 用 `background:var(--card)`，深色主题 `--card` 为 `rgba(255,255,255,.045)` 半透明。
+  2. PC/Android 悬浮窗贴边后没按草图收起为“每设备一个状态小圆点”：PC 在拖动模式直接保持完整胶囊，隐藏态仅小 halo 不够清晰；Android `shouldHideAtEdge` 对 interactive 返回 false 且贴边始终完整胶囊，手机没有悬停、点击穿透下又无法点出完整浮窗。
+- **修复**：
+  - 支持作者弹窗：`#supportPopupMask .notice-box{background:#000;color:#f5f7fa;border-color:rgba(255,255,255,.16)}`。
+  - PC 悬浮窗：贴边后无论是否拖动/点击穿透都收起；隐藏态为深色圆角小边条，每个设备一个圆点（`hidden_dot_states()`：按当前设备数、绿/黄/红表示连接状态、未测到/无反馈空心灰、超 6 个末位灰占位），左/右竖排、上/下横排；鼠标移到附近展开、移开收回；拖动模式下靠近展开后仍可拖；`peek` 由 12px 提高到 20px。
+  - Android 悬浮窗：贴边统一隐藏为圆点边条（`hiddenMetrics()` 左/右竖排、上/下横排；`drawHiddenDots()` 同色口径）；`flagsFor(inter, hidden)` 使点击穿透模式下仅隐藏边条可触摸、完整浮窗保持 `FLAG_NOT_TOUCHABLE`；触摸隐藏边条（ACTION_DOWN）或 `onHoverEvent` 经 `expandTemporarily()` 弹出完整浮窗约 3.5 秒后自动收回；拖动模式下点一下展开即可拖，松手后短暂停留再收起；设置说明同步。
+- **回归**：
+  - PC `tests/test_audiomixing.py`：`hidden_dot_states` 数量/颜色/异常归一/超限断言；支持作者纯黑底断言；PC/Android 悬浮窗贴边、圆点、点击穿透边条触摸、靠近弹出接线静态守卫。
+  - 全量 PC **789 项 OK**（skipped=1）；Android 纯 JVM 6 类 124 项 PASS。
+- **验证**：
+  - PC 全量 `python -m unittest discover -s tests -q`：**789 项 OK**（skipped=1，118.1s）；8 项静态门禁全 PASS。
+  - Android：`E:\Android\gradle\gradle-8.7\bin\gradle.bat --no-daemon --console=plain testDebugUnitTest assembleDebug --offline` BUILD SUCCESSFUL；纯 JVM 6 类 124 项 PASS（NetPick 28 / HostGate 12 / Proto 21 / UsageNotice 34 / AutomationSharePolicy 9 / WifiAutomationTracker 20）；`check_apk --release` PASS（2.116 / versionCode 145 / BUILD_TAG `b20261227d`，4,920,140 字节，六处同 SHA256 `F26B5F4248A243CCBB766764B3DFB07E43BB929EC6E790C9BE86C7BE30AF2F1D`，权限 18 项一致）。
+  - PC 打包：Nuitka `--onedir --installer --test` 成功；AVX-512(zmm) **0 条**；内置自检 `channel='exe' version='2.59.28' build_time='2026-12-27 17:52' 中文配置落盘=True => OK`；`verify_exe` **13/13 PASS**（用户配置 `config.json` 指纹 `sha256:3ed5c6fc699f78ff` 前后一致）；`selftest_twonode` **44/44 PASS**；冻结版 `--webview-selftest` 全 true。
+- **交付**：
+  - PC 安装包 **42,355,162 字节** SHA256 **`DA9ECD0A783DDC437BBEC699B1A9109E2843741235DBB9BE366D3D72EE6619C4`**；桌面 `AudioMixing-v2.59.28-安装版.exe`、版本归档 `版本备份\电脑端\v2.59.28-20261227-180015-支持作者黑底与悬浮窗贴边小圆点\成品\` 与构建输出三处一致；归档同时保留 `AudioMixing-手机版-v2.116.apk`；旧桌面 2.59.27 移入 `回收站\20261227-180015`。
+  - APK **4,920,140 字节** SHA256 **`F26B5F4248A243CCBB766764B3DFB07E43BB929EC6E790C9BE86C7BE30AF2F1D`**：构建输出 / `tools\installer_payload` / `audiomixing\ui` / 桌面 / `release\` / `release\GOGO\` 六处一致，版本归档另留一份；未做 git commit。
+- **仍需真机现场确认**：手机实际触摸圆点边条弹出、点击穿透下仅边条可点、自动收回时机；电脑端新圆点边条在用户实际 DPI/多屏下的观感（本轮未操作真机）。
 
 ## 历史版本与专项存档（已合并，原独立文档不再保留）
 

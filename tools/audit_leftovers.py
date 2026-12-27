@@ -238,7 +238,8 @@ def audit_environment() -> None:
             pass
     # 构建/页面脚本留下的日志与导出的脚本文件。
     for _pattern in ("audiomixing-build-*.log", "audiomixing-page-*.js",
-                     "wavelink-page-*.js", "wavelink-firewall.bat"):
+                     "wavelink-page-*.js", "wavelink-firewall.bat",
+                     "audiomixing-firewall.bat", "audiomixing-firewall.result"):
         leftovers += [p for p in tmp.glob(_pattern)]
     if leftovers:
         def _drop_temp() -> None:
@@ -463,9 +464,8 @@ def audit_project() -> None:
     readme = ROOT / "README.md"
     if readme.is_file():
         text = readme.read_text(encoding="utf-8", errors="replace")
-        for m in set(re.findall(r"([A-Za-z0-9_\-]+\.(?:bat|ps1))", text)):
-            if not (ROOT / m).exists():
-                report("ERROR", "docs", "README references %s which does not exist" % m)
+        for m in readme_missing_scripts(text, ROOT):
+            report("ERROR", "docs", "README references %s which does not exist" % m)
         for m in set(re.findall(r"`(audiomixing [a-z]+)", text)):
             pass
         if not any(f[1] == "docs" for f in findings):
@@ -482,6 +482,34 @@ def audit_project() -> None:
         report("WARN", "docs", "README mentions commands that are not implemented: %s" % missing)
     else:
         print("[ok] docs       every documented command exists (%d subcommands)" % len(implemented))
+
+
+def readme_missing_scripts(text: str, root: pathlib.Path) -> list[str]:
+    """检查 README 提到的 .bat/.ps1 是否真实存在。
+
+    ★ 2026-12-27 审计：README 的 Android 段落先 `cd android` 再运行 `gradlew.bat`，
+    脚本实际在 `android/gradlew.bat`；以前只在仓库根查找会误报不存在。
+    这里在代码块内跟踪 `cd <目录>`，按当前目录解析；行内文字仍按仓库根解析。
+    """
+    missing: list[str] = []
+    cwd = root
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            cwd = root
+            continue
+        if in_fence:
+            cd = re.match(r"(?i)^cd\s+(.+?)\s*$", stripped)
+            if cd:
+                target = cd.group(1).strip().strip('"').strip("'")
+                cwd = pathlib.Path(target) if os.path.isabs(target) else (root / target)
+                continue
+        for m in re.findall(r"([A-Za-z0-9_\-]+\.(?:bat|ps1))", stripped):
+            if not (cwd / m).exists() and not (root / m).exists():
+                missing.append(m)
+    return sorted(set(missing))
 
 
 def main() -> int:

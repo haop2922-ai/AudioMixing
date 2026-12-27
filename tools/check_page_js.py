@@ -24,22 +24,25 @@ def check_url(url: str) -> list[str]:
     except Exception as exc:
         return ["%s 打不开: %s" % (url, exc)]
     problems = []
-    for index, js in enumerate(scripts_in(html)):
-        if not js.strip():
-            continue
-        path = os.path.join(tempfile.gettempdir(), "audiomixing-page-%d.js" % index)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(js)
-        try:
-            proc = subprocess.run(["node", "--check", path], capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=30)
-        except FileNotFoundError:
-            return []
-        except Exception as exc:
-            return ["node 执行失败: %s" % exc]
-        if proc.returncode != 0:
-            detail = (proc.stderr or "").strip()[:600]
-            problems.append("%s 第 %d 段脚本解析失败:" % (url, index + 1) + chr(10) + detail)
+    # ★ 2.59.20：临时脚本必须在本次检查结束即删，不能每跑一次就在 %TEMP% 留一个
+    #   audiomixing-page-N.js（之前一直漏删）。
+    with tempfile.TemporaryDirectory(prefix="audiomixing-page-") as td:
+        for index, js in enumerate(scripts_in(html)):
+            if not js.strip():
+                continue
+            path = os.path.join(td, "page-%d.js" % index)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(js)
+            try:
+                proc = subprocess.run(["node", "--check", path], capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", timeout=30)
+            except FileNotFoundError:
+                return []
+            except Exception as exc:
+                return ["node 执行失败: %s" % exc]
+            if proc.returncode != 0:
+                detail = (proc.stderr or "").strip()[:600]
+                problems.append("%s 第 %d 段脚本解析失败:" % (url, index + 1) + chr(10) + detail)
     return problems
 
 
@@ -52,10 +55,6 @@ def main() -> int:
         print("[pages] %s" % item)
     print("[pages] 全部页面脚本可解析" if not problems else "[pages] 有脚本解析失败")
     return 0 if not problems else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
 
 
 if __name__ == "__main__":

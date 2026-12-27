@@ -164,6 +164,8 @@ class NetMic:
     def __init__(self, name: str, rate: int = SAMPLE_RATE, origin: str = "phone") -> None:
         self.name = name
         self.origin = origin
+        # ★ 2.59.24（审查第 3 条）：最近一次推流来源地址，面板显示并用于撤销定位。
+        self.source_ip = ""
         self.sample_rate = SAMPLE_RATE  # what we hand the engine
         self.channels = CHANNELS
         self.device_rate = _safe_rate(rate)
@@ -471,6 +473,7 @@ class NetMic:
             "device_rate": self.device_rate,
             "channels": self.channels,
             "bytes_in": self.bytes_in,
+            "source_ip": str(getattr(self, "source_ip", "") or ""),
             "frames_emitted": self.frames_emitted,
             "dropped_frames": self.dropped_frames,
             "queued_frames": self._queued,

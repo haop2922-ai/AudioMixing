@@ -12,6 +12,7 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
@@ -128,6 +129,58 @@ public final class Discovery {
         public volatile String name = "";
         /** 对端 IP（明文点分十进制）。 */
         public volatile String host = "";
+        /**
+         * ★ 2026-12-26：同一台设备可能同时经 USB 网络共享 / 有线 / Wi-Fi 发来信标或音频。
+         * host 只保留排序最优的那条，其余历史地址记在这里；收包/准入/白名单要按整台设备匹配，
+         * 不能只认 host 一个地址（否则换一条链路就认不出或直接拒收）。
+         */
+        private final java.util.ArrayList<String> hostList = new java.util.ArrayList<>();
+        /** ★ 2026-12-26：跨网段域中继 —— 这台设备的真实来源标识（扩展段 origin_id）与中继信息。 */
+        public volatile int originId;
+        public volatile boolean relayed;
+        public volatile String relayHost = "";
+        public volatile String relayNodeId = "";
+
+        /** ★ 2026-12-26：跨网段中继名单刷新存活时间（virtual peer 没有自己的信标）。 */
+        public void markAliveForRelay() {
+            lastSeen = System.currentTimeMillis();
+            seenTick = SystemClock.elapsedRealtime();
+        }
+
+        /** 记住这台设备用过的地址（最多 8 条，自动去重）。 */
+        public synchronized void rememberHost(String h) {
+            String text = h == null ? "" : h.trim();
+            if (text.isEmpty() || hostList.contains(text)) {
+                return;
+            }
+            hostList.add(text);
+            while (hostList.size() > 8) {
+                hostList.remove(0);
+            }
+        }
+
+        /** 这个来源地址是不是这台设备的（当前 host 或历史链路地址）。 */
+        public synchronized boolean hasHost(String h) {
+            String text = h == null ? "" : h.trim();
+            if (text.isEmpty()) {
+                return false;
+            }
+            return text.equals(host) || hostList.contains(text);
+        }
+
+        /** 当前 host + 全部历史链路地址（拷贝，界面/准入线程随便遍历）。 */
+        public synchronized java.util.List<String> knownHosts() {
+            java.util.ArrayList<String> out = new java.util.ArrayList<>();
+            if (host != null && !host.isEmpty()) {
+                out.add(host);
+            }
+            for (String h : hostList) {
+                if (h != null && !h.isEmpty() && !out.contains(h)) {
+                    out.add(h);
+                }
+            }
+            return out;
+        }
         public volatile int audioPort = Proto.DEFAULT_AUDIO_PORT;
         /** ★ 2.42.2（第 2 条）：广播专用端口；0 / 缺失 = 老版本，不向它发广播。 */
         public volatile int broadcastPort;
@@ -285,6 +338,15 @@ public final class Discovery {
     private volatile boolean busy;
     private volatile boolean running;
     private volatile MulticastSocket sock;
+    /**
+     * ★ 2026-12-26：多网络出口选择。USB 网络共享（rndis0/usb0）不是系统默认网络，
+     * 没绑定 Network 的 socket 发信标/控制消息/音频都会从默认网络走而丢掉。
+     */
+    private final NetBind netBind;
+    private final Object sendSocketLock = new Object();
+    /** 按"网络+用途"缓存的发送 socket（发送线程用，closeSocket 时统一关）。 */
+    private final Map<String, DatagramSocket> sendSockets = new HashMap<>();
+    private volatile String sendSocketError = "";
     private volatile int boundPort = Proto.DEFAULT_DISCOVERY_PORT;
     /** 用户设置的发现端口（默认 17830）。绑定失败时才退回默认/临时端口。 */
     private volatile int preferredPort = Proto.DEFAULT_DISCOVERY_PORT;
@@ -502,6 +564,7 @@ public final class Discovery {
         }
         this.audioPort = audioPort > 0 ? audioPort : Proto.DEFAULT_AUDIO_PORT;
         this.webPort = Math.max(0, webPort);
+        this.netBind = this.appCtx == null ? null : new NetBind(this.appCtx);
     }
 
     // ------------------------------------------------------------------ 对外
@@ -1009,7 +1072,7 @@ public final class Discovery {
                     ensureSocket();
                 }
                 MulticastSocket s = sock;
-                if (s != null) {
+                if (s != null || netBind != null) {
                     sendBeacon(s);
                 }
             } catch (Throwable t) {
@@ -1020,24 +1083,96 @@ public final class Discovery {
         }
     }
 
-    private void sendBeacon(MulticastSocket s) {
+    private List<Integer> beaconPorts() {
+        int sendPort = boundPort > 0 ? boundPort : preferredPort;
+        List<Integer> ports = new ArrayList<>(3);
+        ports.add(sendPort);
+        if (sendPort != Proto.DEFAULT_DISCOVERY_PORT) {
+            ports.add(Proto.DEFAULT_DISCOVERY_PORT);
+        }
+        if (preferredPort > 0 && preferredPort != sendPort
+                && preferredPort != Proto.DEFAULT_DISCOVERY_PORT) {
+            ports.add(preferredPort);
+        }
+        return ports;
+    }
+
+    /**
+     * ★ 2026-12-26：按"本地网络"分别发信标（组播 + 受限广播 + 定向广播），不再只从
+     * 一张首选网卡发组播。
+     *
+     * <p>用户现场：手机用 USB 网络共享连电脑（rndis0），同时/曾经连着 Wi-Fi。旧逻辑把
+     * 组播出口钉在得分最高的那张卡（USB）上，Wi-Fi 侧另一台手机永远收不到它的信标；
+     * 而非默认网络的广播/单播又没有绑定 Network，会从默认网络出去丢掉。现在每个本地
+     * 网络各用自己绑定的 socket 发一份，USB 与 Wi-Fi 两边都能看见它。
+     */
+    private void sendBeacon(MulticastSocket recvSock) {
         byte[] data = buildBeacon();
         if (data.length > MAX_BEACON_BYTES) {
             Log.w(TAG, "信标 " + data.length + " 字节，超过协议上限 " + MAX_BEACON_BYTES);
         }
         int sent = 0;
-        for (InetSocketAddress target : beaconTargets()) {
-            try {
-                s.send(new DatagramPacket(data, data.length, target.getAddress(), target.getPort()));
-                sent++;
-                if (target.getAddress() != null && target.getAddress().isMulticastAddress()) {
-                    beaconsSentMc++;
-                } else {
-                    beaconsSentBc++;
+        List<Integer> ports = beaconPorts();
+        List<NetPick.Face> faces = netBind == null
+                ? Collections.<NetPick.Face>emptyList() : netBind.faces(linkPreference);
+        boolean multi = !faces.isEmpty();
+        if (multi) {
+            // ① 组播：每张网络用自己的网卡发一份（组播出口由 setNetworkInterface 指定）。
+            for (NetPick.Face face : faces) {
+                DatagramSocket ms = sendSocketForFace(face, true);
+                if (ms == null) {
+                    continue;
                 }
-            } catch (IOException | RuntimeException e) {
-                // 某一个地址发不出去很正常（比如 /24 广播地址在当前网段不存在），
-                // 只要还有一份发出去就算数，不能因为一个地址失败就放弃整轮。
+                for (int port : ports) {
+                    try {
+                        ms.send(new DatagramPacket(data, data.length, groupAddress(), port));
+                        sent++;
+                        beaconsSentMc++;
+                    } catch (IOException | RuntimeException ignored) {
+                    }
+                }
+            }
+            // ② 广播：受限广播 + 该网络自己的定向广播（用 Network 绑定的 socket，从对的网卡出去）。
+            for (NetPick.Face face : faces) {
+                DatagramSocket ds = sendSocketForFace(face, false);
+                if (ds == null) {
+                    continue;
+                }
+                for (int port : ports) {
+                    try {
+                        ds.send(new DatagramPacket(data, data.length,
+                                InetAddress.getByName("255.255.255.255"), port));
+                        sent++;
+                        beaconsSentBc++;
+                    } catch (IOException | RuntimeException ignored) {
+                    }
+                    if (face.broadcast != null && !face.broadcast.isEmpty()) {
+                        try {
+                            ds.send(new DatagramPacket(data, data.length,
+                                    InetAddress.getByName(face.broadcast), port));
+                            sent++;
+                            beaconsSentBc++;
+                        } catch (IOException | RuntimeException ignored) {
+                        }
+                    }
+                }
+            }
+        } else if (recvSock != null) {
+            // 兜底：拿不到 ConnectivityManager（老测试/异常环境）时沿用旧的单 socket 发送。
+            for (InetSocketAddress target : beaconTargets()) {
+                try {
+                    recvSock.send(new DatagramPacket(data, data.length,
+                            target.getAddress(), target.getPort()));
+                    sent++;
+                    if (target.getAddress() != null && target.getAddress().isMulticastAddress()) {
+                        beaconsSentMc++;
+                    } else {
+                        beaconsSentBc++;
+                    }
+                } catch (IOException | RuntimeException e) {
+                    // 某一个地址发不出去很正常（比如 /24 广播地址在当前网段不存在），
+                    // 只要还有一份发出去就算数，不能因为一个地址失败就放弃整轮。
+                }
             }
         }
         // ★ 单播给"已经见过面的设备"。
@@ -1050,13 +1185,25 @@ public final class Discovery {
         // 单播帧不会被 AP 的组播过滤丢掉，只要互相见过一次面，这条路就一直通。
         int uni = 0;
         for (String[] target : knownPeerTargets()) {
+            int port = Proto.DEFAULT_DISCOVERY_PORT;
             try {
-                s.send(new DatagramPacket(data, data.length,
-                        InetAddress.getByName(target[0]), Integer.parseInt(target[1])));
+                port = Integer.parseInt(target[1]);
+            } catch (Throwable ignored) {
+            }
+            if (sendBeaconUnicast(target[0], port, data, recvSock)) {
                 uni++;
                 beaconsSentUni++;
-            } catch (IOException | RuntimeException e) {
-                // 对端刚走、IP 已经不可达：很正常，忽略。
+            }
+        }
+        // 手动添加的电脑：新路径里自动发；旧路径 beaconTargets 已包含，不重复。
+        if (multi) {
+            for (String host : manualHosts) {
+                for (int port : ports) {
+                    if (sendBeaconUnicast(host, port, data, recvSock)) {
+                        sent++;
+                        beaconsSentBc++;
+                    }
+                }
             }
         }
         unicastTargets = uni;
@@ -1064,6 +1211,68 @@ public final class Discovery {
             beaconsSent++;
         } else {
             note("信标一个都没发出去（Wi-Fi 可能断了）");
+        }
+    }
+
+    /** 往指定地址发一份信标：优先用目标所属网络绑定的 socket，退回旧接收 socket。 */
+    private boolean sendBeaconUnicast(String host, int port, byte[] data, MulticastSocket recvSock) {
+        if (host == null || host.isEmpty() || port <= 0) {
+            return false;
+        }
+        DatagramSocket s = null;
+        if (netBind != null) {
+            NetPick.Face face = netBind.faceForHost(host, linkPreference);
+            if (face != null) {
+                s = sendSocketForFace(face, false);
+            }
+        }
+        if (s == null) {
+            s = recvSock;
+        }
+        if (s == null) {
+            return false;
+        }
+        try {
+            s.send(new DatagramPacket(data, data.length, InetAddress.getByName(host), port));
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** 取（并缓存）某张本地网络的发送 socket；组播用 MulticastSocket，单播/广播用普通 socket。 */
+    private DatagramSocket sendSocketForFace(NetPick.Face face, boolean multicast) {
+        if (netBind == null || face == null) {
+            return null;
+        }
+        String netKey = face.tag == null ? "0" : Integer.toHexString(face.tag.hashCode());
+        String key = (multicast ? "mc:" : "uc:") + face.iface + "|" + face.ip + "/"
+                + face.prefix + "|" + netKey;
+        synchronized (sendSocketLock) {
+            DatagramSocket s = sendSockets.get(key);
+            if (s != null && !s.isClosed()) {
+                return s;
+            }
+            sendSockets.remove(key);
+            try {
+                s = multicast ? netBind.openMulticastForFace(face) : netBind.openForFace(face);
+            } catch (Throwable t) {
+                sendSocketError = "打开 " + key + " 发送 socket 失败：" + t;
+                return null;
+            }
+            if (s != null) {
+                sendSockets.put(key, s);
+            }
+            return s;
+        }
+    }
+
+    private void closeSendSockets() {
+        synchronized (sendSocketLock) {
+            for (DatagramSocket s : sendSockets.values()) {
+                closeQuietly(s);
+            }
+            sendSockets.clear();
         }
     }
 
@@ -1079,24 +1288,25 @@ public final class Discovery {
         List<String[]> out = new ArrayList<>(8);
         synchronized (lock) {
             for (Peer p : peers.values()) {
-                String h = p.host;
-                if (h == null || h.isEmpty()) {
-                    continue;
-                }
-                boolean seen = false;
-                for (String[] t : out) {
-                    if (h.equals(t[0])) {
-                        seen = true;
-                        break;
+                String port = String.valueOf(p.discPort > 0
+                        ? p.discPort : Proto.DEFAULT_DISCOVERY_PORT);
+                // ★ 2026-12-26：同一台设备的 USB / 有线 / Wi-Fi 每条已知地址都单播一份信标，
+                // 不能只发 peer.host 那一条（另一条链路可能反过来收不到我们）。
+                for (String h : p.knownHosts()) {
+                    boolean seen = false;
+                    for (String[] t : out) {
+                        if (h.equals(t[0])) {
+                            seen = true;
+                            break;
+                        }
                     }
-                }
-                if (seen) {
-                    continue;
-                }
-                out.add(new String[]{h, String.valueOf(p.discPort > 0
-                        ? p.discPort : Proto.DEFAULT_DISCOVERY_PORT)});
-                if (out.size() >= 16) {
-                    break;
+                    if (seen) {
+                        continue;
+                    }
+                    out.add(new String[]{h, port});
+                    if (out.size() >= 16) {
+                        return out;
+                    }
                 }
             }
         }
@@ -1474,6 +1684,8 @@ public final class Discovery {
                 peer = new Peer(id);
                 peers.put(id, peer);
             }
+            // ★ 2026-12-26：不管最终选哪条当主地址，都先记住这条链路（USB/有线/Wi-Fi）。
+            peer.rememberHost(host);
             // 一台设备可能同时从 Wi-Fi 和 VPN 隧道发信标：优先留局域网地址，
             // 否则音频会被塞进慢且抖的隧道里（电脑端 address_rank 是同一个道理）。
             if (fresh || hostBetter(host, peer.host)) {
@@ -1589,6 +1801,12 @@ public final class Discovery {
             if (discPort > 0) {
                 peer.discPort = discPort;
             }
+            try {
+                String ident = (peer.deviceId != null && !peer.deviceId.isEmpty())
+                        ? peer.deviceId : peer.nodeId;
+                peer.originId = Proto.originIdOf(ident);
+            } catch (Throwable ignored) {
+            }
             peer.lastSeen = System.currentTimeMillis();
             peer.seenTick = SystemClock.elapsedRealtime();
             if (fresh) {
@@ -1674,13 +1892,23 @@ public final class Discovery {
             return false;
         }
         MulticastSocket s = sock;
-        if (s == null) {
+        DatagramSocket sendSock = null;
+        if (netBind != null) {
+            // ★ 2026-12-26：控制消息按目标 IP 所属网络发送（USB 网络共享不是默认网络，
+            // 旧代码复用未绑定的 sock 会从 Wi-Fi/蜂窝出去，对端永远收不到请求/统计/邀请）。
+            NetPick.Face face = netBind.faceForHost(host, linkPreference);
+            if (face != null) {
+                sendSock = sendSocketForFace(face, false);
+            }
+        }
+        DatagramSocket target = sendSock != null ? sendSock : s;
+        if (target == null) {
             ctrlLastError = "发现层 socket 还没起来，控制消息发不出去";
             return false;
         }
         byte[] data = ("{\"wl\":1,\"ctl\":" + bodyJson + "}").getBytes(StandardCharsets.UTF_8);
         try {
-            s.send(new DatagramPacket(data, data.length, InetAddress.getByName(host),
+            target.send(new DatagramPacket(data, data.length, InetAddress.getByName(host),
                     port > 0 ? port : Proto.DEFAULT_DISCOVERY_PORT));
         } catch (IOException | RuntimeException e) {
             ctrlLastError = host + ":" + port + " 发不出去：" + e;
@@ -1947,9 +2175,19 @@ public final class Discovery {
             sock = null;
         }
         closeQuietly(s);
+        closeSendSockets();
     }
 
     private static void closeQuietly(MulticastSocket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void closeQuietly(DatagramSocket s) {
         if (s != null) {
             try {
                 s.close();

@@ -108,7 +108,9 @@ def nuitka_args(onedir: bool) -> list[str]:
         "--include-package-data=pyogg",        # opus.dll 随包走
         "--include-package-data=opuslib_next",
         "--include-package-data=qrcode",
-        "--include-data-dir=audiomixing/ui=audiomixing/ui",
+        # ★ 2.59.12：不能再把整个 audiomixing/ui 目录塞进来 —— 历史版本把几十个旧手机
+        #   APK 都堆在这里（205MB），每次启动都要解压，exe 也被撑到 41MB。
+        #   网页文件由 ui_data_args() 只挑非 APK 的文件带入；当前版 APK 由 apk_args() 单独带。
         "--output-dir=dist_nuitka",
         "--output-filename=" + NAME,
         # 完整的版本信息 + 图标。不只是好看：
@@ -126,6 +128,375 @@ def nuitka_args(onedir: bool) -> list[str]:
         "--copyright=Apache License 2.0",
         ENTRY,
     ]
+
+
+def installer_output_name(version: str) -> str:
+    return "AudioMixing-v%s-setup.exe" % version
+
+
+def installer_final_path(version: str) -> pathlib.Path:
+    return ROOT / "release" / ("AudioMixing-v%s-安装版.exe" % version)
+
+
+def _nsis_escape(value: str) -> str:
+    """普通双引号 NSIS 字符串转义（$ 需要写成 $$）。"""
+    return str(value).replace("$", "$$").replace('"', '$\\"')
+
+
+def _stop_process_ps1_nsis() -> str:
+    """只结束目标安装目录里的 AudioMixing.exe（不误杀其他目录的副本/用户进程）。
+
+    返回写在 NSIS 反引号字符串里的片段：`$` 必须写成 `$$`，运行时会原样写进 .ps1。
+    实测 Windows PowerShell 5 下 `Get-Process .Path` 对部分进程拿不到路径，
+    用 `Get-CimInstance Win32_Process.ExecutablePath` 更可靠。
+    """
+    return (
+        "$$p=[Environment]::GetEnvironmentVariable('AM_UNINSTALL_EXE');"
+        "if($$p){$$f=[IO.Path]::GetFullPath($$p);"
+        "Get-CimInstance Win32_Process -Filter \"Name='AudioMixing.exe'\" |"
+        "Where-Object { $$_.ExecutablePath -and ([IO.Path]::GetFullPath($$_.ExecutablePath) -ieq $$f) } |"
+        "ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+
+
+def installer_script(version: str, payload_dir: pathlib.Path,
+                     out_file: pathlib.Path, icon: pathlib.Path | None = None) -> str:
+    """★ 2.59.14：自建中文 NSIS 安装/卸载脚本。
+
+    修掉 Nuitka 内置模板的三个问题：
+      · 界面是英文（用户看不懂）→ `MUI_LANGUAGE "SimpChinese"` + 中文欢迎/完成/卸载文案；
+      · 禁止用户改安装目录 → 保留标准目录页，默认 `%LOCALAPPDATA%\\Programs\\AudioMixing`，
+        用户可自定义（`InstallDirRegKey` 记住上次位置）；
+      · 卸载不提供删除个人配置选项、也不清自启动 → 卸载器中文询问是否删除
+        `%APPDATA%\\AudioMixing`（/DELETEUSERDATA 删除、/KEEPUSERDATA 或静默默认保留），
+        并清理开机自启动 Run 键/启动文件夹快捷方式，尽力清理防火墙规则。
+    安装/卸载前只结束 `$INSTDIR\\AudioMixing.exe` 这个路径的进程，避免文件占用删一半。
+
+    ★ 2.59.17：安装完成后把安装器自身复制到 `$INSTDIR\\版本管理\\AudioMixing-v<版本>-安装版.exe`，
+    并清掉该目录里旧版本安装包，只保留当前最高版本这一份，供局域网更新使用。
+
+    ★ 2.59.19：首次安装与更新安装区分：检测目标目录/注册表旧安装后，欢迎页与完成页
+    使用两套不同标题和文案；安装段写入一次性 `install_state.ini`（mode=first/update +
+    previous_version），供程序启动时提示对应的「首次安装」/「更新安装」信息。
+    """
+    version4 = ".".join((version.split(".") + ["0", "0", "0", "0"])[:4])
+    if not all(part.isdigit() for part in version4.split(".")):
+        version4 = _padded_version()
+    icon_define = ""
+    if icon and pathlib.Path(icon).is_file():
+        icon_define = '!define MUI_ICON "%s"' % _nsis_escape(str(icon))
+    payload = _nsis_escape(str(payload_dir / "*"))
+    out_path = _nsis_escape(str(out_file))
+    stop_ps1 = _stop_process_ps1_nsis()
+    template = r'''Unicode true
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "nsDialogs.nsh"
+!include "LogicLib.nsh"
+
+Name "乐桥AUDIO MIXING"
+OutFile "@OUT_FILE@"
+RequestExecutionLevel user
+InstallDir "$LOCALAPPDATA\Programs\AudioMixing"
+InstallDirRegKey HKCU "Software\Audio Mixing Project\Audio Mixing" "InstallDir"
+BrandingText "乐桥AUDIO MIXING"
+
+Var Dialog
+Var IsUpdate
+Var OldVer
+Var OldVerText
+
+VIProductVersion "@VERSION4@"
+VIAddVersionKey "ProductName" "Audio Mixing"
+VIAddVersionKey "CompanyName" "Audio Mixing Project"
+VIAddVersionKey "FileDescription" "Audio Mixing - LAN audio casting"
+VIAddVersionKey "FileVersion" "@VERSION@"
+VIAddVersionKey "ProductVersion" "@VERSION@"
+VIAddVersionKey "LegalCopyright" "Apache License 2.0"
+
+!define MUI_ABORTWARNING
+@ICON_DEFINE@
+!define MUI_WELCOMEPAGE_TITLE "安装 乐桥AUDIO MIXING"
+!define MUI_WELCOMEPAGE_TEXT "这个向导会把 乐桥AUDIO MIXING 安装到你的电脑。$\r$\n$\r$\n默认安装到当前用户目录，不需要管理员权限；点“下一步”可以自己修改安装位置。$\r$\n$\r$\n点击“下一步”继续。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "选择安装位置：默认装到当前用户目录（无需管理员权限）；也可以点“浏览”改到你自己的文件夹。"
+!define MUI_FINISHPAGE_TITLE "安装完成"
+!define MUI_FINISHPAGE_TEXT "乐桥AUDIO MIXING 已经安装完成。$\r$\n$\r$\n桌面和开始菜单都有快捷方式；以后可以在 Windows“设置 → 应用”或软件“设置”页里卸载。$\r$\n$\r$\n个人配置独立保存在 C 盘用户目录，升级或卸载重装默认不会丢失。"
+
+Function DetectInstallMode
+  StrCpy $IsUpdate "0"
+  StrCpy $OldVer ""
+  StrCpy $OldVerText "旧版本（版本号未知）"
+  ; 目标目录已有旧程序/卸载器 → 更新
+  IfFileExists "$INSTDIR\AudioMixing.exe" am_mode_update
+  IfFileExists "$INSTDIR\uninstall.exe" am_mode_update
+  ; 本机注册表已有旧安装记录（即使这次选了新目录）也统一按更新安装，保证欢迎页/完成页/marker 一致
+  ReadRegStr $R0 HKCU "Software\Audio Mixing Project\Audio Mixing" "InstallDir"
+  ReadRegStr $OldVer HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "DisplayVersion"
+  StrCmp $R0 "" am_check_oldver
+  Goto am_mode_update
+am_check_oldver:
+  StrCmp $OldVer "" am_mode_done 0
+am_mode_update:
+  StrCpy $IsUpdate "1"
+  StrCmp $OldVer "" am_mode_done
+  StrCpy $OldVerText "v$OldVer"
+am_mode_done:
+FunctionEnd
+
+Function .onInit
+  Call DetectInstallMode
+FunctionEnd
+
+Function WelcomeCreate
+  IfSilent am_welcome_done
+  Call DetectInstallMode
+  nsDialogs::Create 1018
+  Pop $Dialog
+  ${If} $Dialog == error
+    Abort
+  ${EndIf}
+  ${If} $IsUpdate == "1"
+    ${NSD_CreateLabel} 0 0 100% 24u "更新 乐桥AUDIO MIXING"
+    Pop $0
+    ${NSD_CreateLabel} 0 34u 100% 150u "检测到已安装旧版本 $OldVerText，本次是更新安装到 v@VERSION@。$\r$\n$\r$\n将停止旧版程序并覆盖安装目录，桌面/开始菜单快捷方式和卸载信息同步更新；$\r$\n个人配置（%APPDATA%\AudioMixing）不会改动。$\r$\n$\r$\n点击“下一步”继续。"
+    Pop $0
+  ${Else}
+    ${NSD_CreateLabel} 0 0 100% 24u "安装 乐桥AUDIO MIXING"
+    Pop $0
+    ${NSD_CreateLabel} 0 34u 100% 150u "这个向导会把 乐桥AUDIO MIXING v@VERSION@ 首次安装到你的电脑。$\r$\n$\r$\n默认安装到当前用户目录，不需要管理员权限；点“下一步”可以自己修改安装位置。$\r$\n个人配置独立保存在 %APPDATA%\AudioMixing，以后升级或卸载重装默认不会丢失。$\r$\n$\r$\n点击“下一步”继续。"
+    Pop $0
+  ${EndIf}
+  nsDialogs::Show
+am_welcome_done:
+FunctionEnd
+
+Function WelcomeLeave
+FunctionEnd
+
+Function FinishCreate
+  IfSilent am_finish_done
+  Call DetectInstallMode
+  nsDialogs::Create 1018
+  Pop $Dialog
+  ${If} $Dialog == error
+    Abort
+  ${EndIf}
+  ${If} $IsUpdate == "1"
+    ${NSD_CreateLabel} 0 0 100% 24u "更新完成"
+    Pop $0
+    ${NSD_CreateLabel} 0 34u 100% 150u "乐桥AUDIO MIXING 已从 $OldVerText 更新到 v@VERSION@。$\r$\n$\r$\n桌面和开始菜单快捷方式、卸载信息已更新；个人配置未改动。$\r$\n$\r$\n点击“完成”关闭向导。"
+    Pop $0
+  ${Else}
+    ${NSD_CreateLabel} 0 0 100% 24u "安装完成"
+    Pop $0
+    ${NSD_CreateLabel} 0 34u 100% 150u "乐桥AUDIO MIXING v@VERSION@ 首次安装完成。$\r$\n$\r$\n桌面和开始菜单都有快捷方式；以后可以在 Windows“设置 → 应用”或软件“设置”页里卸载。$\r$\n$\r$\n点击“完成”关闭向导。"
+    Pop $0
+  ${EndIf}
+  nsDialogs::Show
+am_finish_done:
+FunctionEnd
+
+Function FinishLeave
+FunctionEnd
+
+Page custom WelcomeCreate WelcomeLeave
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+Page custom FinishCreate FinishLeave
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_UNPAGE_FINISH
+
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+Section "安装 乐桥AUDIO MIXING" SecInstall
+  SectionIn RO
+  SetShellVarContext current
+  ; ★ 2.59.19：目录页最终确定 $INSTDIR 后再确认一次首次安装/更新安装，保证 marker 准确。
+  Call DetectInstallMode
+  InitPluginsDir
+  ; 安装前只结束旧安装目录里的 AudioMixing.exe，防止旧进程占用文件导致覆盖失败
+  System::Call 'kernel32::SetEnvironmentVariable(t "AM_UNINSTALL_EXE", t "$INSTDIR\AudioMixing.exe")'
+  FileOpen $0 "$PLUGINSDIR\audiomixing-stop.ps1" w
+  FileWrite $0 `@STOP_PS1@`
+  FileClose $0
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\audiomixing-stop.ps1"'
+  Pop $1
+  Sleep 400
+
+  SetOutPath "$INSTDIR"
+  File /r "@PAYLOAD_DIR@"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  ; ★ 2.59.17：安装目录内「版本管理」只保留当前版本的完整安装包（安装器自身副本）。
+  ;   先清掉旧版本安装包，再把本次安装器复制成规范文件名；如果本次就是从
+  ;   「版本管理」里双击运行的同一份安装包，跳过复制，避免源和目标相同导致失败。
+  CreateDirectory "$INSTDIR\版本管理"
+  Delete "$INSTDIR\版本管理\AudioMixing-v*-安装版.exe"
+  Delete "$INSTDIR\版本管理\*.part"
+  StrCpy $2 "$INSTDIR\版本管理\AudioMixing-v@VERSION@-安装版.exe"
+  StrCmp "$EXEPATH" "$2" am_keep_self_installer
+  ${GetFileName} "$EXEPATH" $3
+  CopyFiles /SILENT "$EXEPATH" "$INSTDIR\版本管理"
+  StrCmp "$3" "AudioMixing-v@VERSION@-安装版.exe" am_keep_self_installer
+  Rename "$INSTDIR\版本管理\$3" "$2"
+am_keep_self_installer:
+
+  ; ★ 2.59.19：写一次性安装方式标记（first/update），程序启动读取后走不同提示流程。
+  Delete "$INSTDIR\install_state.ini"
+  ${If} $IsUpdate == "1"
+    WriteINIStr "$INSTDIR\install_state.ini" "install" "mode" "update"
+    WriteINIStr "$INSTDIR\install_state.ini" "install" "previous_version" "$OldVer"
+  ${Else}
+    WriteINIStr "$INSTDIR\install_state.ini" "install" "mode" "first"
+    WriteINIStr "$INSTDIR\install_state.ini" "install" "previous_version" ""
+  ${EndIf}
+  WriteINIStr "$INSTDIR\install_state.ini" "install" "version" "@VERSION@"
+
+  WriteRegStr HKCU "Software\Audio Mixing Project\Audio Mixing" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "DisplayName" "乐桥AUDIO MIXING"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "DisplayVersion" "@VERSION@"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "Publisher" "Audio Mixing Project"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "DisplayIcon" "$\"$INSTDIR\AudioMixing.exe$\""
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "QuietUninstallString" "$\"$INSTDIR\uninstall.exe$\" /S"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing" "NoRepair" 1
+
+  CreateShortcut "$DESKTOP\Audio Mixing.lnk" "$INSTDIR\AudioMixing.exe" "" "$INSTDIR\AudioMixing.exe" 0 SW_SHOWNORMAL "" "乐桥AUDIO MIXING"
+  CreateDirectory "$SMPROGRAMS"
+  CreateShortcut "$SMPROGRAMS\Audio Mixing.lnk" "$INSTDIR\AudioMixing.exe" "" "$INSTDIR\AudioMixing.exe" 0 SW_SHOWNORMAL "" "乐桥AUDIO MIXING"
+SectionEnd
+
+Section "Uninstall"
+  SetShellVarContext current
+  InitPluginsDir
+  ; 只结束安装目录里的 AudioMixing.exe（不误杀其他目录的副本/用户进程）
+  System::Call 'kernel32::SetEnvironmentVariable(t "AM_UNINSTALL_EXE", t "$INSTDIR\AudioMixing.exe")'
+  FileOpen $0 "$PLUGINSDIR\audiomixing-stop.ps1" w
+  FileWrite $0 `@STOP_PS1@`
+  FileClose $0
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\audiomixing-stop.ps1"'
+  Pop $1
+  Sleep 500
+
+  ; 是否删除个人配置：/DELETEUSERDATA 删除；/KEEPUSERDATA 保留；无参数时中文询问（静默默认保留）
+  ${GetParameters} $R0
+  StrCpy $R1 "ask"
+  ClearErrors
+  ${GetOptions} $R0 "/DELETEUSERDATA" $R2
+  IfErrors 0 un_delete_flag
+  ClearErrors
+  ${GetOptions} $R0 "/KEEPUSERDATA" $R2
+  IfErrors 0 un_keep_flag
+  Goto un_decide
+un_delete_flag:
+  StrCpy $R1 "delete"
+  Goto un_decide
+un_keep_flag:
+  StrCpy $R1 "keep"
+un_decide:
+  StrCmp $R1 "delete" un_do_delete
+  StrCmp $R1 "keep" un_do_keep
+  IfSilent un_do_keep
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "卸载 乐桥AUDIO MIXING 时，是否同时删除你的个人配置？$\r$\n$\r$\n个人配置独立保存在：$\r$\n$APPDATA\AudioMixing$\r$\n（节点名称、路由、端口、备份等，体积很小）$\r$\n$\r$\n选择“是”：删除个人配置，重装后回到默认状态。$\r$\n选择“否”：保留个人配置，以后重装或升级不会丢失。" IDNO un_do_keep
+  StrCpy $R1 "delete"
+  Goto un_do_delete
+un_do_keep:
+  Goto un_after_config
+un_do_delete:
+  RMDir /r "$APPDATA\AudioMixing"
+  RMDir /r "$LOCALAPPDATA\Audio Mixing"
+  Goto un_after_config
+un_after_config:
+  ; 清理开机自启动（Run 键 / 启动文件夹快捷方式）
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AudioMixing"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AudioMixingNode"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AudioMixingLauncher"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "AudioMixing"
+  Delete "$SMSTARTUP\AudioMixing.lnk"
+  Delete "$SMSTARTUP\Audio Mixing.lnk"
+  Delete "$SMSTARTUP\AudioMixingNode.lnk"
+
+  ; 尽力清理本程序防火墙规则（无管理员权限时系统会拒绝，忽略）
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Audio Mixing TCP"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Audio Mixing TCP-out"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Audio Mixing UDP"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Audio Mixing UDP-out"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="audiomixing.exe"'
+
+  Delete "$DESKTOP\Audio Mixing.lnk"
+  Delete "$SMPROGRAMS\Audio Mixing.lnk"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir /r "$INSTDIR"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Audio Mixing"
+  DeleteRegKey HKCU "Software\Audio Mixing Project\Audio Mixing"
+SectionEnd
+'''
+    return (template.replace("@OUT_FILE@", out_path)
+            .replace("@VERSION4@", version4)
+            .replace("@VERSION@", _nsis_escape(version))
+            .replace("@ICON_DEFINE@", icon_define)
+            .replace("@STOP_PS1@", stop_ps1)
+            .replace("@PAYLOAD_DIR@", payload))
+
+
+def create_windows_installer(exe_path: pathlib.Path, version: str) -> pathlib.Path:
+    """用自建中文 NSIS 脚本生成当前用户安装包（默认允许自定义安装位置）。"""
+    payload_dir = exe_path.parent
+    setup_out = OUT / installer_output_name(version)
+    if setup_out.exists():
+        setup_out.unlink()
+    icon = ROOT / "tools" / "audiomixing.ico"
+    script = installer_script(version, payload_dir, setup_out, icon=icon)
+    build_dir = OUT / "audiomixing_launcher.installer-build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    script_path = build_dir / "installer.nsi"
+    # NSIS Unicode 脚本必须带 UTF-8 BOM（否则中文报 Bad text encoding）
+    script_path.write_text(script, encoding="utf-8-sig")
+
+    nsis_cache = pathlib.Path(tempfile.mkdtemp(prefix="nuitka-nsis-cache-"))
+    old_cache_env = os.environ.get("NUITKA_CACHE_DIR")
+    os.environ["NUITKA_CACHE_DIR"] = str(nsis_cache)
+    try:
+        from nuitka.utils.Download import getCachedDownload
+        makensis = getCachedDownload(
+            name="nsis",
+            url="https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip",
+            is_arch_specific=None,
+            specificity="3.11",
+            binary=r"nsis-3.11\makensis.exe",
+            unzip=True,
+            flatten=False,
+            message="Nuitka 需要 NSIS 生成 Windows 安装包，会下载并缓存供以后使用。",
+            reject="需要 NSIS 才能生成 Windows 安装包。",
+            assume_yes_for_downloads=True,
+            download_ok=True,
+        )
+        if not makensis or not os.path.isfile(makensis):
+            raise RuntimeError("无法获取 NSIS（makensis.exe）")
+        proc = subprocess.run(
+            [str(makensis), "/V2", str(script_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if proc.returncode != 0 or not setup_out.is_file():
+            detail = (proc.stderr or proc.stdout or "").strip()[-1200:]
+            raise RuntimeError("NSIS 生成安装包失败（rc=%s）：%s" % (proc.returncode, detail))
+        final_setup = installer_final_path(version)
+        final_setup.parent.mkdir(parents=True, exist_ok=True)
+        if final_setup.exists():
+            final_setup.unlink()
+        shutil.move(str(setup_out), str(final_setup))
+        return final_setup
+    finally:
+        if old_cache_env is None:
+            os.environ.pop("NUITKA_CACHE_DIR", None)
+        else:
+            os.environ["NUITKA_CACHE_DIR"] = old_cache_env
+        shutil.rmtree(nsis_cache, ignore_errors=True)
+        shutil.rmtree(build_dir, ignore_errors=True)
 
 
 def buildmeta_args() -> list[str]:
@@ -211,6 +582,68 @@ def opus_dll_args() -> list[str]:
     except Exception as exc:
         print("[build] 警告：定位 pyogg 失败（%s），继续打包" % exc)
     return []
+
+
+def ui_data_args() -> list[str]:
+    """把面板网页文件打进包，但**排除 audiomixing/ui 里堆积的历史 APK**。
+
+    历史原因：每次发版都把新的 `AudioMixing-手机版-v*.apk` 复制进 audiomixing/ui，
+    到 2.59.11 已经堆了 57 个（约 205MB）。旧打包参数 `--include-data-dir=audiomixing/ui`
+    会把它们全带进单文件 exe 的 payload：
+      · payload 从约 100MB 膨胀到约 308MB → 每次双击启动解压慢 1 秒多；
+      · exe 从约 23MB 涨到 41MB（Nuitka 整体压缩把近似 APK 去重了，但仍占体积）。
+    现在只带网页/脚本文件；当前版本手机 APK 由 `apk_args()` 单独带入，一份就够。
+    """
+    ui = ROOT / "audiomixing" / "ui"
+    out: list[str] = []
+    if not ui.is_dir():
+        return out
+    for path in sorted(ui.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() == ".apk":
+            continue
+        rel = path.relative_to(ui).as_posix()
+        out.append("--include-data-files=%s=audiomixing/ui/%s" % (path, rel))
+    return out
+
+
+def webview_args() -> list[str]:
+    """WebView2 原生窗口（pywebview + pythonnet + clr_loader）的打包参数。
+
+    ★ 2.59.13：启动器改用 WebView2 原生窗口后，pywebview 的平台后端是运行时
+      动态 import 的（`webview.platforms.winforms` / `edgechromium`），Nuitka
+      静态扫描看不到；pythonnet 与 clr_loader 还要在包目录里找到 .NET 运行时
+      和 WebView2 互操作 DLL，所以必须显式带上模块与数据目录。缺一项，冻结后
+      就会在 `NativePanel.create()/run()` 抛异常并悄悄退回 Edge 窗口。
+    """
+    try:
+        import clr_loader
+        import pythonnet
+        import webview
+    except Exception as exc:
+        print("[build] 警告：定位 pywebview/pythonnet 失败（%s），本次不带原生窗口依赖" % exc)
+        return []
+    webview_root = pathlib.Path(webview.__file__).resolve().parent
+    pythonnet_root = pathlib.Path(pythonnet.__file__).resolve().parent
+    clr_root = pathlib.Path(clr_loader.__file__).resolve().parent
+    args = [
+        "--include-module=clr",
+        "--include-module=webview.platforms.winforms",
+        "--include-module=webview.platforms.edgechromium",
+    ]
+    data_dirs = (
+        (webview_root / "lib", "webview/lib"),
+        (webview_root / "js", "webview/js"),
+        (pythonnet_root / "runtime", "pythonnet/runtime"),
+        (clr_root / "ffi" / "dlls", "clr_loader/ffi/dlls"),
+    )
+    for src, dst in data_dirs:
+        if src.is_dir():
+            args.append("--include-data-dir=%s=%s" % (src, dst))
+        else:
+            print("[build] 警告：缺少原生窗口数据目录 %s" % src)
+    return args
 
 
 def apk_args() -> list[str]:
@@ -344,6 +777,10 @@ def main() -> int:
     ap.add_argument("--onedir", action="store_true",
                     help="打包成免解包文件夹（--standalone），并 zip 到 release/")
     ap.add_argument("--no-zip", action="store_true", help="onedir 时不生成 zip")
+    ap.add_argument("--zip", action="store_true",
+                    help="onedir 时额外生成免解包 zip（仅安装版模式下默认不输出）")
+    ap.add_argument("--installer", action="store_true",
+                    help="onedir 时生成中文当前用户安装包（NSIS，需联网下载一次 NSIS）")
     args = ap.parse_args()
 
     # 1. 官方 Python 检查：商店版没有链接库，直接给出可读的错误
@@ -356,9 +793,9 @@ def main() -> int:
         return 2
 
     # 2. 编译
-    extra = opus_dll_args() + icon_args() + apk_args()
+    extra = opus_dll_args() + icon_args() + apk_args() + ui_data_args() + webview_args()
     if extra:
-        print("[build] 已附带 opus.dll、图标，以及手机端安装包（有的话）")
+        print("[build] 已附带 opus.dll、图标、界面文件、原生窗口依赖，以及当前版本手机端安装包（历史 APK 不进包）")
     extra = extra + buildmeta_args()
     print("[build] Nuitka 编译中（首次会下载 MinGW，约 100 MB，10-30 分钟）…")
     # ★ 2026-10-19 用户：「本次测试中发现各个链路的音频质量出现了下降，存在短小杂音」——
@@ -394,9 +831,20 @@ def main() -> int:
     if not check_portable_isa(made):
         print("[build] 产物包含目标 CPU 不支持的 AVX-512 指令，拒绝交付")
         return 1
-    if args.onedir and not args.no_zip:
+    if args.onedir and args.installer:
+        try:
+            final_setup = create_windows_installer(made, _version_text())
+        except Exception as exc:
+            print("[build] 生成安装包失败: %s" % exc)
+            return 1
+        print("[build] 安装包: %s  %.1f MB"
+              % (final_setup, final_setup.stat().st_size / 1024 / 1024))
+    want_zip = bool(args.onedir and not args.no_zip and (args.zip or not args.installer))
+    if want_zip:
         _zip_onedir(made)
         print("[build] 分发方式：把 zip 整个发给对方，解压后运行 AudioMixing.exe")
+    elif args.onedir and args.installer:
+        print("[build] 分发方式：交付安装版（当前用户安装、可自定义目录、中文卸载）；未额外输出 zip/单文件")
     else:
         print("[build] 提示: 这个文件可以单独复制给别人（第一次运行需在 SmartScreen 点「仍要运行」）")
     print("[build] 提示: 不要放在反复编译的目录里运行 —— 那个目录可能已被安全软件按路径拦截")

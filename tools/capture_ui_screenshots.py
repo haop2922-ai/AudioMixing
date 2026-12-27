@@ -117,10 +117,22 @@ class CDP:
 def _launch_browser(exe: str, port: int, profile: pathlib.Path) -> subprocess.Popen:
     args = [exe, "--headless=new", "--disable-gpu", "--no-first-run",
             "--no-default-browser-check", "--remote-allow-origins=*",
+            "--disable-component-update", "--disable-background-networking",
+            "--disable-default-apps", "--disable-sync",
             "--remote-debugging-port=%d" % port,
             "--user-data-dir=%s" % profile, "--window-size=1600,1200",
             "about:blank"]
-    return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # ★ 2.59.20：把浏览器子进程的 TEMP/TMP 也指到 profile 里面，Chrome 组件更新/
+    #   CRX_INSTALL 产生的 scoped_dir* / UUID .tmp 会随 profile 一起清掉，不再堆在系统 TEMP。
+    tmpdir = profile / "chrome-tmp"
+    try:
+        tmpdir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    env = dict(os.environ)
+    env["TEMP"] = str(tmpdir)
+    env["TMP"] = str(tmpdir)
+    return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 
 
 def _wait_ws(port: int, timeout: float = 20.0) -> str:
@@ -176,6 +188,7 @@ def main() -> int:
     port = _free_port()
     profile = pathlib.Path(tempfile.mkdtemp(prefix="am-shot-"))
     proc = _launch_browser(exe, port, profile)
+    cdp = None
     try:
         ws_url = _wait_ws(port)
         cdp = CDP(ws_url)
@@ -240,10 +253,23 @@ def main() -> int:
         cdp.shot(out / "07-cast.png")
     finally:
         try:
-            proc.terminate()
+            if cdp is not None:
+                cdp.ws.close()
+        except Exception:
+            pass
+        # 先收掉整棵浏览器进程树（只 terminate 主进程会留下子进程占着 profile 删不干净）
+        try:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            else:
+                proc.terminate()
             proc.wait(timeout=5)
         except Exception:
-            proc.kill()
+            try:
+                proc.kill()
+            except Exception:
+                pass
         shutil.rmtree(profile, ignore_errors=True)
     print("\n全部截图已写入 %s" % out)
     return 0

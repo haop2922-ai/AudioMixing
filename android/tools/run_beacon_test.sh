@@ -121,6 +121,7 @@ import java.util.Map;
 public class Context {
     public static final int MODE_PRIVATE = 0;
     public static final String WIFI_SERVICE = "wifi";
+    public static final String CONNECTIVITY_SERVICE = "connectivity";
 
     private final Map<String, Map<String, String>> prefs = new HashMap<>();
 
@@ -140,6 +141,55 @@ public class Context {
     public Object getSystemService(String name) {
         return null;   // 本测试不碰 WifiManager
     }
+}
+EOF
+
+# ─── 桩：android.net.*（★ 2026-12-26 多网络出口选择 NetBind/NetPick 用）───
+cat > "$S/android/net/Network.java" <<'EOF'
+package android.net;
+/** 桩：测试环境没有真实 Network；getSystemService 返回 null 时 NetBind 不会走到这里。 */
+public class Network {
+    public void bindSocket(java.net.DatagramSocket s) throws java.io.IOException { }
+    public void bindSocket(java.net.Socket s) throws java.io.IOException { }
+}
+EOF
+
+cat > "$S/android/net/NetworkCapabilities.java" <<'EOF'
+package android.net;
+public class NetworkCapabilities {
+    public static final int TRANSPORT_CELLULAR = 0;
+    public static final int TRANSPORT_WIFI = 1;
+    public static final int TRANSPORT_VPN = 4;
+    public static final int TRANSPORT_ETHERNET = 3;
+    public boolean hasTransport(int t) { return false; }
+}
+EOF
+
+cat > "$S/android/net/LinkAddress.java" <<'EOF'
+package android.net;
+public class LinkAddress {
+    public java.net.InetAddress getAddress() { return null; }
+    public int getPrefixLength() { return 24; }
+}
+EOF
+
+cat > "$S/android/net/LinkProperties.java" <<'EOF'
+package android.net;
+import java.util.List;
+public class LinkProperties {
+    public String getInterfaceName() { return ""; }
+    public List<LinkAddress> getLinkAddresses() { return null; }
+}
+EOF
+
+cat > "$S/android/net/ConnectivityManager.java" <<'EOF'
+package android.net;
+/** 桩：返回空网络列表 —— NetBind 退回旧的单 socket 行为。 */
+public class ConnectivityManager {
+    public Network[] getAllNetworks() { return new Network[0]; }
+    public Network getActiveNetwork() { return null; }
+    public NetworkCapabilities getNetworkCapabilities(Network n) { return null; }
+    public LinkProperties getLinkProperties(Network n) { return null; }
 }
 EOF
 
@@ -272,6 +322,26 @@ public class JSONObject {
         return (v instanceof JSONArray) ? (JSONArray) v : null;
     }
 
+    /** ★ 2026-12-26：信标解析用到的其余方法补齐，让探针能继续原样编译 Discovery.java。 */
+    public JSONObject optJSONObject(String key) {
+        Object v = map.get(key);
+        return (v instanceof JSONObject) ? (JSONObject) v : null;
+    }
+
+    public boolean has(String key) {
+        return map.containsKey(key);
+    }
+
+    public long optLong(String key, long def) {
+        Object v = map.get(key);
+        return (v instanceof Number) ? ((Number) v).longValue() : def;
+    }
+
+    public double optDouble(String key, double def) {
+        Object v = map.get(key);
+        return (v instanceof Number) ? ((Number) v).doubleValue() : def;
+    }
+
     @Override public String toString() {
         StringBuilder sb = new StringBuilder("{");
         boolean first = true;
@@ -314,7 +384,7 @@ echo "被测代码：$APP/Discovery.java（原样编译，配 android.* / org.js
 echo "JDK     ：$JAVAC"
 echo
 
-cp "$APP/Discovery.java" "$APP/Proto.java" "$S/com/audiomixing/app/"
+cp "$APP/Discovery.java" "$APP/Proto.java" "$APP/NetPick.java" "$APP/NetBind.java" "$APP/SendFanout.java" "$S/com/audiomixing/app/"
 cp "$DIR/BeaconProbe.java" "$S/"
 
 if ! "$JAVAC" -encoding UTF-8 -d "$WORK/out" $(find "$S" -name '*.java'); then

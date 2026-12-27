@@ -1,20 +1,27 @@
-"""局域网自动更新（★ 2026-12-19 用户方案）：
+"""局域网自动更新（★ 2.59.17 用户方案）：
 
-高版本电脑把自己的安装包通过局域网提供给低版本电脑；低版本电脑检测到在线设备里
-有更高版本的 Windows 电脑后，自动把安装包拉下来并校验 SHA256。**不自动安装**：
-下载完成后在「版本号」区域给出提示，由用户手动点「确认安装并重启」，再交给一个
-独立 PowerShell 更新助手等待本进程退出 → 备份旧包 → 替换 exe → 重新拉起。
+安装目录内固定有 ``版本管理`` 文件夹，安装器会把当前版本的**完整安装包**放进去，
+只保留当前最高版本这一份。高版本电脑从自己的 ``版本管理`` 提供安装包；低版本电脑
+检测到更高版本的 Windows 电脑后，把安装包下载到自己的 ``版本管理`` 并校验 SHA256，
+替换掉旧安装包。**不自动安装**：版本号区域提示后，用户点击按钮只打开资源管理器并
+选中安装包，由用户自己双击运行安装器完成升级；个人配置目录不会被安装器改动。
 
 为什么是「低版本主动拉」而不是「高版本推送」：
   · 高版本的 17800 HTTP 本来就在给手机/浏览器提供页面，低版本主动 GET 不依赖
     对端有没有开写入令牌 / 防火墙是否放行入站；
   · 高版本只需要提供两个只读接口：/api/update/manifest 和 /api/update/package。
 
+协议过渡（★ 2.59.17）：
+  · 旧安装版（2.59.16 及更早）会把 /api/update/package 里的单 exe 当成可替换程序；
+    新的完整安装包不能给它们，否则会被误替换。因此新版本 manifest 必须带请求头
+    ``X-AudioMixing-Update-Protocol: 2`` 才返回 package_ready；不带头的旧客户端只会
+    看到 package_ready=false，不会下载或误替换。
+
 安全边界：
   · 只接受同一平台（Windows）且语义版本号严格更高的对端；
-  · 只从局域网地址拉取，下载到 .part 临时文件；大小 + SHA256 都吻合才落盘；
-  · 安装前再校验一次；安装必须由本机页面用户点击确认（路由层还限制本机客户端）；
-  · 安装前把旧 exe 备份到 updates/previous.exe，替换失败则重启旧版本。
+  · 只从局域网地址拉取，下载到 ``版本管理`` 内的 .part 临时文件；大小 + SHA256 都吻合才落盘；
+  · 落盘后才删除 ``版本管理`` 内其他旧版本安装包（绝不碰桌面/下载目录/版本备份）；
+  · 打开安装包前再校验一次；且只能由本机页面用户点击触发（路由层限制本机客户端）。
 """
 
 from __future__ import annotations
@@ -23,9 +30,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
-import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -40,8 +44,12 @@ UPDATE_STATE_IDLE = "idle"
 UPDATE_STATE_CHECKING = "checking"
 UPDATE_STATE_DOWNLOADING = "downloading"
 UPDATE_STATE_READY = "ready"
-UPDATE_STATE_INSTALLING = "installing"
+UPDATE_STATE_INSTALLING = "installing"   # 保留状态名，供旧诊断/前端兼容；新流程不再进入
 UPDATE_STATE_ERROR = "error"
+
+VERSION_DIR_NAME = "版本管理"
+UPDATE_PROTOCOL_HEADER = "X-AudioMixing-Update-Protocol"
+UPDATE_PROTOCOL_VERSION = 2
 
 CHECK_INTERVAL_S = 20.0
 FIRST_CHECK_DELAY_S = 2.5
@@ -50,6 +58,8 @@ DOWNLOAD_TIMEOUT_S = 30.0
 MIN_PACKAGE_BYTES = 1024
 _CHUNK = 64 * 1024
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_INSTALLER_NAME_RE = re.compile(r"^AudioMixing-v\d+(?:\.\d+)*-安装版\.exe$", re.IGNORECASE)
 
 
 def parse_version(text: Any) -> tuple[int, ...]:
@@ -97,9 +107,19 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def package_filename(version: str) -> str:
+def installer_filename(version: str) -> str:
+    """版本管理里的完整安装包规范名（例：AudioMixing-v2.59.17-安装版.exe）。"""
     ver = str(version or "").strip() or "unknown"
-    return "AudioMixing-v%s.exe" % ver
+    return "AudioMixing-v%s-安装版.exe" % ver
+
+
+def package_filename(version: str) -> str:
+    """兼容旧调用名：电脑端更新包现在一律是完整安装包。"""
+    return installer_filename(version)
+
+
+def is_installer_filename(name: str) -> bool:
+    return bool(_INSTALLER_NAME_RE.match(str(name or "")))
 
 
 def apk_filename(version: str) -> str:
@@ -140,107 +160,13 @@ def _is_lan_host(host: str) -> bool:
         return h.startswith(("127.", "10.", "192.168.", "172.", "169.254."))
 
 
-def _psq(value: Any) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def build_install_script(new_path: Path, target_path: Path, backup_path: Path,
-                         pid: int, relaunch_args: list[str] | None = None,
-                         cwd: str = "", dest_path: Path | None = None) -> str:
-    """生成独立 PowerShell 更新脚本：等旧进程退出 → 备份 → 替换 → 拉起新版本。
-
-    为什么用独立进程：Windows 不能覆盖正在运行的 exe，本进程必须退出让文件锁释放。
-    复制失败（权限不足 / 杀软拦截）时会把旧版本重新拉起来，绝不让用户无程序可用。
-
-    ★ 2.54.31：目标文件名改为新版本的规范名（dest_path，如 AudioMixing-v2.54.31.exe），
-      成功后自动删除旧安装包（target_path，如残留的 AudioMixing-v2.53.0.exe），并把开机
-      自启动的注册表 Run / 启动文件夹快捷方式改指向新文件。旧逻辑把新内容覆盖进旧文件名，
-      导致更新后留下旧版本名字的“新程序”，旧安装包也不会消失。
-    """
-    args = [str(x) for x in (relaunch_args or [])]
-    dest = Path(dest_path) if dest_path else Path(target_path)
-    workdir = cwd or str(dest.parent)
-    start_cmd = "Start-Process -FilePath %s -WorkingDirectory %s" % (
-        _psq(dest), _psq(workdir))
-    if args:
-        start_cmd += " -ArgumentList @(%s)" % ",".join(_psq(x) for x in args)
-    old_cmd = "Start-Process -FilePath %s -WorkingDirectory %s" % (
-        _psq(target_path), _psq(cwd or str(Path(target_path).parent)))
-    if args:
-        old_cmd += " -ArgumentList @(%s)" % ",".join(_psq(x) for x in args)
-    return (
-        "$ErrorActionPreference = 'Continue'; "
-        "$new = %s; $target = %s; $dest = %s; $backup = %s; $targetPid = %d; "
-        "try { Copy-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop } catch {}; "
-        "while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) "
-        "{ Start-Sleep -Milliseconds 250 }; "
-        "Start-Sleep -Milliseconds 800; "
-        "$ok = $false; "
-        "for ($i = 0; $i -lt 48; $i++) { "
-        "  try { Copy-Item -LiteralPath $new -Destination $dest -Force -ErrorAction Stop; $ok = $true; break } "
-        "  catch { Start-Sleep -Milliseconds 250 } "
-        "}; "
-        "$same = ($dest -ieq $target); "
-        "if ($ok) { "
-        "  if (-not $same) { "
-        "    for ($j = 0; $j -lt 24; $j++) { "
-        "      try { Remove-Item -LiteralPath $target -Force -ErrorAction Stop; break } "
-        "      catch { Start-Sleep -Milliseconds 250 } "
-        "    }; "
-        "    try { "
-        "      $oldEsc = [regex]::Escape($target); $rep = $dest.Replace('$', '$$'); "
-        "      $runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'; "
-        "      if (Test-Path -LiteralPath $runKey) { "
-        "        $item = Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue; "
-        "        if ($item) { "
-        "          $props = $item.PSObject.Properties | Where-Object { "
-        "            $_.Name -notlike 'PS*' -and ([string]$_.Value) -match $oldEsc }; "
-        "          foreach ($p in $props) { "
-        "            $nv = [regex]::Replace([string]$p.Value, $oldEsc, $rep, "
-        "              [System.Text.RegularExpressions.RegexOptions]::IgnoreCase); "
-        "            Set-ItemProperty -LiteralPath $runKey -Name $p.Name -Value $nv -ErrorAction SilentlyContinue "
-        "          } "
-        "        } "
-        "      }; "
-        "      $startup = [Environment]::GetFolderPath('Startup'); "
-        "      if ($startup -and (Test-Path -LiteralPath $startup)) { "
-        "        $wsh = New-Object -ComObject WScript.Shell; "
-        "        Get-ChildItem -LiteralPath $startup -Filter '*.lnk' -ErrorAction SilentlyContinue | "
-        "          ForEach-Object { try { "
-        "            $sc = $wsh.CreateShortcut($_.FullName); "
-        "            if ($sc.TargetPath -and ($sc.TargetPath -ieq $target)) { "
-        "              $sc.TargetPath = $dest; "
-        "              $sc.WorkingDirectory = (Split-Path -Parent $dest); "
-        "              $sc.Save() "
-        "            } "
-        "          } catch {} } "
-        "      } "
-        "    } catch {}; "
-        "  }; "
-        "  %s; Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue "
-        "} else { "
-        "  if (-not $same) { Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue }; "
-        "  %s "
-        "}; "
-    ) % (_psq(new_path), _psq(target_path), _psq(dest), _psq(backup_path),
-         int(pid), start_cmd, old_cmd)
-
-
-def spawn_helper(script: str) -> None:
-    """启动隐藏窗口的 PowerShell 更新助手。单独成函数，单测可 mock。"""
-    flags = 0x00000200   # CREATE_NEW_PROCESS_GROUP（与 _schedule_restart 同款，勿加 DETACHED_PROCESS）
-    subprocess.Popen(
-        ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script],
-        creationflags=flags, close_fds=True,
-    )
-
-
 class UpdateManager:
-    """一台电脑的「更新提供 + 自动拉取 + 等确认安装」状态机。
+    """一台电脑的「版本管理安装包提供 + 自动拉取 + 等用户手动运行」状态机。
 
-    · 高版本侧：``serving_package_path()`` / ``manifest()`` 供别的电脑拉包；
-    · 低版本侧：``check_once()`` 后台轮询发现更高版本 Windows 对端并下载校验；
-    · 安装：``install_pending()`` 只在用户确认后调用。
+    · 高版本侧：``serving_package_path()`` / ``manifest()`` 从 ``版本管理`` 供别的电脑拉包；
+    · 低版本侧：``check_once()`` 后台轮询发现更高版本 Windows 对端，下载到自己的
+      ``版本管理`` 并校验 SHA256，替换掉旧版本安装包；
+    · 打开：``verify_pending()`` 校验后由页面用户点击在资源管理器里定位安装包。
     """
 
     def __init__(self, node: Any, *, local_version: str | None = None,
@@ -303,6 +229,13 @@ class UpdateManager:
                     return Path(p)
             except Exception:
                 pass
+        # ★ 2.59.17：默认提供「版本管理」里当前版本的完整安装包（安装器安装时写入）。
+        try:
+            own = self.dir / installer_filename(self.local_version)
+            if own.is_file():
+                return own
+        except OSError:
+            pass
         return None
 
     def _serve_hash(self, path: Path) -> str:
@@ -323,38 +256,61 @@ class UpdateManager:
         self._hash_cache[key] = digest
         return digest
 
-    def manifest(self) -> dict[str, Any]:
-        """给低版本电脑读取的清单（只读；不含本机路径）。"""
+    def manifest(self, protocol: int = 0) -> dict[str, Any]:
+        """给低版本电脑读取的清单（只读；不含本机路径）。
+
+        ★ 2.59.17：旧客户端（2.59.16 及更早）不理解「完整安装包」协议，会把
+        /api/update/package 当可替换单 exe。未带新协议头时一律返回 package_ready=false，
+        只保留 phone 字段给手机更新链路使用。
+        """
+        base = {
+            "platform": "windows", "version": self.local_version,
+            "source_name": str(getattr(self.node, "name", "") or ""),
+            "source_node_id": str(getattr(self.node, "node_id", "") or ""),
+            "protocol": UPDATE_PROTOCOL_VERSION,
+            "min_client_protocol": UPDATE_PROTOCOL_VERSION,
+            "package_kind": "installer",
+        }
+        # 同一份清单始终附带「这台电脑能提供的手机 APK」，旧客户端/手机仍可读取。
+        phone_info = self.phone_apk_info()
+        try:
+            proto = int(protocol or 0)
+        except (TypeError, ValueError):
+            proto = 0
+        if proto < UPDATE_PROTOCOL_VERSION:
+            base.update({
+                "ok": False, "package_ready": False,
+                "error": "该设备需要手动安装新版完整安装包后才能继续自动更新",
+            })
+            base["phone"] = phone_info
+            return base
         path = self.serving_package_path()
-        base = {"platform": "windows", "version": self.local_version,
-                "source_name": str(getattr(self.node, "name", "") or ""),
-                "source_node_id": str(getattr(self.node, "node_id", "") or "")}
         if path is None:
-            base.update({"ok": False, "package_ready": False,
-                         "error": "当前不是打包后的 exe（或没有可提供的安装包），无法提供更新"})
-            # 即使这台电脑暂时不能给电脑提供 exe，它对手机仍可能能提供内嵌/缓存的 APK。
-            base["phone"] = self.phone_apk_info()
+            base.update({
+                "ok": False, "package_ready": False,
+                "error": "版本管理目录里没有当前版本的完整安装包，无法提供更新",
+            })
+            base["phone"] = phone_info
             return base
         try:
             size = path.stat().st_size
         except OSError as exc:
             base.update({"ok": False, "package_ready": False, "error": "读取安装包失败：%s" % exc})
-            base["phone"] = self.phone_apk_info()
+            base["phone"] = phone_info
             return base
         digest = self._serve_hash(path)
         if not digest:
             base.update({"ok": False, "package_ready": False, "error": "安装包校验值计算失败"})
-            base["phone"] = self.phone_apk_info()
+            base["phone"] = phone_info
             return base
         base.update({
             "ok": True, "package_ready": True,
-            "filename": package_filename(self.local_version),
+            "kind": "installer",
+            "filename": installer_filename(self.local_version),
             "size": int(size), "sha256": digest,
             "build_time": self._build_time(),
         })
-        # ★ 2026-12-19：同一份清单也附带「这台电脑能提供的手机 APK」。
-        #   低版本手机读到 phone.version 比自己新，就去 /api/update/apk 自动拉包。
-        base["phone"] = self.phone_apk_info()
+        base["phone"] = phone_info
         return base
 
     # ---------------------------------------------------------------- 手机 APK（PC ↔ 手机 / 手机 ↔ 手机）
@@ -550,6 +506,23 @@ class UpdateManager:
     def _pending_file(self) -> Path:
         return self.dir / "pending.json"
 
+    def _cleanup_old_installers(self, keep_filename: str = "") -> None:
+        """只清理 ``版本管理`` 目录内本软件的旧安装包，绝不递归、绝不碰别处。"""
+        try:
+            entries = list(self.dir.iterdir())
+        except OSError:
+            return
+        keep = str(keep_filename or "").lower()
+        for item in entries:
+            try:
+                if not item.is_file() or not is_installer_filename(item.name):
+                    continue
+                if keep and item.name.lower() == keep:
+                    continue
+                item.unlink()
+            except OSError:
+                pass
+
     def _load_pending(self) -> None:
         try:
             raw = json.loads(self._pending_file().read_text(encoding="utf-8"))
@@ -564,18 +537,22 @@ class UpdateManager:
         except (TypeError, ValueError):
             size = 0
         digest = str(raw.get("sha256") or "").strip().lower()
-        if not version or not filename or "/" in filename or "\\" in filename or ".." in filename:
+        if (not version or not _VERSION_RE.match(version) or not filename
+                or not is_installer_filename(filename)):
             self._drop_pending_file()
             return
         path = self.dir / filename
-        # 已经升到同版本或更高版本：旧的待安装包作废
+        # 已经升到同版本或更高版本：旧的待安装记录作废。
+        # ★ 2.59.17：如果这个文件正好是当前版本的安装包，必须保留（版本管理要留当前最高版本）。
         if not is_newer(version, self.local_version):
             self._drop_pending_file()
-            try:
-                if path.is_file():
-                    path.unlink()
-            except OSError:
-                pass
+            current_name = installer_filename(self.local_version)
+            if filename.lower() != current_name.lower():
+                try:
+                    if path.is_file():
+                        path.unlink()
+                except OSError:
+                    pass
             return
         try:
             if not path.is_file() or path.stat().st_size != size or not _SHA_RE.match(digest):
@@ -835,15 +812,26 @@ class UpdateManager:
         for cand in candidates:
             base = "http://%s:%d" % (_url_host(cand["host"]), cand["web_port"])
             try:
-                with urllib.request.urlopen(base + "/api/update/manifest", timeout=MANIFEST_TIMEOUT_S) as resp:
+                req_manifest = urllib.request.Request(
+                    base + "/api/update/manifest", method="GET",
+                    headers={UPDATE_PROTOCOL_HEADER: str(UPDATE_PROTOCOL_VERSION)})
+                with urllib.request.urlopen(req_manifest, timeout=MANIFEST_TIMEOUT_S) as resp:
                     raw = resp.read(65536)
                 info = json.loads(raw.decode("utf-8", errors="replace"))
             except Exception:
                 continue
             if not isinstance(info, dict) or not info.get("package_ready"):
                 continue
+            # 只接收新协议的完整安装包；旧版高版本服务端（无 protocol/kind）直接跳过，
+            # 避免新客户端把旧单 exe 当成安装包。
+            try:
+                remote_proto = int(info.get("protocol") or 0)
+            except (TypeError, ValueError):
+                remote_proto = 0
+            if remote_proto < UPDATE_PROTOCOL_VERSION or str(info.get("kind") or "") != "installer":
+                continue
             version = str(info.get("version") or "").strip()
-            if not is_newer(version, self.local_version):
+            if not _VERSION_RE.match(version) or not is_newer(version, self.local_version):
                 continue
             if str(info.get("platform") or "windows").lower() not in ("windows", "win32", ""):
                 continue
@@ -854,7 +842,7 @@ class UpdateManager:
                 size = 0
             if not _SHA_RE.match(digest) or size < MIN_PACKAGE_BYTES:
                 continue
-            filename = package_filename(version)
+            filename = installer_filename(version)
             target = self.dir / filename
             source_name = str(info.get("source_name") or cand.get("name") or cand["host"])
             source_host = cand["host"]
@@ -887,7 +875,9 @@ class UpdateManager:
                     self._source_host = source_host
                     self._source_version = str(cand["version"])
                     self._active_version = version
-                req = urllib.request.Request(base + "/api/update/package", method="GET")
+                req = urllib.request.Request(
+                    base + "/api/update/package", method="GET",
+                    headers={UPDATE_PROTOCOL_HEADER: str(UPDATE_PROTOCOL_VERSION)})
                 h = hashlib.sha256()
                 written = 0
                 with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as resp, open(part, "wb") as fh:
@@ -909,14 +899,9 @@ class UpdateManager:
                 got = h.hexdigest()
                 if got.lower() != digest:
                     raise ValueError("SHA256 校验失败（收到 %s…，应为 %s…）" % (got[:12], digest[:12]))
-                # 清理旧版本的待安装文件，再原子换名
-                old = self._pending
+                # 校验通过后原子落盘到「版本管理」，再清掉该目录内旧版本安装包（含 A 的旧包）。
                 os.replace(part, target)
-                if old and old.get("filename") and old.get("filename") != filename:
-                    try:
-                        (self.dir / str(old["filename"])).unlink()
-                    except OSError:
-                        pass
+                self._cleanup_old_installers(keep_filename=filename)
                 meta = {
                     "version": version, "filename": filename, "size": size, "sha256": digest,
                     "source_name": source_name, "source_version": str(cand["version"]),
@@ -930,7 +915,7 @@ class UpdateManager:
                     self._error = ""
                     self._active_version = version
                 try:
-                    self.node.note("已收到来自「%s」的更新包 v%s（等待用户在版本号处确认安装）"
+                    self.node.note("已收到来自「%s」的更新安装包 v%s（已保存到版本管理，等待用户手动运行）"
                                    % (source_name, version))
                 except Exception:
                     pass
@@ -956,61 +941,37 @@ class UpdateManager:
                 self._state = UPDATE_STATE_IDLE
         return self.status()
 
-    # ---------------------------------------------------------------- 安装（用户确认后）
-    def install_pending(self, *, target_exe: Path | str, pid: int | None = None,
-                        relaunch_args: list[str] | None = None,
-                        cwd: str = "") -> dict[str, Any]:
-        """校验下载包 → 启动独立更新助手。只负责启动助手，不退出本进程。"""
+    # ---------------------------------------------------------------- 用户手动运行安装包
+    def verify_pending(self) -> dict[str, Any]:
+        """校验「版本管理」里待运行的安装包，返回路径供本机页面在资源管理器里定位。
+
+        新流程不自动替换 exe、不启动更新助手、不退出进程；只做校验与定位。
+        """
         with self._lock:
             pending = dict(self._pending) if self._pending else None
         if not pending:
-            return {"ok": False, "error": "还没有收到更新包，请稍候或重新检测"}
-        if not is_newer(pending.get("version"), self.local_version):
+            return {"ok": False, "error": "还没有收到更新安装包，请稍候或重新检测"}
+        version = str(pending.get("version") or "").strip()
+        if not _VERSION_RE.match(version) or not is_newer(version, self.local_version):
             return {"ok": False, "error": "更新包版本不高于当前版本"}
-        target = Path(target_exe)
-        new_path = self.dir / str(pending.get("filename") or "")
+        filename = installer_filename(version)
+        path = self.dir / filename
         try:
-            if not new_path.is_file() or not target.is_file():
-                raise FileNotFoundError("安装包或当前程序文件不存在")
-            if new_path.resolve() == target.resolve():
-                raise ValueError("安装包路径与当前程序相同")
-            if new_path.stat().st_size != int(pending.get("size") or 0):
-                raise ValueError("安装包大小与记录不一致")
-            digest = sha256_file(new_path)
+            if not path.is_file():
+                raise FileNotFoundError("版本管理里找不到更新安装包，请等待重新下载")
+            if path.stat().st_size != int(pending.get("size") or 0):
+                raise ValueError("安装包大小与记录不一致，请重新下载")
+            digest = sha256_file(path)
             if digest.lower() != str(pending.get("sha256") or "").lower():
-                raise ValueError("安装包 SHA256 校验失败")
+                raise ValueError("安装包 SHA256 校验失败，请重新下载")
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
-        backup = self.dir / "previous.exe"
-        # ★ 2.54.31：更新后程序用新版本规范文件名（AudioMixing-v<新版本>.exe），旧安装包删除；
-        #   旧逻辑把新内容覆盖进旧文件名（旧版名字里还是新版本），用户看到旧安装包没被替代。
-        version_text = str(pending.get("version") or "").strip()
-        dest = target.parent / package_filename(version_text)
-        script = build_install_script(new_path, target, backup, int(pid or os.getpid()),
-                                      relaunch_args=relaunch_args,
-                                      cwd=cwd or str(target.parent),
-                                      dest_path=dest)
-        try:
-            spawn_helper(script)
-        except Exception as exc:
-            return {"ok": False, "error": "更新助手没有启动：%s" % exc}
-        # 助手已接管：清掉 pending 记录，避免新版本启动后又提示一次
-        self._drop_pending_file()
-        with self._lock:
-            self._pending = None
-            self._state = UPDATE_STATE_INSTALLING
-            self._progress = 100
-            self._error = ""
-        try:
-            self.node.note("用户已确认安装 v%s：等待本进程退出后替换为 %s 并重启"
-                           % (version_text, dest.name))
-        except Exception:
-            pass
         return {
-            "ok": True, "installing": True,
-            "version": version_text,
-            "target": str(dest),
-            "old_target": str(target),
-            "message": ("更新助手已启动：本程序将退出，旧安装包会被删除并重启为 %s（v%s）"
-                        % (dest.name, version_text)),
+            "ok": True,
+            "version": version,
+            "filename": filename,
+            "path": str(path),
+            "source_name": str(pending.get("source_name") or ""),
+            "size": int(pending.get("size") or 0),
+            "sha256": str(pending.get("sha256") or ""),
         }

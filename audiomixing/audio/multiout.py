@@ -226,6 +226,8 @@ class _Device:
         self.loop: LocalLoop | None = None
         self.error = ""
         self.samples = 0
+        # ★ 2.59.21：打开失败的这一路不能永久卡在 loop=None；到时间允许重新打开。
+        self.next_retry_at = 0.0
         # ★ 2.42.1：这一路自己的音源集合。空列表 = 没有音源 = 静音（不回落桌面）。
         self.source_specs = [dict(s) for s in (source_specs or [])]
         self.source_labels = list(source_labels or [])
@@ -363,6 +365,12 @@ class MultiOut:
                 # ★ 2.42.1：只有"结构真的变了"才重开这一路。失败的音源不在这里
                 #   每轮重试 —— 调音量会走 ?gain=1 的快速路径，如果失败一次就
                 #   每次调音量都重开设备，听感会一直断。用户重新加那条音源即可再试。
+                # ★ 2.59.21：整路设备根本没打开成功（loop=None，例如启动时声卡/域总线
+                #   还没就绪）时，按冷却时间自动重试；只重试失败的这一路，不碰正常路。
+                if (dev is not None and dev.loop is None and dev.signature == signature
+                        and time.monotonic() >= float(getattr(dev, "next_retry_at", 0.0) or 0.0)):
+                    self._stop_device(name)
+                    dev = None
                 if dev is not None and dev.signature != signature:
                     self._stop_device(name)
                     dev = None
@@ -429,6 +437,7 @@ class MultiOut:
             # ★ 2.54.26：sink.start() 之后任何一步失败（开读取器/构造或启动 LocalLoop），
             #   原来只记错误不回收，已打开的播放设备句柄会泄漏。这里回滚已获取资源。
             dev.error = str(exc)[:120]
+            dev.next_retry_at = time.monotonic() + 2.5
             if loop is not None:
                 try:
                     loop.stop()

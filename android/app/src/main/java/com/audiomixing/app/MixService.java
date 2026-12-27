@@ -53,6 +53,8 @@ public class MixService extends Service {
 
     public static final String ACTION_START = "com.audiomixing.app.action.START";
     public static final String ACTION_STOP = "com.audiomixing.app.action.STOP";
+    /** ★ 2.110：用户手动关闭屏幕共享（释放 MediaProjection，系统「屏幕共享中」通知消失）。 */
+    public static final String ACTION_RELEASE_PROJECTION = "com.audiomixing.app.action.RELEASE_PROJECTION";
     /** ★ 拿"采本机声音"的授权（用户在系统窗口点完允许之后走这里）。 */
     public static final String ACTION_ARM_PROJECTION = "com.audiomixing.app.action.ARM_PROJECTION";
 
@@ -66,10 +68,20 @@ public class MixService extends Service {
     /** 3 秒刷一次通知就够了：太勤费电，太慢看不出"正在传"。 */
     private static final long TICK_MS = 3000L;
 
+    /** ★ 2.111：服务是否存活（界面按需拉起时避免每拍重复 startForegroundService）。 */
+    private static volatile boolean instanceRunning;
+
+    public static boolean isRunning() {
+        return instanceRunning;
+    }
+
     private Engine engine;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private String lastText = "";
+    private boolean lastProjection;
     private boolean foreground;
+    /** ★ 2.110：空闲收起通知而停服务时不能顺手 engine.stop()（界面还开着，发现/引擎要保留）。 */
+    private boolean keepEngineOnDestroy;
     /**
      * ★ 2026-12-15（用户反馈「切后台/锁屏就停」）：前台服务只保证"进程不被随手杀"，
      * <b>不阻止 CPU 休眠</b>。息屏后 AudioRecord / AudioTrack / socket 线程会被挂起，
@@ -226,6 +238,24 @@ public class MixService extends Service {
             } catch (Throwable t) {
                 Log.w(TAG, "后台目标检查失败（不影响通知）", t);
             }
+            // ★ 2.110：真正空闲（没在送/收/广播/域/蓝牙/自动化）时自动收起应用通知并停服务，
+            //   但保留界面里的引擎/发现；下次开始任务时 safeStart 会再拉起前台服务。
+            try {
+                if (engine != null && !engine.hasActiveWork()) {
+                    keepEngineOnDestroy = true;
+                    try {
+                        stopForeground(STOP_FOREGROUND_REMOVE);
+                    } catch (Throwable ignored) {
+                    }
+                    foreground = false;
+                    removeNotification();
+                    LinkOverlay.onServiceStopped();
+                    handler.removeCallbacks(tick);
+                    stopSelf();
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
             updateNotification();
             handler.postDelayed(this, TICK_MS);
         }
@@ -309,17 +339,36 @@ public class MixService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instanceRunning = true;
         engine = Engine.get(this);
+        keepEngineOnDestroy = false;
         engine.start();          // 幂等：界面已经启动过就是空操作
         createChannel();
         handler.post(installWatch);
+        LinkOverlay.onServiceStarted(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = (intent == null) ? null : intent.getAction();
+        keepEngineOnDestroy = false;
+        if (ACTION_RELEASE_PROJECTION.equals(action)) {
+            try {
+                if (engine != null) {
+                    engine.closeScreenShareByUser();
+                    lastText = "";
+                    lastProjection = false;
+                    updateNotification();
+                }
+            } catch (Throwable ignored) {
+            }
+            return START_STICKY;
+        }
         if (ACTION_STOP.equals(action)) {
-            engine.stop();
+            if (engine != null) {
+                engine.markStoppedByUser();
+                engine.stop();
+            }
             stopKeepAliveAudio();
             // 必须先摘掉前台身份再去掉通知：只 stopSelf() 的话，
             // 部分 ROM 上那条"正在运行"会一直挂在通知栏里，用户以为还没停。
@@ -330,6 +379,7 @@ public class MixService extends Service {
             }
             foreground = false;
             removeNotification();
+            LinkOverlay.onServiceStopped();
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -359,6 +409,7 @@ public class MixService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        keepEngineOnDestroy = false;
         // ★ 2026-11-01 真机：从最近任务里划掉 App 后，系统仍显示
         //   「乐桥AUDIO MIXING 正在获取屏幕」。前台服务是 START_STICKY，任务被移除时
         //   系统默认不会停它，引擎和 MediaProjection 就一直活着。
@@ -374,6 +425,7 @@ public class MixService extends Service {
         }
         foreground = false;
         removeNotification();
+        LinkOverlay.onServiceStopped();
         handler.removeCallbacks(tick);
         stopSelf();
         super.onTaskRemoved(rootIntent);
@@ -381,11 +433,14 @@ public class MixService extends Service {
 
     @Override
     public void onDestroy() {
+        instanceRunning = false;
         handler.removeCallbacks(tick);
         handler.removeCallbacks(installWatch);
-        if (engine != null) {
+        LinkOverlay.onServiceStopped();
+        if (engine != null && !keepEngineOnDestroy) {
             engine.stop();       // 服务没了就没有"后台常驻"的意义了，释放采集、端口与投屏授权
         }
+        keepEngineOnDestroy = false;
         stopKeepAliveAudio();
         releaseWakeLock();
         super.onDestroy();
@@ -619,6 +674,7 @@ public class MixService extends Service {
         startKeepAliveAudio();
         String text = buildText();
         lastText = text;
+        lastProjection = engine != null && engine.hasProjection();
         Notification n = build(text);
         int types = foregroundTypes(wantProjection);
         try {
@@ -681,10 +737,12 @@ public class MixService extends Service {
 
     private void updateNotification() {
         String text = buildText();
-        if (text.equals(lastText)) {
+        boolean proj = engine != null && engine.hasProjection();
+        if (text.equals(lastText) && proj == lastProjection) {
             return;              // 内容没变就别打扰系统（省电，也避免通知栏闪）
         }
         lastText = text;
+        lastProjection = proj;
         Notification n = build(text);
         if (foreground) {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -730,6 +788,9 @@ public class MixService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 1,
                 new Intent(this, MixService.class).setAction(ACTION_STOP),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent release = PendingIntent.getService(this, 2,
+                new Intent(this, MixService.class).setAction(ACTION_RELEASE_PROJECTION),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Notification.Builder b = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                 ? new Notification.Builder(this, CHANNEL_ID)
@@ -739,13 +800,20 @@ public class MixService extends Service {
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setContentIntent(content)
-                .setOngoing(true)
+                // ★ 2.110：不再强制 ongoing，允许系统按用户操作划掉（deleteIntent 会停服务）；
+                //   通知里也给出明确的「停止并关闭」和「关闭屏幕共享」动作。
+                .setOngoing(false)
+                .setAutoCancel(false)
+                .setDeleteIntent(stop)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setColor(Palette.ACC)
-                .addAction(new Notification.Action.Builder(null, Loc.tr("停止"), stop).build());
+                .addAction(new Notification.Action.Builder(null, Loc.tr("停止并关闭"), stop).build());
+        if (engine != null && engine.hasProjection()) {
+            b.addAction(new Notification.Action.Builder(null, Loc.tr("关闭屏幕共享"), release).build());
+        }
         return b.build();
     }
 }

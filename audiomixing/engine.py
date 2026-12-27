@@ -32,6 +32,7 @@ import math
 import urllib.request
 import sys
 import threading
+import socket
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -45,8 +46,18 @@ from .audio import base as audio_base
 from .audio.format import (CHANNELS, SAMPLE_RATE, apply_gain, as_float_array, peak as sample_peak)
 from .audio import format as audio_format
 from .config import Config
-from .net.discovery import (BeaconService, DiscoveryRegistry, PeerEndpoints, normalize_peer_theme, sanitize_flow_colors, short_id)
+from .net.discovery import (BeaconService, DiscoveryRegistry, PeerEndpoints, _safe_peer_id, normalize_peer_theme, sanitize_flow_colors, short_id)
 from .net.rtpaudio import (JitterBuffer, Receiver, Sender, SenderSession)
+from .route_service import RouteService  # noqa: E402
+from .zone_relay import ZoneRelay  # noqa: E402
+from .zone_controller import ZoneController  # noqa: E402
+from .route_model import (  # noqa: E402,F401  （兼容旧入口）
+    SELF_KEYWORDS,
+    codec_for_target,
+    frames_for_target,
+    is_self_token,
+    normalize_route,
+)
 from .audio.capture import CaptureHub, SILENT_AFTER_S
 from .audio.rtprio import boost_current_thread as _rt_boost_current_thread
 from .audio.multiout import MultiOut, normalize_sources
@@ -137,39 +148,8 @@ class _CpuLoadSampler:
         return max(0.0, min(1.0, float(busy) / float(total)))
 
 
-def codec_for_target(codec: int, platform: str, opus_capable: bool) -> int:
-    """★ 2.44.1（#3）：给一台目标挑实际编码。
-
-    Android 只有 PCM16 解码器；2.31.1 起信标带 ``opus:1``，才允许发 Opus。
-    老手机/没声明 opus 的一律强制 PCM16，避免"端口通、包在发、手机全丢"。
-    PC↔PC 不受影响，仍按配置的 codec。
-
-    ★ 2.72（用户第 4 条）：域内多设备出声时音质下降加剧 —— 根因之一是电脑默认把
-    ``pcm_s16``（1.5 Mbps/路）发给手机，域里 3~4 台设备就是十几 Mbps UDP，Wi-Fi
-    直接拥塞、丢包顿挫。只要手机声明能解 Opus（信标 ``opus:1``），默认 PCM16 也自动
-    升成 Opus（192 kbps 档按协商档位走，仍比 PCM 小约 8 倍）。
-    """
-    if str(platform or '').strip().lower().startswith('android'):
-        if opus_capable:
-            # 能解 Opus 的安卓端：PCM16/Opus 都发 Opus（其余不认识的编码仍退回 PCM16）。
-            if codec in (proto.CODEC_PCM_S16, proto.CODEC_OPUS):
-                return proto.CODEC_OPUS
-            return proto.CODEC_PCM_S16
-        return proto.CODEC_PCM_S16
-    return codec
 
 
-def frames_for_target(frames: int, codec: int, platform: str) -> int:
-    """★ 2.46.3：Android 的 PCM16 接收端只认 480 帧/包（负载 1920 字节）。
-
-    AudioRecv 对 ``plen > 1920`` 的 PCM16 包直接判 badFrames 丢弃；2.42.3 的
-    「流畅」档一包 960 帧（3840 字节），于是整条链路"包在发、手机全丢"。
-    Opus 包在手机端会解码后重新切成 480 帧，所以仍可用 960 帧。
-    """
-    if str(platform or '').strip().lower().startswith('android') \
-            and int(codec) == proto.CODEC_PCM_S16:
-        return 480
-    return int(frames)
 
 
 def sender_session_dead(session: Any) -> bool:
@@ -215,7 +195,6 @@ PEER_VOLUME_DETECT_DELTA = 0.15
 PEER_VOLUME_DETECT_CONFIRM = 2
 PEER_VOLUME_AUDIBLE_MIN = 0.02
 PEER_TARGETED_TTL_S = 10.0
-SELF_KEYWORDS = ('self', '*self*', '@self', 'me', '本机', '自己')
 CHANNEL_ROUTE_ID = 'channel'
 # ★ 2.52.47：私域「设备媒体声」采集哨兵 —— Windows 10 2004+ 用按进程回环的
 #   「排除本进程树」模式，采到其它 App 的系统媒体声，但绝不把本机私域回放再采回去
@@ -223,9 +202,6 @@ CHANNEL_ROUTE_ID = 'channel'
 ZONE_EXCLUDE_SELECTOR = '@zone-exclude-self'
 MAX_BACKLOG_BLOCKS = 6
 
-def is_self_token(token: str, node_id: str, name: str) -> bool:
-    t = (token or "").strip().lower()
-    return t in SELF_KEYWORDS or t == node_id.lower() or t == short_id(node_id) or t == name.lower()
 
 def bt_sink_phone_name(device_name: str) -> str:
     """从蓝牙采集设备名里取出手机名（"麦克风 (<某台手机> A2DP SNK)" → "<某台手机>"）。
@@ -474,6 +450,217 @@ def split_multi_devices(devices: list[dict[str, Any]], default_name: str) -> tup
 class AudioMixingNode:
     '''One AudioMixing instance on one machine.'''
 
+    # ★ 第 5 阶段：路由运行态统一由 RouteService 持有；这里只做属性转发，
+    #   引擎老方法和测试继续按原字段名读写，绝不产生第二份状态。
+    def __getattr__(self, name: str):
+        # ★ 第 5 阶段：兼容测试里用 AudioMixingNode.__new__() 构造的半初始化节点，
+        #   以及旧对象恢复路径 —— 按需创建唯一服务对象，不复制状态。
+        if name == "_zone_controller":
+            obj = ZoneController(self)
+            object.__setattr__(self, name, obj)
+            return obj
+        if name == "_zone_relay":
+            obj = ZoneRelay(self)
+            object.__setattr__(self, name, obj)
+            return obj
+        if name == "_route_service":
+            obj = RouteService(getattr(self, "config", None), self)
+            object.__setattr__(self, name, obj)
+            return obj
+        raise AttributeError(name)
+
+    @property
+    def _zone_invites(self):
+        return self._zone_controller.invites
+
+    @_zone_invites.setter
+    def _zone_invites(self, value) -> None:
+        self._zone_controller.invites = value
+
+    @property
+    def _zone_out_invites(self):
+        return self._zone_controller.out_invites
+
+    @_zone_out_invites.setter
+    def _zone_out_invites(self, value) -> None:
+        self._zone_controller.out_invites = value
+
+    @property
+    def _zone_applies(self):
+        return self._zone_controller.applies
+
+    @_zone_applies.setter
+    def _zone_applies(self, value) -> None:
+        self._zone_controller.applies = value
+
+    @property
+    def _zone_out_apply(self):
+        return self._zone_controller.out_apply
+
+    @_zone_out_apply.setter
+    def _zone_out_apply(self, value) -> None:
+        self._zone_controller.out_apply = value
+
+    @property
+    def _zone_apply_error(self):
+        return self._zone_controller.apply_error
+
+    @_zone_apply_error.setter
+    def _zone_apply_error(self, value) -> None:
+        self._zone_controller.apply_error = value
+
+    @property
+    def _zone_kicks(self):
+        return self._zone_controller.kicks
+
+    @_zone_kicks.setter
+    def _zone_kicks(self, value) -> None:
+        self._zone_controller.kicks = value
+
+    @property
+    def _zone_kick_hide(self):
+        return self._zone_controller.kick_hide
+
+    @_zone_kick_hide.setter
+    def _zone_kick_hide(self, value) -> None:
+        self._zone_controller.kick_hide = value
+
+    @property
+    def _zone_ctl_seen(self):
+        return self._zone_controller.ctl_seen
+
+    @_zone_ctl_seen.setter
+    def _zone_ctl_seen(self, value) -> None:
+        self._zone_controller.ctl_seen = value
+
+    @property
+    def _zone_req_seq(self):
+        return self._zone_controller.req_seq
+
+    @_zone_req_seq.setter
+    def _zone_req_seq(self, value) -> None:
+        self._zone_controller.req_seq = value
+
+    @property
+    def _zone_master_missing_since(self):
+        return self._zone_controller.master_missing_since
+
+    @_zone_master_missing_since.setter
+    def _zone_master_missing_since(self, value) -> None:
+        self._zone_controller.master_missing_since = value
+
+    @property
+    def _zone_master_not_server_since(self):
+        return self._zone_controller.master_not_server_since
+
+    @_zone_master_not_server_since.setter
+    def _zone_master_not_server_since(self, value) -> None:
+        self._zone_controller.master_not_server_since = value
+
+    @property
+    def _zone_port_error(self):
+        return self._zone_controller.port_error
+
+    @_zone_port_error.setter
+    def _zone_port_error(self, value) -> None:
+        self._zone_controller.port_error = value
+
+    @property
+    def _zone_port_notify_at(self):
+        return self._zone_controller.port_notify_at
+
+    @_zone_port_notify_at.setter
+    def _zone_port_notify_at(self, value) -> None:
+        self._zone_controller.port_notify_at = value
+
+    @property
+    def _zone_vol_pending(self):
+        return self._zone_controller.vol_pending
+
+    @_zone_vol_pending.setter
+    def _zone_vol_pending(self, value) -> None:
+        self._zone_controller.vol_pending = value
+
+    @property
+    def _zone_relay_sock(self):
+        return self._zone_relay.sock
+
+    @_zone_relay_sock.setter
+    def _zone_relay_sock(self, value) -> None:
+        self._zone_relay.sock = value
+
+    @property
+    def _zone_relay_sock_lock(self) -> threading.RLock:
+        return self._zone_relay.sock_lock
+
+    @property
+    def _zone_relay_subnet_cache(self):
+        return self._zone_relay.subnet_cache
+
+    @_zone_relay_subnet_cache.setter
+    def _zone_relay_subnet_cache(self, value) -> None:
+        self._zone_relay.subnet_cache = value
+
+    @property
+    def _zone_relay_sent_at(self) -> float:
+        return self._zone_relay.sent_at
+
+    @_zone_relay_sent_at.setter
+    def _zone_relay_sent_at(self, value: float) -> None:
+        self._zone_relay.sent_at = float(value or 0.0)
+
+    @property
+    def _zone_relay_sent_to(self) -> set[str]:
+        return self._zone_relay.sent_to
+
+    @property
+    def routes(self) -> list[dict[str, Any]]:
+        return self._route_service.routes
+
+    @routes.setter
+    def routes(self, value: list[dict[str, Any]]) -> None:
+        self._route_service.routes = value
+
+    @property
+    def _routes_lock(self) -> threading.RLock:
+        return self._route_service.lock
+
+    @property
+    def _dropped_ids(self) -> dict[str, float]:
+        return self._route_service.dropped_ids
+
+    @property
+    def _route_epoch(self) -> int:
+        return self._route_service.route_epoch
+
+    @_route_epoch.setter
+    def _route_epoch(self, value: int) -> None:
+        self._route_service.route_epoch = int(value or 0)
+
+    @property
+    def _push_epochs(self) -> dict[str, int]:
+        return self._route_service.push_epochs
+
+    @property
+    def _last_push_ts(self) -> float:
+        return self._route_service.last_push_ts
+
+    @_last_push_ts.setter
+    def _last_push_ts(self, value: float) -> None:
+        self._route_service.reset_push_timestamps(float(value or 0.0))
+
+    @property
+    def _route_pull_busy(self) -> bool:
+        return self._route_service.pull_busy
+
+    @_route_pull_busy.setter
+    def _route_pull_busy(self, value: bool) -> None:
+        self._route_service.pull_busy = bool(value)
+
+    @property
+    def _route_pull_lock(self) -> threading.Lock:
+        return self._route_service.pull_lock
+
     ''
     def __init__(self, config: Config | None=None, *, audio_port: int | None=None, broadcast_port: int | None=None, discovery_port: int | None=None, bind_host: str='0.0.0.0', simulate: bool=False) -> None:
         self.config = config or Config.load()
@@ -497,7 +684,7 @@ class AudioMixingNode:
         self.name = self.config.name
         self.registry = DiscoveryRegistry(self.node_id)
         self.sender = Sender(self.node_id, self.name)
-        self.receiver = Receiver(self.node_id, self.config.audio_port, on_first_packet=self._on_stream_start, accept_source=self._stream_is_accepted, resolve_source=self._node_id_for_host, bind_host=bind_host, self_origin_id=self.origin_id, broadcast_port=self.config.broadcast_port, accept_channel=self._channel_stream_is_accepted)
+        self.receiver = Receiver(self.node_id, self.config.audio_port, on_first_packet=self._on_stream_start, accept_source=self._stream_is_accepted, resolve_source=self._node_id_for_host, bind_host=bind_host, self_origin_id=self.origin_id, broadcast_port=self.config.broadcast_port, accept_channel=self._channel_stream_is_accepted, on_audio_packet=self._relay_domain_audio)
         # ★ 2.54.1：域卡片音量 —— 混音时按「这条流来自哪台设备」乘本地增益（0~2）。
         self.receiver.channel_stream_gain = self._zone_stream_output_gain
         self.sinks = {}
@@ -557,8 +744,6 @@ class AudioMixingNode:
         #   一次 0.8s 超时就把路由、音量、自动收听全部拖慢。这里按主机限频，
         #   并把拉路由挪到后台线程（见 _pull_peer_routes）。
         self._liveness_probe_at = {}
-        self._route_pull_busy = False
-        self._route_pull_lock = threading.Lock()
         self._last_route_pull = 0.0
         self._senders_blocked = {}
         self._auto_listen_granted = {}
@@ -580,37 +765,20 @@ class AudioMixingNode:
         self._stats_grace = {}
         self._bt_requests = {}
         self._bt_request_at = {}
-        # ★ 2026-12-20 私域服务端模式：邀请 / 申请 / 移出 / 角色控制的临时状态
-        #   （白名单与开关本身持久化在 config.zone_* 里）。
-        self._zone_invites: dict[str, dict[str, Any]] = {}       # 收到的邀请（成员端）
-        self._zone_out_invites: dict[str, dict[str, Any]] = {}   # 发出的邀请（服务端）
-        self._zone_applies: dict[str, dict[str, Any]] = {}       # 收到的加入申请（服务端）
-        self._zone_out_apply: dict[str, Any] | None = None       # 本机发出的加入申请（成员端）
-        self._zone_apply_error = ""
-        self._zone_kicks: dict[str, dict[str, Any]] = {}
-        self._zone_kick_hide: dict[str, float] = {}
-        self._zone_ctl_seen: dict[tuple, float] = {}
-        self._zone_req_seq = 0
-        self._zone_master_missing_since = 0.0
-        self._zone_master_not_server_since = 0.0
-        # ★ 2.54：域（原私域）会话态 —— 端口绑定错误与端口下发节流。
-        self._zone_port_error = ""
-        self._zone_port_notify_at = 0.0
-        # ★ 2.54.3：域音量同步 —— 刚下发给对端的新值先在本机生效（等对端信标 zone_vol 确认）。
-        self._zone_vol_pending: dict[str, tuple[float, float]] = {}
+        # ★ 第 5 阶段：域会话状态/核心判定由 ZoneController 唯一持有。
+        self._zone_controller = ZoneController(self)
+        # ★ 第 5 阶段：域跨网段中继状态/生命周期由 ZoneRelay 唯一持有。
+        self._zone_relay = ZoneRelay(self)
         self._gain_ts = {}
         self._gain_published = {}
-        self.routes = []
-        self._routes_lock = threading.RLock()
+        # ★ 第 5 阶段：路由表/删除名单/epoch/拉取互斥的唯一状态所有者。
+        self._route_service = RouteService(self.config, self)
         # ★ 2.54.12：路由对齐（apply_routes）必须跨线程互斥。
         #   原来只做了同线程重入保护，HTTP 面板线程和后台维护线程可能同时进入
         #   _start_sink：两边都看到 sinks 里没有 channel，都启动一个渲染线程，
         #   后写入的覆盖前者，旧线程泄漏后继续读同一份抖动缓冲并往同一个耳机写
         #   → 读帧翻倍、欠载 100%、两路错位叠加，听感就是“电音/机器人音”。
         self._apply_lock = threading.RLock()
-        # ★ 2.44.1（#6）：路由 epoch —— 本地每次改表递增；对端按作者记最高 epoch。
-        self._route_epoch = int(getattr(self.config, 'route_epoch', 0) or 0)
-        self._push_epochs: dict[str, int] = {}
         self._stop = threading.Event()
         self._threads = []
         # ★ 2.46.5：可选的 USB 自动触发（adb）。默认关，没 adb 时线程自己退出。
@@ -625,7 +793,6 @@ class AudioMixingNode:
         # ★ Q2 改：系统默认输出永远算「在听」，但它直出、我们不复制。
         self.multi_passthrough: dict[str, Any] | None = None
         self._multi_passthrough_noted = False
-        self._dropped_ids = {}
         self._route_first_seen = {}
         self._last_orphan_sweep = 0.0
         self._last_auto_sweep = 0.0
@@ -1517,6 +1684,15 @@ class AudioMixingNode:
         if self.beacon is not None:
             self.beacon.stop()
         self.receiver.stop()
+        with self._zone_relay_sock_lock:
+            relay_sock = self._zone_relay_sock
+            self._zone_relay_sock = None
+        if relay_sock is not None:
+            try:
+                relay_sock.close()
+            except OSError:
+                pass
+        self._zone_relay_sent_to.clear()
         # ★ 2026-11-29（审计第 10 轮）：本机广播监听（LocalLoop）原来不在 stop() 里，
         #   停止服务/退出引擎后它仍握着采集与播放设备继续出声 —— 用户听到的就是
         #   "关了服务声音还在"。这里和 sink/sender 一起停掉并清掉复用键。
@@ -1663,7 +1839,9 @@ class AudioMixingNode:
             zone_ep = ""
         if zone_ep:
             endpoints.append(zone_ep)
-        if self.config.send_muted:
+        # ★ 2.59.21：域内本机静音只由域角色决定（激活静音 / 出声播放），旧的「静音送音」
+        #   选项不能把域「出声」设备的默认输出端点静音，否则界面显示正在出声却没有声音。
+        if self.config.send_muted and not self._zone_in_domain():
             for _rid, _target, rule in (wanted or []):
                 try:
                     spec = self._source_spec_for(rule)
@@ -1919,56 +2097,6 @@ class AudioMixingNode:
         if ssid:
             self._fire_environment_wifi(automation.TRIGGER_WIFI_CONNECTED, ssid)
 
-    def _apply_pushed_routes(self) -> None:
-        """Accept route tables pushed by another node's control panel.
-
-        The table is absolute, not a delta, so applying the newest one is enough
-        and a lost push is repaired by the next one or by the next beacon cycle.
-        """
-        with self.receiver._lock:  # noqa: SLF001 - receiver owns the message queue
-            messages = [m for m in self.receiver.control_messages if m.get("_type") == "ROUTE"]
-            self.receiver.control_messages = [m for m in self.receiver.control_messages if m.get("_type") != "ROUTE"]
-        if not messages:
-            return
-        newest = messages[-1]
-        routes = newest.get("routes")
-        if not isinstance(routes, list):
-            return
-        origin = str(newest.get("from") or "")
-        if origin == self.node_id:
-            return
-        # ★ 2.44.1（#6）：优先用作者自己的 epoch 判新旧；老对端没有 epoch 再用 ts。
-        # ★ 2026-12-18：这两个字段来自局域网 UDP，坏值不能把整拍 tick 打崩。
-        try:
-            epoch = int(newest.get("epoch") or 0)
-        except (TypeError, ValueError):
-            epoch = 0
-        if epoch > 0:
-            last_epoch = self._push_epochs.get(origin, 0)
-            if epoch <= last_epoch:
-                return
-            self._push_epochs[origin] = epoch
-        else:
-            # Only newer pushes win: ignore anything older than what we already applied.
-            try:
-                stamp = float(newest.get("ts") or 0)
-            except (TypeError, ValueError):
-                stamp = 0.0
-            if stamp and stamp <= getattr(self, "_last_push_ts", 0.0):
-                return
-            self._last_push_ts = stamp or time.time()
-        # Routes the pusher explicitly deleted. Honouring these is what makes
-        # "delete" work from either panel: without it the owner's own copy would
-        # simply be re-pushed on the next change and the route would come back.
-        removed = {str(x) for x in (newest.get("removed") or [])}
-        # The sender's own routes replace that sender's share; everyone else's
-        # (including ours) stay, except the ids it explicitly removed. `self` inside
-        # those routes means *them*, and `_normalize_route` resolves it against the
-        # pusher, not against us.
-        self.note("merging %d route(s) pushed by %s%s"
-                  % (len(routes), (origin or "?")[:8],
-                     " (removed %d)" % len(removed) if removed else ""))
-        self.set_routes(routes, author_id=origin, drop=removed)
 
     DROPPED_TTL = 120.0
     ORPHAN_GRACE_S = 180.0
@@ -2328,6 +2456,31 @@ class AudioMixingNode:
         self.note('已清理 %d 条失效路由（端点长时间不存在）' % len(stale))
         return {'ok': True, 'removed': stale, 'count': len(stale)}
 
+    def _purge_dropped(self) -> None:
+        self._route_service.purge_dropped()
+
+    def _canonical_route_token(self, token: str) -> str:
+        return self._route_service.canonical_route_token(token)
+
+    def _route_equivalence_key(self, rule: dict[str, Any]) -> tuple:
+        return self._route_service.route_equivalence_key(rule)
+
+    def _dedupe_routes(self, table: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return self._route_service.dedupe_routes(table)
+
+    def set_routes(
+        self,
+        routes: list[dict[str, Any]],
+        persist: bool = True,
+        author_id: str | None = None,
+        author_name: str = "",
+        drop: Iterable[str] = (),
+        strict: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self._route_service.set_routes(
+            routes, persist=persist, author_id=author_id,
+            author_name=author_name, drop=drop, strict=strict)
+
     def _is_manual_peer(self, token: str) -> bool:
         text = str(token or '').strip().lower()
         if not text:
@@ -2339,342 +2492,39 @@ class AudioMixingNode:
                     return True
         return False
 
-    def _purge_dropped(self) -> None:
-        """把过期的"已删除路由"记录清掉，让同名路由有机会重新进来。"""
-        try:
-            now = time.time()
-            for key, stamp in list(self._dropped_ids.items()):
-                if now - float(stamp or 0.0) > self.DROPPED_TTL:
-                    self._dropped_ids.pop(key, None)
-        except Exception:
-            pass
 
-    def _canonical_route_token(self, token: str) -> str:
-        """把一个端点 token 归一到"真实身份"再比较：别名/旧 id/IP 和真 id 等价。"""
-        text = str(token or "").strip()
-        if not text or text == "*":
-            return text
-        if is_self_token(text, self.node_id, self.name):
-            return self.node_id
-        try:
-            peer = self.registry.get(text)
-            if peer is not None and str(getattr(peer, "node_id", "")):
-                return str(peer.node_id)
-        except Exception:
-            pass
-        return text
 
-    def _route_equivalence_key(self, rule: dict[str, Any]) -> tuple:
-        """同一对端点 + 同一采集/输出设备 = 同一条路由（重复的那条只会把声音播两遍）。"""
-        frm = frozenset(self._canonical_route_token(t) for t in (rule.get("from") or []))
-        to = frozenset(self._canonical_route_token(t) for t in (rule.get("to") or []))
-        return (frm, to, str(rule.get("sink_device") or ""), str(rule.get("source_device") or ""))
 
-    def _dedupe_routes(self, table: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """★ v2.27（Bug-3）把语义重复的路由收敛成一条。
 
-        "收听它"要点两次才取消、开「只听」后声音变嘈杂，根因都是同一对端点上有
-        两条路由（旧别名一条 + 当前 id 一条，或自动收听一条 + 手工一条）：两条都挂
-        同一个流就会叠着播两遍。这里只按"端点 + 设备"判重，保留手工路由，不动增益。
-        """
-        out: list[dict[str, Any]] = []
-        index: dict[tuple, int] = {}
-        for rule in table:
-            if not isinstance(rule, dict):
-                continue
-            key = self._route_equivalence_key(rule)
-            slot = index.get(key)
-            if slot is None:
-                index[key] = len(out)
-                out.append(rule)
-                continue
-            old = out[slot]
-            # 手工建的优先于自动收听/自动加入；同为手工时保留先到的那条（id 稳定）。
-            if bool(old.get("auto")) and not bool(rule.get("auto")):
-                out[slot] = rule
-        return out
 
-    def set_routes(
-        self,
-        routes: list[dict[str, Any]],
-        persist: bool = True,
-        author_id: str | None = None,
-        author_name: str = "",
-        drop: Iterable[str] = (),
-    ) -> list[dict[str, Any]]:
-        _drop_now = time.time()
-        for _x in drop:
-            self._dropped_ids[str(_x)] = _drop_now
-        self._purge_dropped()
-        """Replace `author`'s share of the route table and reconcile.
 
-        The route table is shared by every node on the LAN, but each node owns the
-        routes its own user created. Keeping the *other* nodes' routes instead of
-        overwriting the whole table is what lets two people each drag their own
-        route on their own machine without silently deleting the other's.
 
-        `drop` names route ids to remove no matter who owns them. It is required for
-        deleting a peer's route: simply leaving it out of `routes` is not enough,
-        because the merge below would restore it from the current table.
-        """
-        author = author_id or self.node_id
-        if not author_name and author == self.node_id:
-            author_name = self.name
-        if not author_name:
-            peer = self.registry.get(author)
-            author_name = peer.name if peer is not None else ""
-        incoming = [self._normalize_route(r, author, author_name) for r in routes if isinstance(r, dict)]
-        # ★ 2.44.1（#6）：本机↔本机自环没有意义，直接丢弃（互送 A→B / B→A 不受影响）。
-        loops = [r for r in incoming if r.get('from') == [author] and r.get('to') == [author]]
-        if loops:
-            incoming = [r for r in incoming if r not in loops]
-            self.note("已忽略 %d 条本机↔本机自环路由" % len(loops))
-        # ★ 保留已存在路由的"归属"。
-        # 集合里的归属决定"谁的推送有资格替换它"：下面 kept 会把 origin == 推送者
-        # 的记录全部丢掉、用推送内容替代。而面板（update_route / set_routes）
-        # 提交的是【整张表】，_normalize_route 会把表里每一条的归属都写成提交者 ——
-        # 结果：甲机建的路由，被乙机的某次保存改成"归属 乙机"，
-        # 而乙机推送自己表时并不包含它 → 这条路被当成"作者撤回了"而删除 ✗
-        # → 发送会话还在、字节 0、界面显示"残留"（2026-10-11 定位）。
-        # 所以：id 已经在表里的路由，归属一律沿用旧值，不因为谁提交而改变。
-        # （这与具体机器无关：任何两台机器互相保存路由时都会遇到。）
-        try:
-            origin_by_id = {str(r.get("id") or ""): r.get("origin") for r in (self.routes or [])}
-        except Exception:
-            origin_by_id = {}
-        if origin_by_id:
-            for r in incoming:
-                old = origin_by_id.get(str(r.get("id") or ""))
-                if old:
-                    r["origin"] = old
-        dropped = {str(x) for x in drop}
-        # 刚被显式删掉的路由，短时间内在【所有入口】都不许复活。
-        # 以前只在"从对端拉取"那条路上挡，结果面板（浏览器里那份旧表）下一次
-        # 自动保存就把删掉的路由又 PUT 回来了 —— 两边来回删/加，界面显示"残留"，
-        # 音频链路反复重建，现场表现就是"一直不响"（2026-10-11 定位）。
-        self._purge_dropped()
-        if self._dropped_ids:
-            blocked = set(self._dropped_ids)
-            dropped = dropped | blocked
-            incoming = [r for r in incoming if str(r.get("id") or "") not in blocked]
-        # ★ v2.27（Bug-3）：删一条 = 删掉"语义相同的全部副本"。
-        #   以前旧别名路由和当前 id 路由各占一条，面板点一次只删中一条 → 要点两次。
-        if dropped:
-            keys = {self._route_equivalence_key(r) for r in (self.routes or [])
-                    if str(r.get("id") or "") in dropped}
-            if keys:
-                for r in (self.routes or []):
-                    if str(r.get("id") or "") in dropped:
-                        continue
-                    if self._route_equivalence_key(r) in keys:
-                        dropped = dropped | {str(r.get("id") or "")}
-
-        with self._routes_lock:
-            incoming_ids = {r["id"] for r in incoming}
-            # Drop this author's previous routes (the push is absolute, not a delta),
-            # anything explicitly dropped, and any local copy of an id that just came
-            # back to us, then append.
-            kept = [
-                r for r in self.routes
-                if r.get("origin") != author and r["id"] not in incoming_ids and r["id"] not in dropped
-            ]
-            merged = self._dedupe_routes(kept + incoming)
-            self.routes = merged
-            # 每次真正改表都推进 epoch（远端 push 合并也算），下一次推送带上新值。
-            self._route_epoch = int(self._route_epoch or 0) + 1
-            self.config.route_epoch = self._route_epoch
-            # Only our own routes are persisted: a peer's route belongs to that peer
-            # and comes back over the wire, so storing it would resurrect it forever
-            # after the other machine is gone.
-            self.config.routes = [r for r in merged if r.get("origin") in (None, self.node_id)]
-        if persist:
-            try:
-                self.config.save()
-            except OSError as exc:
-                self.note("could not save config: %s" % exc)
-        self.apply_routes()
-        # ★ 对端要**立刻**知道本机刚改了路由表 / 音量（见 push_peer_stats_now 的说明：
-        #   用户反馈的"调音量同步很慢""跨端自动启停很慢"就是这里等 2 秒造成的）。
-        self.push_peer_stats_now()
-        return merged
-
-    def _pull_peer_routes(self) -> None:
-        """Ask peers for their route table, instead of only pushing ours.
-
-        路由平时是推过去的。推的方向是"我们连对端的面板端口"，如果对端防火墙挡了入站
-        （公司网里的笔记本很常见），这一推就永远到不了：对端不知道有这条路由，于是
-        该发声音的那一方保持安静，而两边的界面都看不出问题。
-
-        反过来问一句走的是永远通畅的方向：对端连我们是出站，通常不被挡。
-
-        ★ 2026-11-29（审计第 1 轮）：这一段是**同步 HTTP**（每台最多两次、单次 1.5s），
-        原来直接跑在 0.5 秒一轮的 reconcile 线程里。对端掉线/被防火墙丢包时，
-        一次拉取能把路由对齐、音量应用、自动收听全部阻塞好几秒。现在放到后台线程，
-        同一时刻只允许一个拉取在跑，reconcile 线程立即返回。
-        """
-        if self._stop.is_set():
-            return
-        # 用一把非阻塞锁做"同一时刻只有一个拉取"的原子判据：
-        # apply_routes 会从维护线程和 HTTP 线程同时进来，先查后设的布尔量挡不住并发。
-        if not self._route_pull_lock.acquire(blocking=False):
-            return
-        self._route_pull_busy = True
-
-        def worker() -> None:
-            try:
-                if not self._stop.is_set():
-                    self._pull_peer_routes_sync()
-            except Exception as exc:
-                self._note_once('拉取对端路由失败（已忽略）：%s' % exc)
-            finally:
-                self._route_pull_busy = False
-                self._route_pull_lock.release()
-
-        try:
-            threading.Thread(target=worker, name='audiomixing-route-pull',
-                             daemon=True).start()
-        except Exception:
-            self._route_pull_busy = False
-            self._route_pull_lock.release()
-
-    def _pull_peer_routes_sync(self) -> None:
-        try:
-            peers = self.peers_json()
-        except Exception:
-            return
-        pulled = 0
-        for peer in peers or []:
-            if self._stop.is_set():
-                return
-            if pulled >= 2:
-                break
-            host = str(peer.get("host") or "")
-            if not host:
-                continue
-            port = int(peer.get("web_port") or 17800)
-            peer_id = str(peer.get("node_id") or peer.get("id") or "")
-            if not peer_id:
-                continue
-            # 先问对端是谁。手动添加设备只能填 IP，登记表里的身份是 "manual:IP"，
-            # 和路由里写的真实节点 ID 对不上，光有地址也发不出去。
-            try:
-                with urllib.request.urlopen("http://%s:%d/api/status" % (host, port),
-                                            timeout=1.5) as resp:
-                    info = json.loads(resp.read().decode("utf-8"))
-                node = info.get("node") or {}
-                real_id = str(node.get("id") or "")
-                if real_id and real_id != peer_id:
-                    self.registry.register_identity(
-                        real_id, host, int(node.get("audio_port") or 0),
-                        int(node.get("web_port") or port), str(node.get("name") or ""))
-                    peer_id = real_id
-                # 能问到它的状态页 = 它确实还活着。这条证据比信标更硬。
-                self._note_peer_seen(host, real_id or peer_id)
-            except Exception:
-                pass
-            url = "http://%s:%d/api/routes" % (host, port)
-            try:
-                with urllib.request.urlopen(url, timeout=1.5) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except Exception:
-                continue
-            routes = data.get("routes") if isinstance(data, dict) else data
-            if not isinstance(routes, list) or not routes:
-                continue
-            # 已经被显式删掉的路由短时间内不要再拉回来（压住来回打架的推送），
-            # 但【不能永久】：过了有效期就允许重新拉取，否则对端重建同名路由
-            # 也永远回不来，现场表现就是"对端一直在发、本机永远不响"。
-            self._purge_dropped()
-            kept = [r for r in routes
-                    if str(r.get("id") or "") not in self._dropped_ids]
-            if not kept:
-                continue
-            routes = kept
-            if self._stop.is_set():
-                # ★ 2026-11-29（审计第 10 轮）：拉路由现在是后台线程，可能在节点
-                #   stop() 之后才拿到响应。停止后绝不能再 set_routes —— 那会重新
-                #   apply_routes、重新打开播放端，留下一个"退出了还有声音"的进程。
-                return
-            try:
-                self.set_routes(routes, persist=False, author_id=peer_id,
-                                author_name=str(peer.get("name") or ""))
-                pulled += 1
-            except Exception as exc:
-                self._note_once("合并对端路由失败：%s" % exc)
-        if pulled:
-            self._note_once("已从 %d 台电脑拉取路由表" % pulled)
-
-    def route_epoch(self) -> int:
-        """★ 2.44.1（#6）：本地路由表版本号，随 routes push 发给对端。"""
-        return int(self._route_epoch or 0)
 
     def local_routes(self) -> list[dict[str, Any]]:
         """The routes this node's own user created (what the panel edits)."""
-        with self._routes_lock:
-            return [r for r in self.routes if r.get("origin") in (None, self.node_id)]
+        return self._route_service.local_routes()
+
+
+    # ★ 第 5 阶段：路由推送/拉取/连接查询保留原入口，转发到 RouteService。
+    def _apply_pushed_routes(self) -> None:
+        self._route_service.apply_pushed_routes()
+
+    def _pull_peer_routes(self) -> None:
+        self._route_service.pull_peer_routes()
+
+    def _pull_peer_routes_sync(self) -> None:
+        self._route_service.pull_peer_routes_sync()
+
+    def route_epoch(self) -> int:
+        return self._route_service.route_epoch_value()
 
     def _link_routes(self) -> list[dict[str, Any]]:
-        """Every row that can describe one of *my* links, including rows a peer authored.
-
-        `local_routes()` answers "which rows may this panel edit" (origin == me).
-        A route's `origin` is **who wrote it**, not **who it connects**. Smart-link
-        auto-listen rows are written with `origin = peer node id`, so using
-        `local_routes()` for gain sync / stats targets silently skipped the very
-        link the user was dragging: PC showed 1.60 while the phone showed 0.40
-        (2026-11-02). Link facts must be read from the whole table.
-        """
-        with self._routes_lock:
-            return [dict(r) for r in self.routes]
+        return self._route_service.link_routes()
 
     def _normalize_route(self, raw: dict[str, Any], author_id: str='', author_name: str='') -> dict[str, Any]:
-        '''Canonical route dict, with every self-reference resolved to a node id.
+        return normalize_route(raw, author_id=author_id, author_name=author_name,
+                               node_id=self.node_id, default_codec=self.config.codec)
 
-        ``self`` / 本机 are *relative*: they mean "the node that wrote this route".
-        Shipping them over the wire and letting the reader resolve them against
-        itself silently turns "play A's sound on B" into "play B's sound on B",
-        which no node then acts on — the audio simply never starts. Resolving
-        against the author once, here, makes a route mean the same thing
-        everywhere.
-        '''
-
-        def as_list(value) -> list[str]:
-            if value is None or value == '':
-                return ['*']
-            if isinstance(value, str):
-                return [value]
-            try:
-                return [str(v) for v in value]
-            except TypeError:
-                # 来自对端推送的坏形状（数字/对象）：当成单个 token，别让 tick 崩。
-                return [str(value)]
-
-        def resolve(tokens: list[str]) -> list[str]:
-            if not author_id:
-                return tokens
-            out = []
-            for token in tokens:
-                if is_self_token(token, author_id, author_name):
-                    out.append(author_id)
-                else:
-                    out.append(token)
-            return out
-
-        def as_gain(value) -> float:
-            try:
-                gain = float(value)
-            except (TypeError, ValueError):
-                return 1.0
-            if not math.isfinite(gain):
-                return 1.0
-            return max(0.0, min(gain, 8.0))
-
-        def as_text(value) -> str:
-            if value not in (None, ''):
-                return str(value)
-            return ''
-
-        origin = str(raw.get('origin') or '') or author_id or self.node_id
-        return {'id': str(raw.get('id') or uuid.uuid4().hex[:8]), 'from': resolve(as_list(raw.get('from'))), 'to': resolve(as_list(raw.get('to'))), 'gain': as_gain(raw.get('gain', 1.0)), 'mute': bool(raw.get('mute', False)), 'codec': str(raw.get('codec') or self.config.codec), 'source_device': as_text(raw.get('source_device')), 'sink_device': as_text(raw.get('sink_device')), 'label': str(raw.get('label') or ''), 'origin': origin, 'auto': bool(raw.get('auto', False))}
 
     def _is_origin_for(self, rule: dict[str, Any]) -> bool:
         if rule.get("kind") == "listen":
@@ -2814,7 +2664,7 @@ class AudioMixingNode:
         self.config.link_preference = pref
         if persist:
             try:
-                self.config.save()
+                self.config.save(strict=True)
             except OSError as exc:
                 self.note('保存链路偏好失败（本次仍生效）：%s' % exc)
         try:
@@ -2851,7 +2701,7 @@ class AudioMixingNode:
         self.config.usb_tether = on
         if persist:
             try:
-                self.config.save()
+                self.config.save(strict=True)
             except OSError as exc:
                 self.note('保存 USB 网络共享开关失败（本次仍生效）：%s' % exc)
         self.note('已允许自动开启 USB 网络共享（会改变整机上网路由）' if on
@@ -2868,7 +2718,7 @@ class AudioMixingNode:
         self.config.usb_auto = on
         if persist:
             try:
-                self.config.save()
+                self.config.save(strict=True)
             except OSError as exc:
                 self.note('保存 USB 自动模式失败（本次仍生效）：%s' % exc)
         if on:
@@ -3090,7 +2940,7 @@ class AudioMixingNode:
             self.config.quality_preset = name
         if persist:
             try:
-                self.config.save()
+                self.config.save(strict=True)
             except OSError as exc:
                 self.note('保存音质档位失败（本次仍生效）：%s' % exc)
         self.apply_quality_preset()
@@ -3133,6 +2983,16 @@ class AudioMixingNode:
                     continue
                 if rule.get('kind') == 'zone_broadcast' and not self._zone_target_is_member(target):
                     continue  # 私域声音只发给同一私域成员，绝不泄漏给局域网其它设备
+                # ★ 2.59.23：域内按需下发 —— 只实时发给「出声」(state=2) 的成员；
+                #   处于「激活」（不播放）的成员不再持续收每个设备的域音频，省掉无谓网络/解码。
+                #   它随时点「出声」后信标 zone_state 变 2，下一轮发送目标表自动恢复。
+                if rule.get('kind') == 'zone_broadcast':
+                    try:
+                        _tstate = int(getattr(target, 'zone_state', 0) or 0)
+                    except (TypeError, ValueError):
+                        _tstate = 0
+                    if _tstate != 2:
+                        continue
                 # ★ 2.75（用户第 2 条）：开启域/私域的设备不支持点对点与广播（在本机对端列表不可见）；
                 #   只有域自己的 zone_broadcast 规则可以发给域成员。
                 if rule.get('kind') not in ('zone_broadcast', 'zone_listen') \
@@ -3319,47 +3179,11 @@ class AudioMixingNode:
             })
         return out
 
-    def _zone_is_server(self) -> bool:
-        return bool(getattr(self.config, "zone_server", False))
 
-    def _zone_on(self) -> bool:
-        return bool(getattr(self.config, "zone_on", False))
 
-    def _zone_mode(self) -> str:
-        """本机域模式：""=域关闭；"public"=公域；"private"=私域（服务端或成员）。"""
-        if not self._zone_on():
-            return ""
-        if self._zone_is_server() or str(getattr(self.config, "zone_master", "") or "").strip():
-            return "private"
-        return "public"
 
-    def _zone_joined(self) -> bool:
-        """本机是私域成员（非服务端）。公域成员不算 joined。"""
-        return (self._zone_on() and not self._zone_is_server()
-                and bool(str(getattr(self.config, "zone_master", "") or "").strip())
-                and self._zone_active())
 
-    def _zone_in_domain(self) -> bool:
-        """本机是否打开了域（公域或私域）。关闭 = 对局域网完全隐身。"""
-        return self._zone_on() and self._zone_active()
 
-    def _zone_active(self) -> bool:
-        if int(getattr(self.config, "zone_state", 0) or 0) <= 0:
-            return False
-        return self._zone_on()
-
-    @staticmethod
-    def _zone_peer_enabled(peer: Any) -> bool:
-        """对端是否打开了域。老版本/没打开 = 就像这个模式从来不存在。"""
-        if peer is None:
-            return False
-        if not bool(getattr(peer, "zone_on", False)):
-            return False
-        try:
-            state = int(getattr(peer, "zone_state", 0) or 0)
-        except (TypeError, ValueError):
-            state = 0
-        return state > 0
 
     @classmethod
     def _zone_peer_mode(cls, peer: Any) -> str:
@@ -3459,11 +3283,33 @@ class AudioMixingNode:
         """
         if not self._zone_active():
             return False
-        # ★ 2.76：如果「声音总控」已经把域接收作为音源接到具体输出设备，
-        #   本机默认域播放端静音（由 MultiOut 按矩阵送到指定设备），避免两路叠音。
-        if self._multi_zone_source_configured():
+        # ★ 2.76 / 2.59.21：如果「声音总控」已经把域接收作为音源接到具体输出设备，
+        #   本机默认域播放端静音（由 MultiOut 按矩阵送到指定设备），避免两路叠音；
+        #   但只有那条输出路线路真的在运行时才静音 —— 设备没打开/打开失败时回落默认
+        #   域播放端，绝不能出现「界面显示正在出声、两边都没有声音」。
+        if self._multi_zone_source_configured() and self._multi_out_zone_route_running():
             return True
         return int(getattr(self.config, "zone_state", 0) or 0) != 2
+
+    def _multi_out_zone_route_running(self) -> bool:
+        """★ 2.59.21：声音总控里是否真有一条运行中的本地输出在播放「域接收」音源。"""
+        multi = getattr(self, "multi_out", None)
+        if multi is None:
+            return False
+        try:
+            stats = multi.stats() or {}
+        except Exception:
+            return False
+        for dev in stats.get("devices") or []:
+            if not isinstance(dev, dict) or not dev.get("running"):
+                continue
+            if str(dev.get("device") or dev.get("name") or "").strip() == "@zone":
+                continue
+            for src in dev.get("sources") or []:
+                if (isinstance(src, dict)
+                        and str(src.get("kind") or "").strip().lower() == "zone"):
+                    return True
+        return False
 
     def _zone_pending_volume(self, node_id: str) -> float | None:
         """★ 2.54.3：刚发给对端的音量（等对端信标 zone_vol 确认；8 秒后过期）。"""
@@ -3604,6 +3450,16 @@ class AudioMixingNode:
                 and str(getattr(peer, "zone_master", "") or "") == master
                 and pstate > 0)
 
+    # ── ★ 2026-12-26：域跨网段中继（多网卡电脑把 USB-only / Wi-Fi-only 成员连成一个域）──
+
+
+
+
+
+
+
+
+
     def _zone_disconnect_bluetooth(self) -> None:
         """私域开启时断开所有蓝牙连接并暂停蓝牙自动重连。
 
@@ -3637,6 +3493,63 @@ class AudioMixingNode:
             self.note("域开启：已断开 %d 个蓝牙连接（关闭域后保持关闭，需手动重新打开）" % closed)
         elif had_always:
             self.note("域开启：已关闭蓝牙常开接收端（关闭域后保持关闭，需手动重新打开）")
+
+    # ★ 第 5 阶段：域核心判定方法保留原入口，转发到 ZoneController。
+    def _zone_is_server(self) -> bool:
+        return self._zone_controller.is_server()
+
+    def _zone_on(self) -> bool:
+        return self._zone_controller.on()
+
+    def _zone_mode(self) -> str:
+        return self._zone_controller.mode()
+
+    def _zone_joined(self) -> bool:
+        return self._zone_controller.joined()
+
+    def _zone_in_domain(self) -> bool:
+        return self._zone_controller.in_domain()
+
+    def _zone_active(self) -> bool:
+        return self._zone_controller.active()
+
+    @staticmethod
+    def _zone_peer_enabled(peer: Any) -> bool:
+        return ZoneController.peer_enabled(peer)
+
+    def _zone_next_req(self, _prefix: str = "") -> int:
+        return self._zone_controller.next_req(_prefix)
+
+    def _zone_control_keys(self, node_id: str, name: str, host: str) -> list[str]:
+        return self._zone_controller.control_keys(node_id, name, host)
+
+    # ★ 第 5 阶段：域中继方法保留原入口，转发到 ZoneRelay。
+    def _zone_relay_subnets(self, refresh: bool = False):
+        return self._zone_relay.subnets(refresh=refresh)
+
+    def _zone_relay_host_keys(self, host: str):
+        return self._zone_relay.host_keys(host)
+
+    def _zone_relay_peer_keys(self, peer: Any):
+        return self._zone_relay.peer_keys(peer)
+
+    def _zone_peer_needs_relay(self, source: Any, target: Any) -> bool:
+        return self._zone_relay.peer_needs_relay(source, target)
+
+    def _zone_relay_members(self) -> list[Any]:
+        return self._zone_relay.members()
+
+    def _zone_relay_socket(self):
+        return self._zone_relay.relay_socket()
+
+    def _zone_relay_targets(self, source: Any) -> list[tuple[str, int]]:
+        return self._zone_relay.targets(source)
+
+    def _relay_domain_audio(self, pkt: Any, addr: tuple[str, int], channel: bool) -> None:
+        self._zone_relay.relay_audio(pkt, addr, channel)
+
+    def _zone_relay_tick(self) -> None:
+        self._zone_relay.tick()
 
     def _zone_disable_point_to_point_and_broadcast(self) -> None:
         """进入私域时真正关闭点对点与广播（不是临时屏蔽，退出私域后也保持关闭）。
@@ -3736,11 +3649,6 @@ class AudioMixingNode:
                 out.append(text)
         return out
 
-    def _zone_next_req(self, _prefix: str = "") -> int:
-        # 用毫秒时间戳当请求号：重启后也不会和上一轮的请求撞号。
-        self._zone_req_seq = max(int(self._zone_req_seq or 0) + 1,
-                                 int(time.time() * 1000) % 2000000000)
-        return int(self._zone_req_seq)
 
     def _zone_peer_rows(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -3803,15 +3711,6 @@ class AudioMixingNode:
                 for k in ("node_id", "host", "name", "device_id")}
         return bool(keys & wanted)
 
-    def _zone_control_keys(self, node_id: str, name: str, host: str) -> list[str]:
-        keys = [str(x or "").strip() for x in (node_id, name, host) if str(x or "").strip()]
-        rows = self._zone_peer_rows()
-        row = self._zone_find_row(rows, node_id) or (self._zone_find_row(rows, host) if host else None)
-        if row is not None:
-            for key in self._zone_row_keys(row):
-                if key not in keys:
-                    keys.append(key)
-        return keys
 
     def _zone_send(self, body: dict[str, Any], node_id: str = "", host: str = "",
                    audio_port: int = 0) -> bool:
@@ -4999,6 +4898,10 @@ class AudioMixingNode:
             self._zone_follow_theme()
         except Exception as exc:
             self._note_once('域内主题跟随出错（已忽略）：%s' % exc)
+        try:
+            self._zone_relay_tick()
+        except Exception as exc:
+            self._note_once('域中继名单广播出错（已忽略）：%s' % exc)
 
     def _broadcast_sources(self) -> list[str]:
         """广播真正允许使用的音源：配置清单里、扣除「已排除」的那些。
@@ -5046,13 +4949,8 @@ class AudioMixingNode:
 
     def effective_routes(self) -> list[dict[str, Any]]:
         """The table plus the synthesised channel rules (never persisted)."""
-        # ★ 2.75（用户第 2 条）：开启域或私域的设备都不支持点对点和广播 —— 域内自动互通，
-        #   只保留域的那两条合成规则；配置里的点对点路由一律不生效（进入域时也会清一次）。
-        if self._zone_active():
-            return self.channel_routes()
-        with self._routes_lock:
-            table = list(self.routes)
-        return self.channel_routes() + self._dedupe_routes(table)
+        # ★ 2.75（用户第 2 条）：开启域/私域时不走点对点与广播，只保留域合成规则。
+        return self._route_service.effective_routes()
 
     def broadcast_receiver_state(self) -> dict[str, Any]:
         """广播页的「谁在听 / 谁在播 / 本机有没有送出去」。
@@ -6556,6 +6454,44 @@ class AudioMixingNode:
                 self._zone_set_private_port(port)
             return
 
+        if typ == "ZONE_RELAY_CMD":
+            # ★ 2026-12-26：手机端域里显示的是跨网段中继出来的设备，它点「出声/音量」时
+            #   把指令发给本机（同时连着两张网的电脑），由本机转给真正的目标设备。
+            if not self._zone_in_domain():
+                return
+            try:
+                from_peer = self.registry.get(from_id) or self.registry.resolve(host)
+            except Exception:
+                from_peer = None
+            if from_peer is None or not self._zone_target_is_member(from_peer):
+                return
+            cmd = msg.get("cmd")
+            if not isinstance(cmd, dict):
+                return
+            inner_type = str(cmd.get("t") or "").strip().lower()
+            if inner_type not in ("zone_role", "zone_vol"):
+                return
+            to = str(msg.get("to") or "").strip()
+            if not to:
+                return
+            try:
+                target = self.registry.get(to)
+            except Exception:
+                target = None
+            if target is None or str(getattr(target, "node_id", "")) == self.node_id:
+                return
+            if not self._zone_target_is_member(target):
+                return
+            inner = dict(cmd)
+            # 目标设备只认它直接认识、且同域的设备；这里以本机身份转发，避免目标端
+            # 因为不认识原始手机而在 zone_role/zone_vol 校验里直接丢弃。
+            inner["from"] = self.node_id
+            inner["from_name"] = self.name
+            inner["req"] = self._zone_next_req("relay")
+            self._zone_send(inner, str(target.node_id), str(target.host),
+                            int(getattr(target, "audio_port", 0) or 0))
+            return
+
         if typ == "ZONE_ROLE":
             # ★ 2.54.3：允许同一域内任意设备把本机切到「出声 / 激活」（控制哪台设备出声哪台才出声）。
             if not self._zone_in_domain():
@@ -7348,9 +7284,9 @@ class AudioMixingNode:
         ★ 2026-12-20：私域激活时广播口承载私域全双工声音 —— 只收同一私域成员。
         '''
         if self._zone_active():
-            if not self._zone_peer_is_member(node_id):
-                return False
-            return not self._channel_peer_is_muted(node_id)
+            # ★ 2.59.21：域内声音互通只看「是不是同一域成员」，不受普通「听广播」留下的
+            #   逐设备静音名单影响；否则以前静音过的设备进同一域后会被整路拒收不出声。
+            return self._zone_peer_is_member(node_id)
         if not bool(self.config.listen):
             return False
         # ★ 2.54：域关闭（或普通听广播）时，不能听到任何打开域的设备（公域或私域）的声音。
@@ -7607,11 +7543,14 @@ class AudioMixingNode:
   `last_seen` 取最新的那台，避免同一 IP 上多条记录时取到旧的。
 '''
 
+        host = str(host or '').strip()
         if not host:
             return ''
         # ★ 2.46.29：不能在这里先 `resolve(host)` 并返回第一条精确匹配。
         #   resolve 的字典顺序可能让旧实例或手动占位先命中，使下面的“同 IP 取最新”
         #   永远执行不到。直接遍历全部记录，跳过 manual 占位，再按 last_seen 选择。
+        # ★ 2026-12-26：同一台设备的 USB / 有线 / Wi-Fi 可能各自发来音频包，来源 IP
+        #   不一定等于当前选中的 peer.host；必须把 peer.hosts 里的历史地址也认成同一台。
         try:
             peers = self.registry.all()
         except Exception:
@@ -7621,7 +7560,12 @@ class AudioMixingNode:
             oid = str(getattr(other, 'node_id', '') or '')
             if not oid or oid == self.node_id or oid.lower().startswith('manual:'):
                 continue
-            if str(getattr(other, 'host', '') or '') != str(host):
+            other_hosts = set()
+            for value in [getattr(other, 'host', '')] + list(getattr(other, 'hosts', None) or []):
+                text = str(value or '').strip()
+                if text:
+                    other_hosts.add(text)
+            if host not in other_hosts:
                 continue
             if best is None or float(getattr(other, 'last_seen', 0.0) or 0.0) > float(getattr(best, 'last_seen', 0.0) or 0.0):
                 best = other
@@ -9096,6 +9040,10 @@ class AudioMixingNode:
 
     def _multi_zone_source_configured(self) -> bool:
         for item in list(getattr(self.config, "multi_out_devices", None) or []):
+            # ★ 2.59.21：@zone 是「把本机声音送入域」的虚拟输出，不是本地播放端；
+            #   域接收不能经 @zone 再送回域（回环），它也不该让默认域播放端静音。
+            if str(item.get("device") or "").strip() == "@zone":
+                continue
             for src in (item.get("sources") or []):
                 if isinstance(src, dict) and str(src.get("kind") or "").strip().lower() == "zone":
                     return True
@@ -9214,7 +9162,11 @@ class AudioMixingNode:
                 srcs: list[dict[str, Any]] = []
                 for src in (it.get("sources") or []):
                     s = dict(src)
-                    if str(s.get("kind") or "").lower() == "mic":
+                    kind = str(s.get("kind") or "").strip().lower()
+                    # ★ 2.59.21：域接收不能接回 @zone 输出（会形成域内数字回环并把本地播放抢掉）。
+                    if kind == "zone" and str(it.get("device") or "").strip() == "@zone":
+                        continue
+                    if kind == "mic":
                         dev = str(s.get("device") or s.get("name") or "").strip()
                         if dev:
                             try:
@@ -9977,6 +9929,135 @@ class AudioMixingNode:
             entry["source"] = source
             entry["score"] = int(score)
         return signals
+
+    def overlay_items(self) -> list[dict[str, Any]]:
+        """★ 2.56：PC 迷你悬浮窗用的链路快照（每项一个小球）。
+
+        颜色：0 空心灰（未测到/无反馈）；1 绿；2 黄；3 红。
+        与 Android 2.103 同一口径：点对点只显示当前活动设备；域按成员逐个显示
+        （各设备链路不同）；只听显示广播源（无源灰“听”）；广播发送无逐听众反馈，
+        只给空心灰“播”，不编造红绿黄。信号分复用 engine.signals_state() 的实测证据
+        （正在收流 → RTT → 心跳，取最差）。
+        """
+        def color_of(score: Any) -> int:
+            try:
+                q = int(score)
+            except (TypeError, ValueError):
+                return 0
+            if q < 0:
+                return 0
+            if q >= 75:
+                return 1
+            if q >= 40:
+                return 2
+            return 3
+
+        try:
+            signals = self.signals_state() or {}
+        except Exception:
+            signals = {}
+        try:
+            rows = list(self.registry.snapshot() or [])
+        except Exception:
+            rows = []
+        by_id = {str(r.get("node_id") or ""): r for r in rows if r.get("node_id")}
+
+        def item_for(nid: str, name: str, prefix: str) -> dict[str, Any]:
+            row = by_id.get(nid) or {}
+            peer = None
+            try:
+                peer = self.registry.get(nid)
+            except Exception:
+                peer = None
+            label = str(row.get("name") or getattr(peer, "name", "") or name or nid)
+            if row:
+                online = bool(row.get("online", False))
+            elif peer is not None:
+                online = bool(getattr(peer, "online", False))
+            else:
+                online = False
+            color = 0
+            if not online:
+                color = 3
+            else:
+                entry = signals.get(nid) or {}
+                if entry.get("known"):
+                    color = color_of(entry.get("score"))
+                else:
+                    color = 0
+            return {"key": prefix + ":" + nid, "label": label, "color": color}
+
+        out: list[dict[str, Any]] = []
+        if self._zone_in_domain():
+            mode = self._zone_mode()
+            server = self._zone_is_server()
+            master = str(getattr(self.config, "zone_master", "") or "")
+            try:
+                zrows = self._zone_peer_rows()
+            except Exception:
+                zrows = []
+            for r in zrows:
+                if not r.get("zone_on") or self._zone_row_mode(r) == "":
+                    continue
+                rm = self._zone_row_mode(r)
+                if mode == "public":
+                    ok = (rm == "public")
+                elif server:
+                    ok = (rm == "private"
+                          and str(r.get("zone_master") or "") == self.node_id
+                          and int(r.get("zone_state") or 0) > 0)
+                else:
+                    ok = (rm == "private"
+                          and (str(r.get("node_id") or "") == master
+                               or (str(r.get("zone_master") or "") == master
+                                   and int(r.get("zone_state") or 0) > 0)))
+                if not ok:
+                    continue
+                nid = str(r.get("node_id") or "")
+                if nid:
+                    out.append(item_for(nid, str(r.get("name") or ""), "z"))
+            return out
+
+        if bool(getattr(self.config, "listen", False)):
+            added = False
+            try:
+                bcs = self.channel_broadcaster_state()
+            except Exception:
+                bcs = []
+            for b in bcs:
+                if not b.get("enabled", True):
+                    continue
+                if not (b.get("online") or b.get("listening")):
+                    continue
+                nid = str(b.get("node_id") or "")
+                if not nid:
+                    continue
+                out.append(item_for(nid, str(b.get("name") or ""), "l"))
+                added = True
+            if not added:
+                out.append({"key": "l:wait", "label": "听", "color": 0})
+        if bool(getattr(self.config, "broadcast", False)):
+            out.append({"key": "b:tx", "label": "播", "color": 0})
+
+        active: dict[str, str] = {}
+        try:
+            for _rid, peer, rule in self.desired_senders():
+                kind = str((rule or {}).get("kind") or "")
+                if kind in ("broadcast", "zone_broadcast", "zone_listen"):
+                    continue
+                nid = str(getattr(peer, "node_id", "") or "")
+                if nid:
+                    active[nid] = str(getattr(peer, "name", "") or "")
+        except Exception:
+            pass
+        try:
+            for nid in self._listening_peer_targets().keys():
+                active.setdefault(str(nid), "")
+        except Exception:
+            pass
+        for nid, name in active.items():
+            out.append(item_for(nid, name, "p"))
+        return out
 
     def _source_spec_for(self, rule: dict[str, Any]) -> dict[str, Any]:
         if rule.get("kind") == "zone_broadcast":
@@ -11352,7 +11433,7 @@ class AudioMixingNode:
             ids_now = [x for x in ids_now if x != did]
         self.config.bt_always = ids_now[:8]
         try:
-            self.config.save()
+            self.config.save(strict=True)
         except Exception as exc:
             msg = '保存蓝牙常开名单失败：%s' % exc
             out.update({'ok': False, 'note': msg, 'error': msg})

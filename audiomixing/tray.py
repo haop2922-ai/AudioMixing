@@ -25,8 +25,12 @@ WM_DESTROY = 0x0002
 WM_COMMAND = 0x0111
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
+WM_CONTEXTMENU = 0x007B
+WM_NULL = 0x0000
 WM_APP = 0x8000
 WM_TRAY = WM_APP + 1
+# ★ 2.59.13：第二次双击 exe 时，由新进程给正在运行的托盘窗口发这条消息，把原生窗口提到前台
+WM_SHOW_PANEL = WM_APP + 2
 NIM_ADD = 0x00000000
 NIM_MODIFY = 0x00000001
 NIM_DELETE = 0x00000002
@@ -43,6 +47,8 @@ ID_FIREWALL = 1004
 ID_QUIT = 1003
 ID_BUNDLE = 1006
 ID_RECOVER = 1007
+ID_OVERLAY = 1009
+ID_OVERLAY_MOVE = 1010
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -307,11 +313,16 @@ class FirewallError(RuntimeError):
         self.bat = bat
 
 
+def _runtime_state_dir() -> str:
+    """★ 2.59.20：放行批处理/结果不再写 %TEMP%，改用持久本地目录。"""
+    base = (os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+            or os.path.expanduser("~"))
+    return os.path.join(base, "Audio Mixing")
+
+
 def firewall_result_path() -> str:
     """放行批处理写回的完成标记（诊断页「一键修复」轮询用）。"""
-    import tempfile
-
-    return os.path.join(tempfile.gettempdir(), "audiomixing-firewall.result")
+    return os.path.join(_runtime_state_dir(), "firewall.result")
 
 
 def firewall_result_state() -> dict[str, str]:
@@ -323,6 +334,16 @@ def firewall_result_state() -> dict[str, str]:
     except OSError:
         return {"state": "pending", "detail": ""}
     upper = text.upper()
+    if upper.startswith("RUNNING:"):
+        key = text.split(":", 1)[1].strip().lower() if ":" in text else ""
+        labels = {
+            "clean": "正在清理旧版本防火墙规则…",
+            "del": "正在删除旧 TCP/UDP 规则…",
+            "tcp": "正在添加 TCP 放行规则…",
+            "udp": "正在添加 UDP 放行规则…",
+            "verify": "正在校验放行规则…",
+        }
+        return {"state": "running", "detail": labels.get(key, key or "正在放行…")}
     if upper.startswith("OK"):
         return {"state": "ok", "detail": ""}
     if upper.startswith("FAIL"):
@@ -349,60 +370,69 @@ def add_firewall_rules(*, strict: bool = False) -> str:
         系统没弹出确认窗口时也照样报成功，界面就是「点了没反应/无法一键修复」。
         现在严格模式（面板 /api/firewall）会把启动失败如实抛 FirewallError。
       · 用 cmd.exe /d /c 显式运行批处理，不依赖 .bat 文件关联。
-      · 批处理执行完写 %TEMP%\\audiomixing-firewall.result（OK / FAIL:rules），
+      · 批处理执行完写本地持久目录 firewall.result（OK / FAIL:rules），
         诊断页轮询它，成功后自动刷新，不再让用户自己猜有没有生效。
     """
-    import tempfile
-
     exe = _real_exe()
     result_path = firewall_result_path()
     try:
+        os.makedirs(os.path.dirname(result_path), exist_ok=True)
         if os.path.exists(result_path):
             os.remove(result_path)
     except OSError:
         pass
 
     # 不带 chcp：批处理文件用系统编码写，控制台保持系统编码，中文路径才不会变乱码
-    lines = ["@echo off", "setlocal"]
+    lines = ["@echo off", "setlocal", "title Audio Mixing Firewall"]
     lines.append('set "RESULT=%s"' % result_path)
     lines.append('del "%RESULT%" >nul 2>&1')
 
-    # ★ 2026-10-15 自查发现：规则绑**程序路径**，每换一版 exe 就要重新放行，旧规则会一直堆着。
-    #   2026-10-27 用户明确要求「直接清理旧版本规则」；★ 2.54.32：只删 Program 确实指向
-    #   本程序（audiomixing / audio mixing / 当前 exe）的规则，避免同名规则误删别的软件
-    #   （例如 Elgato WaveLink 的 WaveLink* 规则只在文件已不存在时才按旧名清理）。
-    #   刻意只用单引号（cmd 里双引号要转义，这个工程为引号踩过坑 —— 见上面那段说明）。
-    lines.append("echo 正在清理旧版本防火墙规则，并为当前程序重建 TCP/UDP ...")
+    # ★ 2026-12-24：旧写法对每条匹配规则单独跑一次 Get-NetFirewallApplicationFilter，
+    #   机器上规则/过滤器多时要 30 秒以上，窗口看起来像卡死；改为一次性取 ApplicationFilter
+    #   建 Hashtable 再匹配，实测 4 条旧规则机器上约 2 秒完成。
+    #   同时把步骤写入 RESULT（RUNNING:...），控制台打印 [1/5]..[5/5]，成功保留 8 秒结果再关闭。
+    lines.append('echo RUNNING:clean>"%RESULT%"')
+    lines.append("echo [1/5] Cleaning old firewall rules / 正在清理旧版本规则...")
     exe_ps = exe.replace("'", "''")
-    # ★ 2.54.30：连同 Windows 弹窗自动生成的 `audiomixing-<exe>.exe` 规则一起清，
-    #   否则每换一版就多两条自动规则，越堆越多且自检认不出。
     lines.append(
         'powershell -NoProfile -ExecutionPolicy Bypass -Command '
-        '"$cur = \'%s\'; '
+        '"$cur = \'%s\'; $app = @{}; '
+        'Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | '
+        'ForEach-Object { $app[$_.InstanceID] = [string]$_.Program }; '
         'Get-NetFirewallRule -ErrorAction SilentlyContinue | '
         'Where-Object { $_.DisplayName -like \'Audio Mixing*\' -or $_.DisplayName -like \'WaveLink*\' '
         '-or $_.DisplayName -like \'audiomixing*\' } | ForEach-Object { '
-        '$p = \'\'; try { $af = @($_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue '
-        '| Select-Object -First 1); if ($af.Count -gt 0) { $p = [string]$af[0].Program } } catch {}; '
+        '$p = [string]$app[$_.InstanceID]; if (-not $p) { $p = \'\' }; '
         '$b = [IO.Path]::GetFileName($p).ToLower(); '
         '$ours = ($p -ieq $cur) -or ($b -like \'audiomixing*\') -or ($b -like \'audio mixing*\') '
         '-or ($p -eq \'\' -and $_.DisplayName -like \'Audio Mixing*\'); '
         '$legacy = ($b -like \'wavelink*\') -and (-not [IO.File]::Exists($p)); '
         'if ($ours -or $legacy) { Remove-NetFirewallRule -Name $_.InstanceID -ErrorAction SilentlyContinue } }"'
         % exe_ps)
+    lines.append('echo RUNNING:del>"%RESULT%"')
+    lines.append("echo [2/5] Deleting old TCP/UDP rules / 正在删除旧规则...")
     for proto in ("TCP", "UDP"):
         name = "Audio Mixing " + proto
         lines.append('netsh advfirewall firewall delete rule name="%s" >nul 2>&1' % name)
         lines.append('netsh advfirewall firewall delete rule name="%s-out" >nul 2>&1' % name)
-        lines.append('netsh advfirewall firewall add rule name="%s" dir=in action=allow '
-                     'program="%s" protocol=%s enable=yes profile=any'
-                     % (name, exe, proto))
-        # ★ 2.54.32：每条 add 都检查退出码，失败立即标记 FAIL，避免旧规则还在时 show 校验假通过。
-        lines.append("if errorlevel 1 goto fw_fail")
-        lines.append('netsh advfirewall firewall add rule name="%s-out" dir=out action=allow '
-                     'program="%s" protocol=%s enable=yes profile=any'
-                     % (name, exe, proto))
-        lines.append("if errorlevel 1 goto fw_fail")
+    lines.append('echo RUNNING:tcp>"%RESULT%"')
+    lines.append("echo [3/5] Adding TCP rules / 正在添加 TCP 规则...")
+    lines.append('netsh advfirewall firewall add rule name="Audio Mixing TCP" dir=in action=allow '
+                 'program="%s" protocol=TCP enable=yes profile=any' % exe)
+    lines.append("if errorlevel 1 goto fw_fail")
+    lines.append('netsh advfirewall firewall add rule name="Audio Mixing TCP-out" dir=out action=allow '
+                 'program="%s" protocol=TCP enable=yes profile=any' % exe)
+    lines.append("if errorlevel 1 goto fw_fail")
+    lines.append('echo RUNNING:udp>"%RESULT%"')
+    lines.append("echo [4/5] Adding UDP rules / 正在添加 UDP 规则...")
+    lines.append('netsh advfirewall firewall add rule name="Audio Mixing UDP" dir=in action=allow '
+                 'program="%s" protocol=UDP enable=yes profile=any' % exe)
+    lines.append("if errorlevel 1 goto fw_fail")
+    lines.append('netsh advfirewall firewall add rule name="Audio Mixing UDP-out" dir=out action=allow '
+                 'program="%s" protocol=UDP enable=yes profile=any' % exe)
+    lines.append("if errorlevel 1 goto fw_fail")
+    lines.append('echo RUNNING:verify>"%RESULT%"')
+    lines.append("echo [5/5] Verifying rules / 正在校验规则...")
     lines.append('netsh advfirewall firewall show rule name="Audio Mixing TCP" '
                  '| findstr /C:"Audio Mixing TCP" >nul')
     lines.append("if errorlevel 1 goto fw_fail")
@@ -411,22 +441,28 @@ def add_firewall_rules(*, strict: bool = False) -> str:
     lines.append("if errorlevel 1 goto fw_fail")
     lines.append('echo OK>"%RESULT%"')
     lines.append("echo.")
-    lines.append("echo 已为下面这个程序放行入站与出站 TCP/UDP：")
+    lines.append("echo [OK] Done / 已为下面这个程序放行入站与出站 TCP/UDP：")
     lines.append("echo %s" % exe)
     lines.append("echo.")
     lines.append('netsh advfirewall firewall show rule name="Audio Mixing TCP" '
                  '| findstr /C:"Audio Mixing TCP"')
-    lines.append("timeout /t 2 /nobreak >nul")
+    lines.append("echo.")
+    lines.append("echo This window closes in 8 seconds / 本窗口 8 秒后自动关闭（面板也会提示结果）")
+    lines.append("timeout /t 8 /nobreak >nul")
     lines.append("exit /b 0")
     lines.append(":fw_fail")
     lines.append('echo FAIL:rules>"%RESULT%"')
     lines.append("echo.")
-    lines.append("echo [失败] 没有成功创建当前程序的入站规则；请确认管理员确认窗口点了「是」，"
-                 "仍失败请用管理员身份重新运行本脚本。")
+    lines.append("echo [FAIL] No inbound rules were created / 没有成功创建当前程序的入站规则；"
+                 "请确认管理员确认窗口点了「是」，仍失败请用管理员身份重新运行本脚本。")
     lines.append("pause")
     lines.append("exit /b 1")
 
-    path = os.path.join(tempfile.gettempdir(), "audiomixing-firewall.bat")
+    try:
+        os.makedirs(_runtime_state_dir(), exist_ok=True)
+    except OSError:
+        pass
+    path = os.path.join(_runtime_state_dir(), "firewall.bat")
     text = "\r\n".join(lines) + "\r\n"
     try:
         with open(path, "w", encoding="mbcs", errors="replace") as fh:
@@ -535,9 +571,16 @@ def recover_audio(address: str) -> None:
 class Tray:
     """托盘图标与它的菜单。必须在主线程跑消息循环。"""
 
-    def __init__(self, address: str, on_quit) -> None:
+    def __init__(self, address: str, on_quit, on_toggle_overlay=None,
+                 overlay_enabled=None, on_toggle_overlay_move=None,
+                 overlay_move_enabled=None, on_ready=None) -> None:
         self.address = address.rstrip("/")
         self.on_quit = on_quit
+        self.on_toggle_overlay = on_toggle_overlay
+        self.overlay_enabled = overlay_enabled
+        self.on_toggle_overlay_move = on_toggle_overlay_move
+        self.overlay_move_enabled = overlay_move_enabled
+        self.on_ready = on_ready
         self.user32 = ctypes.windll.user32
         self.shell32 = ctypes.windll.shell32
         self.kernel32 = ctypes.windll.kernel32
@@ -572,6 +615,11 @@ class Tray:
         u.TrackPopupMenu.restype = wintypes.BOOL
         u.GetCursorPos.argtypes = [c_void_p]
         u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        # ★ 2026-12-27 修复：菜单关闭后补发 WM_NULL，按 Win32 推荐做法解除菜单模态；
+        # 同时在 WndProc 里兼容 WM_CONTEXTMENU 并掩码取低 16 位事件号。
+        if hasattr(u, "PostMessageW"):
+            u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                       wintypes.WPARAM, wintypes.LPARAM]
         u.DestroyMenu.argtypes = [wintypes.HANDLE]
         u.DestroyWindow.argtypes = [wintypes.HWND]
         u.PostQuitMessage.argtypes = [c_int]
@@ -601,10 +649,15 @@ class Tray:
                                      wintypes.WPARAM, wintypes.LPARAM)
 
         def handler(hwnd, msg, wparam, lparam):
+            if msg == WM_SHOW_PANEL:
+                # ★ 2.59.13：第二次双击 exe → 运行中的实例把自己的原生窗口提到最前面。
+                _open_panel(self.address, "")
+                return 0
             if msg == WM_TRAY:
-                if lparam == WM_LBUTTONDBLCLK:
+                event = int(lparam) & 0xFFFF
+                if event == WM_LBUTTONDBLCLK:
                     _open_panel(self.address, "monitor")
-                elif lparam == WM_RBUTTONUP:
+                elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
                     self._show_menu(hwnd)
                 return 0
             if msg == WM_COMMAND:
@@ -623,6 +676,20 @@ class Tray:
                                      args=(self.address,), daemon=True).start()
                 elif cmd == ID_FIREWALL:
                     add_firewall_rules()
+                elif cmd == ID_OVERLAY:
+                    cb = self.on_toggle_overlay
+                    if callable(cb):
+                        try:
+                            cb()
+                        except Exception:
+                            pass
+                elif cmd == ID_OVERLAY_MOVE:
+                    cb = self.on_toggle_overlay_move
+                    if callable(cb):
+                        try:
+                            cb()
+                        except Exception:
+                            pass
                 elif cmd == ID_QUIT:
                     self._remove_icon()
                     try:
@@ -690,6 +757,22 @@ class Tray:
         self.user32.AppendMenuW(menu, MF_STRING, ID_DIAGNOSE, "查看诊断报告")
         self.user32.AppendMenuW(menu, MF_STRING, ID_BUNDLE, "导出诊断包（zip）")
         self.user32.AppendMenuW(menu, MF_STRING, ID_RECOVER, "恢复声音（重开播放端）")
+        if callable(self.on_toggle_overlay):
+            try:
+                on = bool(self.overlay_enabled()) if callable(self.overlay_enabled) else False
+            except Exception:
+                on = False
+            self.user32.AppendMenuW(
+                menu, MF_STRING, ID_OVERLAY,
+                "关闭迷你悬浮窗（点击穿透）" if on else "开启迷你悬浮窗（点击穿透）")
+        if callable(self.on_toggle_overlay_move):
+            try:
+                moving = bool(self.overlay_move_enabled()) if callable(self.overlay_move_enabled) else False
+            except Exception:
+                moving = False
+            self.user32.AppendMenuW(
+                menu, MF_STRING, ID_OVERLAY_MOVE,
+                "恢复点击穿透（位置已调整）" if moving else "调整浮窗位置（关闭鼠标穿透）")
         self.user32.AppendMenuW(menu, MF_STRING, ID_FIREWALL, "放行防火墙并清理旧规则（需管理员）")
         self.user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         self.user32.AppendMenuW(menu, MF_STRING, ID_QUIT, "停止服务并退出")
@@ -698,6 +781,11 @@ class Tray:
         # 菜单关闭前要有人 SetForegroundWindow，否则点别处菜单不消失
         self.user32.SetForegroundWindow(hwnd)
         self.user32.TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, None)
+        try:
+            if hasattr(self.user32, "PostMessageW"):
+                self.user32.PostMessageW(hwnd, WM_NULL, 0, 0)
+        except Exception:
+            pass
         self.user32.DestroyMenu(menu)
 
     # -- 对外 -------------------------------------------------------------
@@ -708,6 +796,11 @@ class Tray:
             return False
         if not self._add_icon():
             return False
+        if callable(self.on_ready):
+            try:
+                self.on_ready()
+            except Exception:
+                pass
         msg = wintypes.MSG()
         while self.user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             self.user32.TranslateMessage(ctypes.byref(msg))

@@ -43,6 +43,16 @@ EXCLUDE_DIRS = {
 EXCLUDE_FILES = (
     "*.apk", "*.pyc", "*.pyo", "*.exe", "*.dll", "*.log", "*.zip",
     "local.properties", "_buildmeta.py", "*.idsig", "*.jks", "*.keystore",
+    "audiomixing_mcp.README.md", "更新说明-*.md",
+)
+
+# 文档只收 docs/ 下 5 份入口 md（旧 docs/images 已清理，缺失时自动跳过）；其余散文件不再进包。
+DOC_FILES = (
+    "使用说明.md",
+    "开发与设计.md",
+    "BUG修复明细.md",
+    "根因库与防复发清单.md",
+    "版本分类与索引.md",
 )
 
 
@@ -97,9 +107,9 @@ def main() -> int:
         add_tree(zf, ROOT / "tests", "电脑端/tests")
         add_tree(zf, ROOT / "tools", "电脑端/tools")
         add_tree(zf, ROOT / "android", "手机端")
-        add_tree(zf, ROOT / "docs", "文档", {".md"})
-        for name in ("README.md", "README.en.md"):
-            zf.write(ROOT / name, "文档/" + name)
+        for name in DOC_FILES:
+            zf.write(ROOT / "docs" / name, "文档/" + name)
+        add_tree(zf, ROOT / "docs" / "images", "文档/images", {".gif", ".png", ".jpg", ".jpeg", ".svg"})
 
     # 自检：start.bat 的三级回退所需的启动器必须在包里
     with zipfile.ZipFile(out) as zf:

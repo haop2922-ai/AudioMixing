@@ -329,8 +329,16 @@ android {
         //      缺录音权限、缺共享屏幕读取且无可用无线调试、域未打开、本机已主持私域等）；
         //   ③ 定位权限不再出现在任何自动请求链路：只放权限页；仅在存在指定 WiFi 名称规则且缺权限/
         //      定位未开时提醒该自动化无法生效；其他自动化用逐条阻塞原因解释。
-        versionCode 129
-        versionName "2.100"
+        // ★ 2.105：提升侧边浮窗清晰度（更大球体/描边/字号、更深胶囊底、更大圆角），仍点击穿透。
+        // ★ 2.104：浮窗可见性加固——设置页明确显示“权限/开关/当前活动链路数”。
+        // ★ 2.103：可选后台链路小浮窗——设置页手动开关（默认关）+ 不透明度 30%~100%；
+        //   仅后台+有活动链路+未锁屏显示，点击穿透（FLAG_NOT_TOUCHABLE）；新增可选 SYSTEM_ALERT_WINDOW 权限。
+        // ★ 2.109：首次启动显示一次精简版《使用须知》（同意后才启动引擎/服务，不同意退出）；
+        //   设置页底部加入完整长文《使用须知》卡片；Android 端不做赞助/捐赠入口、不做 48 小时计时与弹窗。
+        // 2.115：所有局域网链路断开满 2 秒时点对点/广播自动停止 + 局域网恢复后清除域自动退出旧提示。
+        // 2.116：手机悬浮窗贴边自动隐藏为设备状态小圆点边条，触摸/悬停附近弹出完整浮窗（无论是否点击穿透）。
+        versionCode 145
+        versionName "2.116"
         // ★ 2026-12-10：2.32（对应电脑端 2.47.0）。界面与协议沿用 2.31.13，
         //   版本号用于把「2.47 这一轮交付」和之前的 2.31.x 明确分开。
         // ★ 2026-12-15：2.36（对应电脑端 2.48.1）。
@@ -392,7 +400,7 @@ android {
         //   ① 设置里不再让手机自己选外观/主题色；连上电脑后按电脑信标里的 theme
         //      套用亮暗 + 预设色/自定义两色 + 渐变（和电脑面板同一套颜色算法）；
         //   ② 电脑改主题后 2 秒内自动跟随并重建界面。
-        buildConfigField "String", "BUILD_TAG", "\"b20261224e\""
+        buildConfigField "String", "BUILD_TAG", "\"b20261227d\""
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -419,4 +427,40 @@ dependencies {
     implementation 'io.github.jaredmdobson:concentus:1.0.2'
     // ★ 2.65：NectarLink 同款 Elevated（无线调试 shell 助手）路线的基础库：纯 Java ADB 配对/连接。
     implementation 'com.github.MuntashirAkon:libadb-android:3.1.1'
+}
+
+// ★ 2026-12-27 审计修复：六个纯 JVM 自检类是 main() 入口，不是 JUnit 用例，
+//   直接跑 testDebugUnitTest 只会报 0 tests 却 BUILD SUCCESSFUL。这里用 JavaExec
+//   把它们真正接入 Gradle：退出码非 0（失败）会让构建失败，testDebugUnitTest 也会先跑它们。
+def jvmSelfTestClasses = [
+        'HostGateTest',
+        'ProtoTest',
+        'UsageNoticeTest',
+        'AutomationSharePolicyTest',
+        'WifiAutomationTrackerTest',
+        'NetPickTest',
+]
+def jvmSelfTestTasks = jvmSelfTestClasses.collect { shortName ->
+    tasks.register("run${shortName}", JavaExec) {
+        group = 'verification'
+        description = "运行纯 JVM 自检 ${shortName}"
+        dependsOn 'compileDebugJavaWithJavac', 'compileDebugUnitTestJavaWithJavac'
+        mainClass.set("com.audiomixing.app.${shortName}")
+        systemProperty 'file.encoding', 'UTF-8'
+        classpath = files({
+            tasks.getByName('compileDebugJavaWithJavac').destinationDirectory.get().asFile
+        }, {
+            tasks.getByName('compileDebugUnitTestJavaWithJavac').destinationDirectory.get().asFile
+        }, {
+            android.bootClasspath
+        })
+    }
+}
+tasks.register('runAndroidJvmSelfTests') {
+    group = 'verification'
+    description = '运行全部 6 个 Android 纯 JVM 自检类；任一失败则构建失败'
+    dependsOn jvmSelfTestTasks
+}
+tasks.matching { it.name == 'testDebugUnitTest' }.configureEach {
+    dependsOn 'runAndroidJvmSelfTests'
 }

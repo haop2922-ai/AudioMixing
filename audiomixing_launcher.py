@@ -19,6 +19,7 @@ import platform
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.request
@@ -254,6 +255,12 @@ def panel_allowed(env: dict[str, str]) -> bool:
     return not env.get("AUDIOMIXING_HOME")
 
 
+def headless_requested(env: dict[str, str]) -> bool:
+    """真无界面模式：不建原生窗、不开 Edge、不启托盘与悬浮窗，只保留引擎与 HTTP API。"""
+    return str(env.get("AUDIOMIXING_HEADLESS") or "").strip().lower() not in (
+        "", "0", "false", "off", "no")
+
+
 def _close_window(handle: int) -> None:
     if not handle or sys.platform != "win32":
         return
@@ -275,6 +282,70 @@ def _dedupe_panel_windows() -> int:
         _close_window(handle)
     _log("已关闭 %d 个重复面板窗（保留最上面一个）" % len(extra))
     return len(extra)
+
+
+def _port_accepting(port: int, timeout: float = 0.25) -> bool:
+    """本机这个 TCP 端口现在有没有人在监听。
+
+    ★ 2.59.12 启动提速：正常没有旧实例时 127.0.0.1:端口 会立刻连接被拒，
+    不用再起一次 `netstat` 子进程去查占用者；只有真有人在听才去查 PID 接管。
+    """
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.settimeout(max(0.05, float(timeout)))
+            return s.connect_ex(("127.0.0.1", int(port))) == 0
+        finally:
+            s.close()
+    except OSError:
+        return False
+
+
+def _any_edge_process() -> bool:
+    """本机是否存在 msedge.exe 进程（原生 Toolhelp 快照，几毫秒）。"""
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return True
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if str(entry.szExeFile or "").lower() == "msedge.exe":
+                    return True
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            return False
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return True
 
 
 def _port_owner(port: int) -> int:
@@ -587,7 +658,7 @@ def _wait_for_monitor_window(seconds: float) -> bool:
                 return True
         except Exception:
             return True
-        time.sleep(0.7)
+        time.sleep(0.25)
     return False
 
 
@@ -631,6 +702,30 @@ def _close_panel_windows() -> int:
 
 
 _MONITOR_LOCK_NAME = "Local\\AudioMixing-Monitor-Open"
+# ★ 2.59.13：当前进程里的 WebView2 原生窗口控制器（由 run_service 创建；不在服务进程里时为 None）。
+_NATIVE_PANEL = None
+_WM_SHOW_PANEL = 0x8002
+
+
+def _signal_running_instance_show() -> bool:
+    """服务已在运行但没有可见窗口（被收进托盘）时，通知它的托盘窗口把原生窗口显示出来。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.restype = ctypes.c_void_p
+        user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        hwnd = user32.FindWindowW("AudioMixingTrayWnd", "Audio Mixing")
+        if not hwnd:
+            return False
+        user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
+                                        ctypes.c_size_t]
+        user32.PostMessageW(hwnd, _WM_SHOW_PANEL, 0, 0)
+        return True
+    except Exception:
+        return False
 
 
 def _acquire_monitor_open_lock(timeout_ms: int = 15000) -> int:
@@ -686,6 +781,10 @@ def _monitor_process_exists() -> bool:
     """
     if sys.platform != "win32":
         return False
+    # ★ 2.59.12 启动提速：本机根本没有 msedge.exe 时，不可能有面板进程，直接返回；
+    #   只有 Edge 真在运行时才需要 PowerShell 查命令行（省掉常规启动的 0.2~0.8 秒）。
+    if not _any_edge_process():
+        return False
     script = (
         "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
         "Where-Object { $_.CommandLine -like '*panel-profile*' -and "
@@ -704,14 +803,18 @@ def _monitor_process_exists() -> bool:
 def open_monitor(address: str, page: str = "monitor") -> None:
     """打开/提到监控窗。同一时刻只允许一个进程真正去开，避免窗口无限堆叠。
 
-    ★ 2026-10-26 用户现场：任务栏里堆了十几个「Audio Mixing 监控」。
-      原因有三层：
-        1. 服务已就绪、但监控窗还没出现的那几秒里，多个双击实例各开一次；
-        2. 窗口检查用了精确标题，切到控制台/诊断就失配；
-        3. 托盘双击走的是另一条 `_open_url`，完全绕过去重。
-      这一版用跨进程锁串行化“检查 → 打开 → 等窗口”，并加进程级兜底：
-      只要已经有一个带 panel-profile 的 Edge 应用进程，就绝不再开新窗。
+    ★ 2.59.13：本进程有 WebView2 原生窗口时，直接由它显示/切页；
+      只有拿不到原生窗口（老端/回退/单测）才走原来的 Edge 应用模式。
     """
+    panel = _NATIVE_PANEL
+    if panel is not None:
+        try:
+            panel.show(page)
+            return
+        except Exception as exc:
+            _log("原生窗口显示失败，退回 Edge 应用模式: %s" % exc)
+    # 以下是旧的 Edge 应用模式兜底/兼容路径（2.59.13 前的老逻辑保留）：
+    #   跨进程锁串行化“检查 → 打开 → 等窗口”，并加进程级兜底，避免重复窗口。
     if sys.platform == "win32":
         lock = _acquire_monitor_open_lock(15000)
         if not lock:
@@ -827,7 +930,7 @@ def _existing_node_address(port: int | None = None) -> str:
     port = int(port or _configured_web_port())
     try:
         with urllib.request.urlopen("http://127.0.0.1:%d/healthz" % port,
-                                    timeout=2.5) as resp:
+                                    timeout=1.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return ""
@@ -843,6 +946,26 @@ def _existing_node_address(port: int | None = None) -> str:
 
 def run_service() -> int:
     """起节点并打开监控窗，自己不占窗口。"""
+    global _NATIVE_PANEL
+    _NATIVE_PANEL = None
+    overlay_holder = {"obj": None}
+    usage_tracker = None
+    headless = headless_requested(dict(os.environ))
+    if headless:
+        os.environ["AUDIOMIXING_HEADLESS"] = "1"
+    t_begin = time.perf_counter()
+    t_last = [t_begin]
+
+    def _phase(name: str) -> None:
+        """★ 2.59.12：把启动各阶段耗时写进 launcher.log，方便定位“打开慢在哪一段”。"""
+        now = time.perf_counter()
+        try:
+            _log("启动耗时: %s %d ms（累计 %d ms）"
+                 % (name, int((now - t_last[0]) * 1000), int((now - t_begin) * 1000)))
+        except Exception:
+            pass
+        t_last[0] = now
+
     try:
         from audiomixing.config import Config
         from audiomixing.engine import AudioMixingNode
@@ -870,19 +993,22 @@ def run_service() -> int:
                 "保存后重启手机 App。音频端口由信标自动协商，不需要手填。"
                 % (cfg.web_port, cfg.audio_port, cfg.discovery_port, cfg.discovery_port)
             )
+        _phase("导入模块与配置/端口检查")
         port = int(cfg.web_port)
         wanted_port = port
         node = AudioMixingNode(cfg, audio_port=cfg.audio_port,
                             discovery_port=cfg.discovery_port, simulate=False)
         # ★ 2026-11-01 用户：「修改端口号后自动重启」—— 桌面形态无参数重启，
         #   启动器会重新读配置、按新端口开面板窗口。
-        ui = WebUI(node, host="0.0.0.0", port=port, restart_argv=[])
+        # 无界面模式默认只监听本机回环；需要局域网访问时由用户显式用 serve --host 指定。
+        ui = WebUI(node, host=("127.0.0.1" if headless else "0.0.0.0"),
+                   port=port, restart_argv=[])
+        _phase("构造引擎/面板对象")
         node.start()
-        # 面板上"声音大小"那根条 / 圆心那个百分比来自**直读当前输出设备**的电平表 ——
-        # 手机走蓝牙进来时，播放可能由 Windows 或其他程序完成，本工具那条路不一定有数据；
-        # 直读输出设备仍然能看到"现在到底有没有声音"。
-        node.enable_output_meter()
+        _phase("启动引擎（收发/发现/设备/路由）")
+        # ★ 2.59.12 启动提速：开始监听面板端口后**先开监控窗**，非首屏工作全部后置。
         port = int(ui.start() or port)
+        _phase("启动网页面板服务")
         if port != wanted_port:
             # ★ 2026-10-26：WebUI 在 17800 被占时会悄悄往 17801/17802 顺延，但
             #   node.start() 里的信标已经拿着 17800 广播出去了（手机/另一台电脑
@@ -910,18 +1036,88 @@ def run_service() -> int:
         #   绝不能拿来当本机窗口的地址。
         address = "http://127.0.0.1:%d" % port
         _log("服务已启动 %s" % address)
+        # ★ 2.59.15：按实际运行时间累计电脑端使用时长（只写本地 ui_state.json）。
+        if not headless:
+            try:
+                from audiomixing import usernotice as _usernotice
+
+                usage_tracker = _usernotice.UsageTracker()
+                usage_tracker.start()
+            except Exception as exc:
+                _log("使用时长统计启动失败: %s" % exc)
+        # 面板上"声音大小"那根条 / 圆心那个百分比来自**直读当前输出设备**的电平表 ——
+        # 手机走蓝牙进来时，播放可能由 Windows 或其他程序完成，本工具那条路不一定有数据；
+        # 直读输出设备仍然能看到"现在到底有没有声音"。
+        # ★ 2.59.12：放到后台线程初始化，不挡住监控窗出现。
+        def _meter_init() -> None:
+            try:
+                node.enable_output_meter()
+            except Exception as exc:
+                _log("输出电平表初始化失败: %s" % exc)
+
+        try:
+            threading.Thread(target=_meter_init, name="audiomixing-meter-init",
+                             daemon=True).start()
+        except Exception:
+            _meter_init()
+        # ★ 2.59.13：优先用 WebView2 原生桌面窗口（不再另开 Edge 应用窗口）；
+        #   拿不到 WebView2/pywebview 时才回退到旧的 Edge 应用模式。
         # ★ Q1（2026-11-16）：自检/沙箱进程不弹面板 —— 否则每跑一次验证就在
         #   用户桌面上多留一个指向临时端口的窗口。
-        if panel_allowed(dict(os.environ)):
-            # ★ 2026-12-18 用户：「打开软件第一界面还是老版监控视角」——
-            #   启动就进控制台（新界面），监控已经在控制台里，不再先弹独立监控页。
-            open_monitor(address, page="")
+        allow_panel = panel_allowed(dict(os.environ)) and not headless
+        native_panel = None
+        panel_ok = False
+        if allow_panel:
+            try:
+                from audiomixing.native_window import NativePanel
+
+                native_panel = NativePanel(
+                    address, _panel_url, title="乐桥AUDIO MIXING", logger=_log,
+                    on_loaded=lambda: _phase("打开原生监控窗（页面加载完成）"))
+                panel_ok = bool(native_panel.create(""))
+                if panel_ok:
+                    _log("已请求打开原生监控窗（WebView2）")
+                else:
+                    _log("原生窗口创建失败，退回 Edge 应用模式")
+            except Exception as exc:
+                _log("原生窗口初始化失败，退回 Edge 应用模式: %s" % exc)
+                native_panel = None
+                panel_ok = False
         else:
-            _log("自检/沙箱进程：跳过自动打开面板窗")
+            _log("无界面/自检/沙箱进程：跳过自动打开面板窗")
+
+        def _start_overlay() -> None:
+            try:
+                from audiomixing import mini_overlay as overlay_module
+
+                obj = overlay_module.start(node)
+                overlay_holder["obj"] = obj
+                _log("迷你悬浮窗控制器已启动")
+                _phase("初始化迷你悬浮窗")
+            except Exception as exc:
+                _log("迷你悬浮窗初始化失败: %s" % exc)
+
+        stop_lock = threading.RLock()
+        stopped = {"v": False}
 
         def stop_everything() -> None:
-            """托盘菜单里选退出时走这里：先停服务，再结束进程。"""
+            """托盘菜单里选退出（或窗口关闭且无托盘）时走这里：先停服务，再结束进程。"""
+            with stop_lock:
+                if stopped["v"]:
+                    return
+                stopped["v"] = True
             _log("从托盘退出")
+            if usage_tracker is not None:
+                try:
+                    usage_tracker.stop()
+                except Exception as exc:
+                    _log("停止使用时长统计失败: %s" % exc)
+            try:
+                overlay = overlay_holder["obj"]
+                if overlay is not None:
+                    overlay.stop()
+            except Exception as exc:
+                _log("停止迷你悬浮窗失败: %s" % exc)
             try:
                 ui.stop()
             except Exception as exc:
@@ -941,22 +1137,149 @@ def run_service() -> int:
                      % (result.get("count", 0), len(result.get("failed") or [])))
             except Exception as exc:
                 _log("挂断蓝牙连接失败: %s" % exc)
-            # 退出就该退干净：把程序自己开的窗口也关掉，
-            # 否则图标没了、声音停了，窗口还留在桌面上。
-            _close_panel_windows()
+            # 有原生窗口就关它，让主线程的 webview 消息循环返回；
+            # 只有回退到旧 Edge 窗口时才需要去关 Edge 面板窗。
+            if native_panel is not None:
+                try:
+                    native_panel.close()
+                except Exception as exc:
+                    _log("关闭原生窗口失败: %s" % exc)
+            elif not headless:
+                _close_panel_windows()
+
+        # ★ 2.59.14：设置页「卸载」确认后由它停服务/关原生窗口；卸载器等本进程退出再删文件。
+        try:
+            ui.api.on_uninstall_exit = stop_everything
+            ui.api.on_exit_request = stop_everything
+        except Exception:
+            pass
+
+        def _overlay_on() -> bool:
+            return bool(getattr(node.config, "mini_overlay", False))
+
+        def _toggle_overlay() -> None:
+            node.config.mini_overlay = not bool(getattr(node.config, "mini_overlay", False))
+            if not node.config.mini_overlay:
+                node.config.mini_overlay_interactive = False
+            try:
+                node.config.save()
+            except Exception as exc:
+                _log("保存迷你悬浮窗开关失败: %s" % exc)
+            _log("迷你悬浮窗: %s" % ("开" if node.config.mini_overlay else "关"))
+
+        def _overlay_move_on() -> bool:
+            return bool(getattr(node.config, "mini_overlay_interactive", False))
+
+        def _toggle_overlay_move() -> None:
+            want = not bool(getattr(node.config, "mini_overlay_interactive", False))
+            node.config.mini_overlay_interactive = want
+            if want:
+                node.config.mini_overlay = True
+            try:
+                node.config.save()
+            except Exception as exc:
+                _log("保存浮窗位置调整开关失败: %s" % exc)
+            _log("迷你悬浮窗位置调整(关闭点击穿透): %s" % ("开" if want else "关"))
+
+        if headless:
+            _log("无界面模式：不创建窗口/托盘/悬浮窗，仅提供引擎与 /api/v1")
+            try:
+                while not stopped["v"]:
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                pass
+            stop_everything()
+            return 0
 
         # 托盘图标是唯一的控制入口：程序没有窗口，所以必须有个地方能停它。
         # ★ 2026-10-26：把 open_monitor 直接注入给托盘，冻结包里不靠 import 主模块。
         from audiomixing import tray as tray_module
 
         tray_module.set_panel_opener(open_monitor)
-        tray = tray_module.Tray(address, on_quit=stop_everything)
+        if panel_ok:
+            # ── 原生窗口模式：主线程跑 WebView2 消息循环，托盘放到后台线程 ──
+            _NATIVE_PANEL = native_panel
+            native_panel.set_tray_available(False)
+            # 浮窗与托盘都在后台准备，不挡窗口消息循环启动
+            threading.Thread(target=_start_overlay, name="audiomixing-overlay-init",
+                             daemon=True).start()
+
+            def _run_tray() -> None:
+                try:
+                    tray = tray_module.Tray(
+                        address, on_quit=stop_everything,
+                        on_toggle_overlay=_toggle_overlay,
+                        overlay_enabled=_overlay_on,
+                        on_toggle_overlay_move=_toggle_overlay_move,
+                        overlay_move_enabled=_overlay_move_on,
+                        on_ready=lambda: (
+                            _log("托盘图标已显示"),
+                            native_panel.set_tray_available(True)))
+                    _log("准备在托盘中显示图标")
+                    if tray.run():
+                        _log("托盘图标已退出")
+                    else:
+                        _log("托盘不可用，退化为仅窗口模式")
+                except Exception as exc:
+                    _log("托盘线程异常: %s" % exc)
+
+            tray_thread = threading.Thread(target=_run_tray, name="audiomixing-tray", daemon=True)
+            tray_thread.start()
+            _phase("创建原生窗口与托盘")
+            _log("开始运行原生窗口消息循环")
+            run_ok = native_panel.run()
+            _phase("原生窗口关闭")
+            if not run_ok and not stopped["v"]:
+                # 原生窗口消息循环没能起来（例如 WebView2 控件初始化失败）：退回 Edge 应用窗口，
+                # 保持程序可用，托盘线程继续负责退出。
+                _log("原生窗口消息循环失败，退回 Edge 应用模式")
+                try:
+                    open_monitor(address, page="")
+                except Exception as exc:
+                    _log("退回 Edge 应用模式失败: %s" % exc)
+                try:
+                    while not stopped["v"] and tray_thread.is_alive():
+                        time.sleep(0.5)
+                except KeyboardInterrupt:
+                    pass
+            try:
+                if not stopped["v"]:
+                    stop_everything()
+            except Exception:
+                pass
+            try:
+                _NATIVE_PANEL = None
+            except Exception:
+                pass
+            return 0
+
+        # ── 回退路径：没有 WebView2 原生窗口时，沿用旧的 Edge 应用模式 + 主线程托盘 ──
+        if allow_panel:
+            open_monitor(address, page="")
+            _phase("打开监控窗")
+        _start_overlay()
+        tray = tray_module.Tray(address, on_quit=stop_everything,
+                                on_toggle_overlay=_toggle_overlay,
+                                overlay_enabled=_overlay_on,
+                                on_toggle_overlay_move=_toggle_overlay_move,
+                                overlay_move_enabled=_overlay_move_on)
         _log("准备在托盘中显示图标")
         if tray.run():
             _log("托盘图标已退出，进程结束")
+            try:
+                if overlay_holder["obj"] is not None:
+                    overlay_holder["obj"].stop()
+            except Exception:
+                pass
             return 0
         _log("托盘不可用，退化为无界面常驻")
     except Exception:
+        try:
+            overlay = overlay_holder["obj"]
+            if overlay is not None:
+                overlay.stop()
+        except Exception:
+            pass
         detail = traceback.format_exc()
         # 端口被占是最常见的一种：另一个实例已经在这个端口上跑着，
         # 这时不该报错，而应该打开那个实例的监控窗然后安静退出。
@@ -974,6 +1297,13 @@ def run_service() -> int:
             time.sleep(3600)
     except KeyboardInterrupt:
         _log("收到中断，退出")
+    finally:
+        try:
+            overlay = overlay_holder["obj"]
+            if overlay is not None:
+                overlay.stop()
+        except Exception:
+            pass
     return 0
 
 
@@ -1042,6 +1372,8 @@ def _main(argv: list[str] | None = None) -> int:
             if handle:
                 _log("服务在跑（v%s），监控窗已存在，提到最前面" % running_version)
                 _raise_window(handle)
+            elif _signal_running_instance_show():
+                _log("服务在跑（v%s），已通知运行中的原生窗口显示" % running_version)
             else:
                 _log("服务在跑（v%s），打开控制台" % running_version)
                 open_monitor("http://127.0.0.1:%d" % web_port, page="")
@@ -1052,6 +1384,8 @@ def _main(argv: list[str] | None = None) -> int:
         if handle:
             _log("服务在跑（读不到版本），提窗")
             _raise_window(handle)
+        elif _signal_running_instance_show():
+            _log("服务在跑（读不到版本），已通知运行中的原生窗口显示")
         else:
             _log("服务在跑（读不到版本），打开控制台")
             open_monitor("http://127.0.0.1:%d" % web_port, page="")
@@ -1066,8 +1400,9 @@ def _main(argv: list[str] | None = None) -> int:
                      "再重新打开。")
         return 1
 
-    # 服务不在跑：这里可能是上一轮留下的无界面进程占着端口
-    if _stop_port_owner(web_port):
+    # 服务不在跑：这里可能是上一轮留下的无界面进程占着端口。
+    # ★ 2.59.12：先快速探一下端口有没有人在听，没人在听就不起 netstat 子进程。
+    if _port_accepting(web_port) and _stop_port_owner(web_port):
         time.sleep(4.0)
 
     return run_service()
@@ -1081,6 +1416,13 @@ def main(argv: list[str] | None = None) -> int:
     if "--mcp" in raw:
         from audiomixing.mcp_server import run_mcp
         return run_mcp()
+    # ★ 2.59.13：冻结构建自检 WebView2 原生窗口（不触碰配置/单实例锁/正在运行的旧版）
+    if "--webview-selftest" in raw:
+        from audiomixing.native_window import run_selftest
+        idx = raw.index("--webview-selftest")
+        path = raw[idx + 1] if idx + 1 < len(raw) else os.path.join(
+            os.environ.get("TEMP", "."), "audiomixing-webview-selftest.json")
+        return run_selftest(path)
     try:
         return _main(argv)
     except Exception:

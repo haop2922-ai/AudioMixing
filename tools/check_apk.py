@@ -33,8 +33,8 @@ except Exception:  # pragma: no cover - Python < 3.7 或非常规 stdout
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
-RELEASE_DEFAULT = ROOT / "release/GOGO/AudioMixing-手机版-v2.100.apk"
-REQUIRED_VERSION = "2.100"
+RELEASE_DEFAULT = ROOT / "release/GOGO/AudioMixing-手机版-v2.116.apk"
+REQUIRED_VERSION = "2.116"
 # 2.10 的手机音量联动符号 + 2.11 的送声音档位字段（电脑端准入判据靠它）
 # + 2.12 的防自环扩展段字段（音频帧 originId/hop）。
 # 2.14 新增：bt_name / bt_mac（手机自报蓝牙身份，电脑端合并 WiFi/蓝牙链路的证据）。
@@ -207,18 +207,91 @@ REQUIRED_SYMBOLS = ["Loc", "buildLookSettings", "Palette",
                     # 2.97：自动化删除 + 无法运行原因解释
                     "automationRuleBlocker", "wifiAutomationNeedsLocation",
                     "confirmDeleteAutomation", "refreshAutomationIfActive",
+                    # 2.102：权限页完整清单（自动授予基础权限逐项 + 不申请清单）
+                    "buildAutoPermissionsSection",
+                    # 2.103：可选后台链路小浮窗（设置开关/透明度/穿透）
+                    # 2.106：手机浮窗位置可拖/四边吸附 + 横竖两排（不贴边隐藏）
+                    "buildOverlaySettings", "openOverlayPermissionSettings", "overlayItems",
+                    "setInteractive", "setHorizontal", "setDockPosition",
+                    # 2.107：USB 网络共享/多网络出口绑定 + 同一设备多链路地址识别
+                    "NetBind", "NetPick", "knownHosts",
+                    # 2.108：域跨网段中继（成员名单/音频转发/originId 还原）
+                    "zonePeers", "zone_relay_cmd", "handleZoneRelayLocked", "markAliveForRelay",
+                    # 2.109：首次启动《使用须知》同意门禁 + 设置页完整长文《使用须知》
+                    "UsageNotice", "usage_notice_accepted", "usage_notice_version",
+                    "showUsageNoticeDialog", "buildUsageNoticeCard", "usageNoticeAccepted",
+                    "1012968310", "HAOP2922@GMAIL.COM", "haop2922-ai/AudioMixing",
+                    # 2.110：无 WiFi/USB/有线局域网时自动完整退出域 + 投屏手动关闭 + 通知按需可关
+                    "takeZoneAutoExitMessage", "closeScreenShareByUser", "hasActiveWork",
+                    "ACTION_RELEASE_PROJECTION", "zoneNetCallback",
+                    # 2.111：通知停止后记录用户主动停止不再自动重启 + 自动化/远端自动收听按需拉起服务
+                    "stoppedByUser", "markStoppedByUser", "isRunning",
+                    # 2.112：域接收忽略点对点旧增益 + 死掉的域接收器自动重建 + 出声还原旧静音标记
+                    "setIgnoreHostGain", "ignoreHostGain",
+                    # 2.114：域按需下发，激活中的手机不再实时收各设备域音频
+                    "isAndroidPeer",
+                    # 2.114：审查第 9/10/4 条——更新服务并发上限、接收流上限明确拒绝、更新包签名核对
+                    "rejectedClients", "REJECT_SSRC", "streamsRejected", "updatePackageSignerError",
+                    # 2.115：全局域网断开自动停止点对点/广播 + 局域网恢复清除域旧提示
+                    "takeP2pAutoStopMessage", "shouldStopP2pOnLanLoss", "shouldClearLanLostMessage",
+                    "P2P_LAN_LOST_MESSAGE",
+                    # 2.116：悬浮窗贴边隐藏小圆点 + 触摸/悬停弹出
+                    "shouldHideAtEdge", "hiddenMetrics", "drawHiddenDots",
+                    "expandTemporarily", "onHoverEvent",
                     ]
-PAYLOAD = ROOT / "tools/installer_payload/AudioMixing-手机版-v2.100.apk"
+PAYLOAD = ROOT / "tools/installer_payload/AudioMixing-手机版-v2.116.apk"
 # 交付副本全部改为**带版本号**的文件名（用户实机装错过版本，第 6 条）。
 # ★ v2.33（Q2 交付）：把桌面、面板 ui 目录、构建输出也纳入逐份哈希比对 ——
 #   用户明确要求 APK 至少覆盖这六处，缺一处就可能在"扫码装 App"时发错包。
-DESKTOP_APK = pathlib.Path.home() / "Desktop" / "AudioMixing-手机版-v2.100.apk"
-DELIVERY_COPIES = [ROOT / "release/GOGO/AudioMixing-手机版-v2.100.apk",
-                   ROOT / "release/AudioMixing-手机版-v2.100.apk",
+DESKTOP_APK = pathlib.Path.home() / "Desktop" / "AudioMixing-手机版-v2.116.apk"
+DELIVERY_COPIES = [ROOT / "release/GOGO/AudioMixing-手机版-v2.116.apk",
+                   ROOT / "release/AudioMixing-手机版-v2.116.apk",
                    PAYLOAD,
-                   ROOT / "audiomixing/ui/AudioMixing-手机版-v2.100.apk",
+                   ROOT / "audiomixing/ui/AudioMixing-手机版-v2.116.apk",
                    DESKTOP_APK,
                    DEFAULT]
+
+# ★ 2.101 安全加固：libadb-android 依赖清单会合并进存储/电话状态权限；本应用只用应用私有
+#   目录，最终 APK 不得声明这些敏感权限（清单源文件用 tools:node="remove" 剔除）。
+#   这里在交付门槛直接按二进制 AndroidManifest 字符串池做回归拦截，防止依赖升级再带回来。
+FORBIDDEN_PERMISSIONS = [
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.MANAGE_EXTERNAL_STORAGE",
+    "android.permission.READ_MEDIA_IMAGES",
+    "android.permission.READ_MEDIA_VIDEO",
+    "android.permission.READ_MEDIA_AUDIO",
+    "android.permission.ACCESS_MEDIA_LOCATION",
+    "android.permission.READ_PHONE_STATE",
+]
+
+# ★ 2.103：权限页完整清单必须和最终 APK 完全一致。这里钉死唯一允许的 18 项系统权限
+#   （10 项系统自动授予 + 7 项手动运行时/特殊权限 + 1 项可选悬浮窗特殊权限）；
+#   多出任何一项（包括存储/电话状态/相机/通讯录/短信/后台定位等）或缺项都在 release 门禁 FAIL；
+#   新增权限时必须同步权限页与文档再改这里。
+ALLOWED_PERMISSIONS = frozenset({
+    # 10 项安装时系统自动授予（普通权限）
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.ACCESS_WIFI_STATE",
+    "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+    "android.permission.MODIFY_AUDIO_SETTINGS",
+    "android.permission.WAKE_LOCK",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+    # 7 项需要用户手动授权/允许（位置为 FINE + COARSE 两项）
+    "android.permission.RECORD_AUDIO",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.NEARBY_WIFI_DEVICES",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+    # 1 项可选特殊权限：后台链路小浮窗（设置里手动开关，默认关闭）
+    "android.permission.SYSTEM_ALERT_WINDOW",
+})
 
 # 每个交付的类都要在这里 —— 漏掉一个，那个类整个丢了脚本也照样报 PASS
 # （Diagnosis.java 是 task-6 的主要交付物，之前就漏在清单外）。
@@ -233,7 +306,11 @@ CLASSES = ["Proto", "Discovery", "AudioSend", "AudioRecv", "Engine", "MixService
            # 2.72：手机自动化 + 无线调试采音真实输出路由
            "Automation", "RealOutput",
            # 2.94：WiFi 自动化状态机 + 自动化直传冲突判定
-           "WifiAutomationTracker", "AutomationSharePolicy"]
+           "WifiAutomationTracker", "AutomationSharePolicy",
+           # 2.103：后台链路小浮窗
+           "LinkOverlay",
+           # 2.109：使用须知文本/键名
+           "UsageNotice"]
 # 2.67：平板自适应（无新增类，只改 MainActivity 布局；清单保持全量）
 WORDS = ["麦克风", "收听", "送声音", "详情", "设备", "正在", "局域网", "配对", "同一", "音量"]
 
@@ -258,6 +335,19 @@ def _manifest_has_text(apk: pathlib.Path, needle: str) -> bool:
     except (KeyError, zipfile.BadZipFile, OSError):
         return False
     return (needle.encode("utf-16-le") in raw) or (needle.encode("utf-8") in raw)
+
+
+def _manifest_permissions(apk: pathlib.Path) -> set[str]:
+    """从二进制 AndroidManifest 字符串池提取实际声明的 android.permission.* 全集。"""
+    try:
+        raw = zipfile.ZipFile(apk).read("AndroidManifest.xml")
+    except (KeyError, zipfile.BadZipFile, OSError):
+        return set()
+    pat = re.compile(r"android\.permission\.[A-Z0-9_]+")
+    found: set[str] = set()
+    for enc in ("utf-16-le", "utf-8"):
+        found.update(pat.findall(raw.decode(enc, "ignore")))
+    return found
 
 
 def _sha256(path: pathlib.Path) -> str:
@@ -330,6 +420,18 @@ def main() -> int:
         print("   AndroidManifest 允许局域网明文 HTTP：%s"
               % ("✓" if cleartext_ok else "✗ 缺失（自动更新会被系统拦截）"))
         release_ok = release_ok and cleartext_ok
+        leaked = [p for p in FORBIDDEN_PERMISSIONS if _manifest_has_text(apk, p)]
+        print("   合并清单无存储/电话状态敏感权限：%s"
+              % ("✓" if not leaked else "✗ 仍含 " + ", ".join(leaked)))
+        release_ok = release_ok and not leaked
+        actual_perms = _manifest_permissions(apk)
+        extra_perms = sorted(actual_perms - ALLOWED_PERMISSIONS)
+        missing_perms = sorted(ALLOWED_PERMISSIONS - actual_perms)
+        perms_ok = not extra_perms and not missing_perms
+        detail = ("✓ 与权限页 18 项完全一致" if perms_ok else
+                  "✗ 多出 %s / 缺少 %s" % (extra_perms or "无", missing_perms or "无"))
+        print("   APK 权限全集与权限页清单一致（18 项）：%s" % detail)
+        release_ok = release_ok and perms_ok
         if not PAYLOAD.is_file():
             print("   installer payload：✗ 找不到 %s" % PAYLOAD)
             release_ok = False

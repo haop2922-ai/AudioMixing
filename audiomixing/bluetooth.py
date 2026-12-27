@@ -37,7 +37,24 @@ POWERSHELL = shutil.which("powershell.exe") or shutil.which("powershell")
 # every few seconds in the background, and without this flag Windows flashes a console
 # window each time - which looks exactly like malware and cannot be ignored.
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-_STATE_DIR = pathlib.Path(tempfile.gettempdir()) / "audiomixing-bt"
+
+
+def _default_state_dir() -> pathlib.Path:
+    """★ 2.59.20：蓝牙助手脚本/状态不再放 %TEMP%\\audiomixing-bt。
+
+    TEMP 会被 Windows 磁盘清理或用户手动清空，助手脚本/哨兵文件丢了蓝牙保持就断；
+    改成持久目录：测试/沙箱（有 AUDIOMIXING_HOME）放 home/bluetooth，安装用户放
+    %LOCALAPPDATA%\\Audio Mixing\\bluetooth（用户能找到、清理工具不会误删）。
+    """
+    home = os.environ.get("AUDIOMIXING_HOME")
+    if home:
+        return pathlib.Path(home) / "bluetooth"
+    base = (os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+            or str(pathlib.Path.home()))
+    return pathlib.Path(base) / "Audio Mixing" / "bluetooth"
+
+
+_STATE_DIR = _default_state_dir()
 _LOCK = threading.Lock()
 
 
@@ -1104,8 +1121,8 @@ def _launch(device_id: str, script_text: str, initial_status: str) -> dict[str, 
             pass
     sentinel.write_text("1", encoding="utf-8")
     status_file.write_text(initial_status, encoding="utf-8")
-    # 脚本落在插件自己的状态目录里（按设备哈希命名），不再往 %TEMP% 里
-    # 每次连接丢一个 .ps1 —— 那些临时文件以前从来没被删过。
+    # 脚本落在插件自己的持久状态目录里（按设备哈希命名），不再往 %TEMP% 里
+    # 每次连接丢一个 .ps1；旧版曾放 %TEMP%\audiomixing-bt，2.59.20 起迁到持久目录。
     script_path = _STATE_DIR / ("%s.ps1" % key)
     script_path.write_text(script_text, encoding="utf-8-sig")
     env = _helper_env(device_id, sentinel, status_file)

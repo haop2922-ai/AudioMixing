@@ -34,6 +34,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Semaphore;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -75,6 +76,8 @@ public final class Updater {
     private static final int DOWNLOAD_TIMEOUT_MS = 20000;
     private static final int MANIFEST_MAX_BYTES = 64 * 1024;
     private static final int READ_BUF = 16 * 1024;
+    /** ★ 2.114（审查第 9 条）：更新分发 HTTP 同时处理的连接数上限，防止每连接建线程被刷爆。 */
+    private static final int MAX_CLIENTS = 4;
     private static final long MIN_APK_BYTES = 1024L;
     private static final long MAX_APK_BYTES = 256L * 1024L * 1024L;
 
@@ -197,6 +200,8 @@ public final class Updater {
     private volatile String error = "";
     private volatile int servingPort;
     private volatile long lastCheckAt;
+    private final Semaphore clientSlots = new Semaphore(MAX_CLIENTS);
+    private volatile long rejectedClients;
 
     private String ownSha = "";
     private long ownShaSize = -1L;
@@ -344,6 +349,19 @@ public final class Updater {
             }
             return new InstallResult(INSTALL_ERROR, "安装包校验失败，已清除，请等待重新接收：" + t.getMessage());
         }
+        // ★ 2.59.24（审查第 4 条）：打开系统安装器前显式核对包名 + 签名与当前应用一致；
+        //   不能只依赖系统安装界面最后才发现签名不符。
+        String signerErr = updatePackageSignerError(act, file);
+        if (!signerErr.isEmpty()) {
+            synchronized (lock) {
+                clearPendingLocked();
+            }
+            try {
+                file.delete();
+            } catch (Throwable ignored) {
+            }
+            return new InstallResult(INSTALL_ERROR, signerErr);
+        }
         if (!canInstallPackages(act)) {
             try {
                 Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -413,24 +431,9 @@ public final class Updater {
             return new InstallResult(INSTALL_ERROR, "安装包校验失败，已清除，请等待重新接收：" + t.getMessage());
         }
         // 静默覆盖安装前先核对包名 + 签名与当前 App 一致（Shell 的 pm install -r 也会拒，但这里先给明确原因）
-        try {
-            android.content.pm.PackageManager pm = ctx.getPackageManager();
-            android.content.pm.PackageInfo cur = pm.getPackageInfo(
-                    ctx.getPackageName(), android.content.pm.PackageManager.GET_SIGNATURES);
-            android.content.pm.PackageInfo arc = pm.getPackageArchiveInfo(
-                    file.getAbsolutePath(), android.content.pm.PackageManager.GET_SIGNATURES);
-            if (arc == null || arc.packageName == null || !ctx.getPackageName().equals(arc.packageName)) {
-                return new InstallResult(INSTALL_ERROR, "更新包不是本应用的安装包，已拒绝静默安装");
-            }
-            String a = (cur != null && cur.signatures != null && cur.signatures.length > 0)
-                    ? sigHex(cur.signatures[0].toByteArray()) : "";
-            String b = (arc.signatures != null && arc.signatures.length > 0)
-                    ? sigHex(arc.signatures[0].toByteArray()) : "";
-            if (a.isEmpty() || !a.equalsIgnoreCase(b)) {
-                return new InstallResult(INSTALL_ERROR, "更新包签名与当前版本不一致，无法静默覆盖，请手动安装");
-            }
-        } catch (Throwable t) {
-            return new InstallResult(INSTALL_ERROR, "校验更新包签名失败：" + t);
+        String signerErr = updatePackageSignerError(ctx, file);
+        if (!signerErr.isEmpty()) {
+            return new InstallResult(INSTALL_ERROR, signerErr);
         }
         String err = ElevatedAdb.installApkFile(ctx, file);
         if (err == null || err.isEmpty()) {
@@ -441,6 +444,30 @@ public final class Updater {
             return new InstallResult(INSTALL_OK, "已通过无线调试助手自动安装完成，应用即将重启");
         }
         return new InstallResult(INSTALL_ERROR, err);
+    }
+
+    /** ★ 2.59.24（审查第 4 条）：更新包包名/签名与当前应用一致时返回空串，否则返回明确原因。 */
+    private static String updatePackageSignerError(Context ctx, File file) {
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            android.content.pm.PackageInfo cur = pm.getPackageInfo(
+                    ctx.getPackageName(), android.content.pm.PackageManager.GET_SIGNATURES);
+            android.content.pm.PackageInfo arc = pm.getPackageArchiveInfo(
+                    file.getAbsolutePath(), android.content.pm.PackageManager.GET_SIGNATURES);
+            if (arc == null || arc.packageName == null || !ctx.getPackageName().equals(arc.packageName)) {
+                return "更新包不是本应用的安装包，已拒绝安装";
+            }
+            String a = (cur != null && cur.signatures != null && cur.signatures.length > 0)
+                    ? sigHex(cur.signatures[0].toByteArray()) : "";
+            String b = (arc.signatures != null && arc.signatures.length > 0)
+                    ? sigHex(arc.signatures[0].toByteArray()) : "";
+            if (a.isEmpty() || !a.equalsIgnoreCase(b)) {
+                return "更新包签名与当前版本不一致，已拒绝安装";
+            }
+            return "";
+        } catch (Throwable t) {
+            return "校验更新包签名失败：" + t;
+        }
     }
 
     private static String sigHex(byte[] b) {
@@ -497,14 +524,32 @@ public final class Updater {
         while (running) {
             try {
                 final Socket client = ss.accept();
-                Thread t = new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        handleClient(client);
+                if (!clientSlots.tryAcquire()) {
+                    rejectedClients++;
+                    Log.w(TAG, "更新分发并发已满，拒绝连接（累计 " + rejectedClients + "）");
+                    try {
+                        client.close();
+                    } catch (Throwable ignored) {
                     }
-                }, "am-update-http");
-                t.setDaemon(true);
-                t.start();
+                    continue;
+                }
+                try {
+                    Thread t = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                handleClient(client);
+                            } finally {
+                                clientSlots.release();
+                            }
+                        }
+                    }, "am-update-http");
+                    t.setDaemon(true);
+                    t.start();
+                } catch (Throwable t) {
+                    clientSlots.release();
+                    throw t;
+                }
             } catch (IOException e) {
                 if (!running) {
                     break;
@@ -1058,6 +1103,11 @@ public final class Updater {
             if (!got.equalsIgnoreCase(sha)) {
                 throw new IOException("SHA256 校验失败（" + got.substring(0, 12)
                         + "… / " + sha.substring(0, 12) + "…）");
+            }
+            // ★ 2.59.24（审查第 4 条）：哈希通过后再核对包名/签名与当前应用一致，防同源替换。
+            String signerErr = updatePackageSignerError(app, part);
+            if (!signerErr.isEmpty()) {
+                throw new IOException(signerErr);
             }
             if (target.exists()) {
                 target.delete();

@@ -89,6 +89,10 @@ public final class BeaconProbe {
         check("信标不超过协议上限 1200 字节（实测 " + bytes + "）", bytes > 0 && bytes < 1200);
 
         System.out.println();
+        System.out.println("== 2b. ★ 2026-12-26：多链路地址（USB/有线/Wi-Fi）都记在同一台设备下 ==");
+        multiHost();
+
+        System.out.println();
         System.out.println("== 3. ★ 控制面：控制消息和信标同一条 socket（2026-10-15）==");
         System.out.println("   背景：这一层每 2 秒一发一收、一直活着；音频接收端是按需启停的。");
         System.out.println("   控制消息（请自动收听 / 共享音量 / 请连蓝牙）原来挂音频端口，"
@@ -109,6 +113,33 @@ public final class BeaconProbe {
      * 一字不差；③ 真起一个 UDP socket 跑一遍：发出去 → 对端收到 → 对端抠出来；
      * ④ 收到的控制消息走 {@code onControl}，而且【绝不会】变成设备列表里的一台假设备。
      */
+    /** 同一台手机/电脑的多个链路地址必须都能被认出来（否则域准入/点对点收包只认一个地址会误拒）。 */
+    private static void multiHost() throws Exception {
+        Class<?> pc = Class.forName("com.audiomixing.app.Discovery$Peer");
+        java.lang.reflect.Constructor<?> ctor = pc.getDeclaredConstructor(String.class);
+        ctor.setAccessible(true);
+        Object p = ctor.newInstance("peer-multi");
+        Field hostF = pc.getDeclaredField("host");
+        hostF.setAccessible(true);
+        hostF.set(p, "192.168.0.129");
+        Method remember = pc.getDeclaredMethod("rememberHost", String.class);
+        remember.setAccessible(true);
+        remember.invoke(p, "192.168.42.129");
+        Method hasHost = pc.getDeclaredMethod("hasHost", String.class);
+        hasHost.setAccessible(true);
+        Method known = pc.getDeclaredMethod("knownHosts");
+        known.setAccessible(true);
+        check("主地址被 hasHost 认出（192.168.0.129）",
+                Boolean.TRUE.equals(hasHost.invoke(p, "192.168.0.129")));
+        check("第二链路地址（USB）被 hasHost 认出（192.168.42.129）",
+                Boolean.TRUE.equals(hasHost.invoke(p, "192.168.42.129")));
+        check("陌生地址不会被误认成这台设备",
+                Boolean.FALSE.equals(hasHost.invoke(p, "192.168.42.130")));
+        List<?> hosts = (List<?>) known.invoke(p);
+        check("knownHosts 同时含两条地址（" + hosts + "）",
+                hosts.contains("192.168.0.129") && hosts.contains("192.168.42.129"));
+    }
+
     private static void controlPlane() throws Exception {
         String beacon = "{\"wl\":1,\"id\":\"abc\",\"name\":\"手机\",\"ctl\":1,\"disc_port\":17830}";
         check("信标（ctl 是数字）不被判成控制消息", Discovery.controlBodyOf(beacon) == null);

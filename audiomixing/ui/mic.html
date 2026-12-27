@@ -67,7 +67,10 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const NAME = new URLSearchParams(location.search).get('name') || '手机';
+const QS = new URLSearchParams(location.search);
+const NAME = QS.get('name') || '手机';
+// ★ 2.59.24：必须带电脑面板二维码里的短期推流令牌。
+const MIC_TOKEN = (QS.get('token') || '').trim();
 let stream = null, ctx = null, node = null, source = null;
 let running = false, sent = 0, queue = [], sending = false, peak = 0;
 
@@ -83,10 +86,13 @@ function setState(text, cls){
 // The phone may run at 44100 or 48000; the server resamples, but telling it the truth
 // avoids a needless conversion.
 function post(block){
+  if(!MIC_TOKEN){
+    return Promise.reject(new Error('缺少麦克风推流令牌：请用电脑面板「手机端二维码 → 手机当麦克风」扫码打开'));
+  }
   // 100 ms of mono PCM16 per request, over one keep-alive connection.
   return fetch('/api/mic/stream?name=' + encodeURIComponent(NAME) + '&rate=' + ctx.sampleRate, {
     method: 'POST',
-    headers: {'Content-Type': 'application/octet-stream'},
+    headers: {'Content-Type': 'application/octet-stream', 'X-AudioMixing-Mic-Token': MIC_TOKEN},
     body: block,
     keepalive: true,
   });
@@ -94,6 +100,10 @@ function post(block){
 
 async function start(){
   if(running) return stop();
+  if(!MIC_TOKEN){
+    setState('缺少麦克风推流令牌：请用电脑面板「手机端二维码 → 手机当麦克风」扫码打开', 'err');
+    return;
+  }
   try{
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false},
