@@ -33,8 +33,8 @@ except Exception:  # pragma: no cover - Python < 3.7 或非常规 stdout
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
-RELEASE_DEFAULT = ROOT / "release/GOGO/AudioMixing-手机版-v2.116.apk"
-REQUIRED_VERSION = "2.116"
+RELEASE_DEFAULT = ROOT / "release/GOGO/AudioMixing-手机版-v3.0.0.apk"
+REQUIRED_VERSION = "3.0.0"
 # 2.10 的手机音量联动符号 + 2.11 的送声音档位字段（电脑端准入判据靠它）
 # + 2.12 的防自环扩展段字段（音频帧 originId/hop）。
 # 2.14 新增：bt_name / bt_mac（手机自报蓝牙身份，电脑端合并 WiFi/蓝牙链路的证据）。
@@ -238,16 +238,19 @@ REQUIRED_SYMBOLS = ["Loc", "buildLookSettings", "Palette",
                     # 2.116：悬浮窗贴边隐藏小圆点 + 触摸/悬停弹出
                     "shouldHideAtEdge", "hiddenMetrics", "drawHiddenDots",
                     "expandTemporarily", "onHoverEvent",
+                    # 2.118：域内激活/出声无线调试优先，无线调试不通时自动兜底系统投屏授权
+                    "CapturePolicy", "zoneRequiresProjection",
+                    "zoneAutoFallbackToProjection",
                     ]
-PAYLOAD = ROOT / "tools/installer_payload/AudioMixing-手机版-v2.116.apk"
+PAYLOAD = ROOT / "tools/installer_payload/AudioMixing-手机版-v3.0.0.apk"
 # 交付副本全部改为**带版本号**的文件名（用户实机装错过版本，第 6 条）。
 # ★ v2.33（Q2 交付）：把桌面、面板 ui 目录、构建输出也纳入逐份哈希比对 ——
 #   用户明确要求 APK 至少覆盖这六处，缺一处就可能在"扫码装 App"时发错包。
-DESKTOP_APK = pathlib.Path.home() / "Desktop" / "AudioMixing-手机版-v2.116.apk"
-DELIVERY_COPIES = [ROOT / "release/GOGO/AudioMixing-手机版-v2.116.apk",
-                   ROOT / "release/AudioMixing-手机版-v2.116.apk",
+DESKTOP_APK = pathlib.Path.home() / "Desktop" / "AudioMixing-手机版-v3.0.0.apk"
+DELIVERY_COPIES = [ROOT / "release/GOGO/AudioMixing-手机版-v3.0.0.apk",
+                   ROOT / "release/AudioMixing-手机版-v3.0.0.apk",
                    PAYLOAD,
-                   ROOT / "audiomixing/ui/AudioMixing-手机版-v2.116.apk",
+                   ROOT / "audiomixing/ui/AudioMixing-手机版-v3.0.0.apk",
                    DESKTOP_APK,
                    DEFAULT]
 
@@ -310,7 +313,9 @@ CLASSES = ["Proto", "Discovery", "AudioSend", "AudioRecv", "Engine", "MixService
            # 2.103：后台链路小浮窗
            "LinkOverlay",
            # 2.109：使用须知文本/键名
-           "UsageNotice"]
+           "UsageNotice",
+           # 2.117：Android 17 以前域内采音投屏策略
+           "CapturePolicy"]
 # 2.67：平板自适应（无新增类，只改 MainActivity 布局；清单保持全量）
 WORDS = ["麦克风", "收听", "送声音", "详情", "设备", "正在", "局域网", "配对", "同一", "音量"]
 
@@ -325,7 +330,23 @@ def _manifest_has_version(apk: pathlib.Path, version: str) -> bool:
         raw = zipfile.ZipFile(apk).read("AndroidManifest.xml")
     except (KeyError, zipfile.BadZipFile, OSError):
         return False
-    return (version.encode("utf-16-le") in raw) or (version.encode("utf-8") in raw)
+    # ★ 2026-12-29：必须做整串边界匹配，不能用子串 —— versionName=2.120 包含 "2.12"，
+    #   旧实现会把 2.120 误判成包含旧版本 2.12，导致旧包拦截测试假阳性。
+    for enc, width in (("utf-16-le", 2), ("utf-8", 1)):
+        needle = version.encode(enc)
+        start = 0
+        while True:
+            i = raw.find(needle, start)
+            if i < 0:
+                break
+            prev_char = raw[max(0, i - width):i].decode(enc, "ignore") if i >= width else ""
+            nxt = raw[i + len(needle):i + len(needle) + width]
+            next_char = nxt.decode(enc, "ignore") if len(nxt) == width else ""
+            if (not prev_char or not (prev_char.isdigit() or prev_char == ".")) and \
+                    (not next_char or not (next_char.isdigit() or next_char == ".")):
+                return True
+            start = i + len(needle)
+    return False
 
 
 def _manifest_has_text(apk: pathlib.Path, needle: str) -> bool:

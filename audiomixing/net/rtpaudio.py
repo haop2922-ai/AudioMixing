@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover - numpy is bundled, but stay safe
 
 from .. import proto
 from ..audio.rtprio import boost_current_thread
+from ..audio.format import apply_gain
 from ..proto import (
     CHANNELS,
     CODEC_OPUS,
@@ -1692,6 +1693,7 @@ class SenderSession:
         *,
         codec: int = CODEC_PCM_S16,
         gain: float = 1.0,
+        audio_gain: float = 1.0,
         ssrc: int | None = None,
         node_id: str = "",
         node_name: str = "",
@@ -1710,6 +1712,12 @@ class SenderSession:
         self.port = port
         self.codec = codec
         self.gain = gain
+        # ★ 2026-12-28：广播发送增益。与上面的 gain（链路增益，只写进包头/给面板显示）
+        #   不同，它在编码前真的乘到样本上；只给频道广播用，默认 1.0 不改任何旧行为。
+        try:
+            self.audio_gain = max(0.0, min(8.0, float(audio_gain)))
+        except (TypeError, ValueError):
+            self.audio_gain = 1.0
         self.node_id = node_id
         self.node_name = node_name
         self.source_name = source_name
@@ -1889,6 +1897,10 @@ class SenderSession:
         """
         if self._sock is None:
             return
+        # ★ 2026-12-28：广播发送增益在编码前乘到样本上（0–8 倍，带限幅防削波）；
+        #   默认 1.0 时完全跳过，和旧版逐样本一致。
+        if self.audio_gain != 1.0 and len(chunk):
+            chunk = apply_gain(chunk, self.audio_gain, limit=True)
         payload = self._encoder(chunk)
         if payload is None:
             return

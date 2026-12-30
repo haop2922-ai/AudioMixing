@@ -3081,6 +3081,38 @@ class AudioMixingApi:
             lines.append("    已收到 %s 块 / %s 帧　运行 %.0f 秒　错误=%s" % (
                 item.get("blocks_read"), item.get("frames_read"),
                 float(item.get("alive_for_s") or 0), err or "无"))
+            info = item.get("source_info") or {}
+            if info:
+                lines.append("    后端=%s 模式=%s 端点格式=%s声道/%sHz/%sbit(%s) mask=0x%X 重采样=%s" % (
+                    info.get("backend") or "?",
+                    info.get("mode") or ("loopback" if spec.get("loopback") else "capture"),
+                    info.get("device_channels"), info.get("device_sample_rate"),
+                    info.get("device_bits"), info.get("device_sample_format") or "?",
+                    int(info.get("channel_mask") or 0),
+                    "是" if info.get("resampler") else "否"))
+                lines.append("    声道转换前 峰值=%s RMS=%s → 转换后 峰值=%s RMS=%s" % (
+                    info.get("pre_map_peak"), info.get("pre_map_rms"),
+                    info.get("post_map_peak"), info.get("post_map_rms")))
+
+        head("Windows 音频会话（只读：每应用音量 / 静音）")
+        try:
+            from .audio.backends import wasapi_com as _wc
+            snap = _wc.audio_session_snapshot()
+            if not snap:
+                lines.append("当前没有活动的 Windows 音频会话")
+            for row in snap:
+                vol = row.get("volume")
+                vol_text = ("%.0f%%" % (float(vol) * 100.0)) if vol is not None else "?"
+                state_map = {0: "非活动", 1: "播放中", 2: "已过期"}
+                lines.append("%s (PID %s)　%s　音量=%s　静音=%s" % (
+                    row.get("process") or "?",
+                    row.get("pid"),
+                    state_map.get(row.get("state"), str(row.get("state"))),
+                    vol_text,
+                    "是" if row.get("muted") else "否"))
+            lines.append("说明：PC 采集的是 Windows 混音后的声音，上面各应用的音量/静音会直接影响手机听到的大小。")
+        except Exception as exc:
+            lines.append("读取 Windows 音频会话失败: %s: %s" % (type(exc).__name__, exc))
 
         if st.get("last_error"):
             lines.append("引擎 last_error：%s" % st.get("last_error"))
@@ -3789,6 +3821,7 @@ class AudioMixingApi:
                 k: dev.get(k) for k in ("name", "address", "link", "aliases", "id", "ids")
                 if k in dev
             })
+        cfg = getattr(node, "config", None)
         graph = {
             "node_id": str(getattr(node, "node_id", "") or ""),
             "name": str(getattr(node, "name", "") or "本机"),
@@ -3796,6 +3829,9 @@ class AudioMixingApi:
             "peers": graph_peers,
             "routes": graph_routes,
             "bt": graph_bt,
+            # ★ 2026-12-28：监控页关系图接管设置页关系图后，合并/拆开需要知道已经保存的合并记录。
+            "relation_merges": list(getattr(cfg, "relation_merges", None) or []),
+            "identity_merges": list(getattr(cfg, "identity_merges", None) or []),
         }
         return {
             "flows": flows,
@@ -3980,6 +4016,44 @@ class AudioMixingApi:
         return {"ok": True, "path": str(path), "config": cfg.get("config"),
                 "hint": hint, "opened_with": opened}
 
+    def _restore_smart_link_after_route_save_failure(self, previous: list[str]) -> None:
+        """★ V3.0.0：路由严格保存失败时撤回保存前已改动的智连名单。"""
+        current = [str(x) for x in (getattr(self.node.config, "smart_link", None) or [])]
+        target = [str(x) for x in (previous or [])]
+        if current == target:
+            return
+        self.node.config.smart_link = target
+        try:
+            self.node.config.save()
+        except Exception:
+            pass
+
+    def _snapshot_route_gain_stamp(self, route_id: str):
+        local_at = getattr(self.node, "_gain_local_at", None)
+        gain_ts = getattr(self.node, "_gain_ts", None)
+        return (
+            route_id in local_at if isinstance(local_at, dict) else False,
+            local_at.get(route_id) if isinstance(local_at, dict) else None,
+            route_id in gain_ts if isinstance(gain_ts, dict) else False,
+            gain_ts.get(route_id) if isinstance(gain_ts, dict) else None,
+        )
+
+    def _restore_route_gain_stamp(self, route_id: str, snapshot) -> None:
+        if not snapshot:
+            return
+        local_at = getattr(self.node, "_gain_local_at", None)
+        gain_ts = getattr(self.node, "_gain_ts", None)
+        if isinstance(local_at, dict):
+            if snapshot[0]:
+                local_at[route_id] = snapshot[1]
+            else:
+                local_at.pop(route_id, None)
+        if isinstance(gain_ts, dict):
+            if snapshot[2]:
+                gain_ts[route_id] = snapshot[3]
+            else:
+                gain_ts.pop(route_id, None)
+
     def set_routes(self, payload: dict[str, Any]) -> dict[str, Any]:
         routes = payload.get("routes")
         if routes is None and isinstance(payload.get("route"), dict):
@@ -3995,12 +4069,14 @@ class AudioMixingApi:
         # ★ 2026-11-04（A4）手动优先：整表保存时，先把"用户删掉的自动收听路由"
         #   对应的智连按钮关掉，否则下一包音频会把路由又自动建回来（你越关它越开）。
         new_ids = {str(r.get("id") or "") for r in routes if isinstance(r, dict)}
-        self._note_manual_auto_close(
-            [r for r in self.node.routes if str(r.get("id") or "") not in new_ids])
+        removed_rules = [r for r in self.node.routes if str(r.get("id") or "") not in new_ids]
+        previous_smart = list(getattr(self.node.config, "smart_link", None) or [])
+        self._note_manual_auto_close(removed_rules)
         before = {str(r.get("id") or ""): r.get("gain") for r in self.node.routes}
         try:
             applied = self.node.set_routes(routes, strict=True)
         except OSError as exc:
+            self._restore_smart_link_after_route_save_failure(previous_smart)
             raise ApiError("保存路由失败：%s" % exc, 500)
         for rule in applied:
             rid = str(rule.get("id") or "")
@@ -4073,11 +4149,14 @@ class AudioMixingApi:
         #   页面拖滑杆走的是这个接口，而旧实现**没有**记"本机用户刚动过"。
         #   于是对端每 2 秒照回来的旧值被当成"最后到达的"采纳，把电脑刚拖到的位置
         #   在两秒内改回去 —— 手机自然停在旧值，电脑自己也弹回。
+        gain_stamp = self._snapshot_route_gain_stamp(route_id) if gain_changed else None
         if gain_changed:
             self.node.note_local_gain_change(route_id)
         try:
             applied = self.node.set_routes(routes, strict=True)
         except OSError as exc:
+            if gain_changed:
+                self._restore_route_gain_stamp(route_id, gain_stamp)
             raise ApiError("保存路由失败：%s" % exc, 500)
         if self.on_routes_changed is not None:
             self.on_routes_changed(applied)
@@ -4094,11 +4173,13 @@ class AudioMixingApi:
         doomed = [r for r in self.node.routes if r["id"] == route_id]
         # ★ 2026-11-04（A4）：用户手动关掉自动打开的收听 → 同时关掉那台设备的智连，
         #   并等下一次人工打开才恢复。必须在删除前做（见 _note_manual_auto_close）。
+        previous_smart = list(getattr(self.node.config, "smart_link", None) or [])
         self._note_manual_auto_close(doomed)
         routes = [r for r in self.node.routes if r["id"] != route_id]
         try:
             applied = self.node.set_routes(routes, drop=[route_id], strict=True)
         except OSError as exc:
+            self._restore_smart_link_after_route_save_failure(previous_smart)
             raise ApiError("保存路由失败：%s" % exc, 500)
         if self.on_routes_changed is not None:
             self.on_routes_changed(applied, [route_id])
@@ -4744,6 +4825,17 @@ class AudioMixingApi:
         if "channel_gain" in payload:
             node.config.channel_gain = max(0.0, min(4.0, float(payload["channel_gain"])))
             changed.append("channel_gain")
+        if "broadcast_gain" in payload:
+            # ★ 2026-12-28：广播发送增益（0–8 倍，默认 1.0）。只影响广播发出去的样本，
+            #   不改接收增益 channel_gain，也不改 Windows 麦克风设置。
+            try:
+                bg = float(payload["broadcast_gain"])
+            except (TypeError, ValueError):
+                raise ApiError("broadcast_gain 必须是数字", 400)
+            if bg != bg:  # NaN
+                raise ApiError("broadcast_gain 必须是数字", 400)
+            node.config.broadcast_gain = max(0.0, min(8.0, bg))
+            changed.append("broadcast_gain")
         if "phone_volume_mode" in payload:
             # ★ 2026-11-04（Q2）：手机音量二次叠加：auto（自动判定）/ off（强制关）/ on（强制开）。
             want = str(payload["phone_volume_mode"] or "auto").strip().lower()

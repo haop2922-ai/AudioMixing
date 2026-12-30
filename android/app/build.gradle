@@ -337,8 +337,12 @@ android {
         //   设置页底部加入完整长文《使用须知》卡片；Android 端不做赞助/捐赠入口、不做 48 小时计时与弹窗。
         // 2.115：所有局域网链路断开满 2 秒时点对点/广播自动停止 + 局域网恢复后清除域自动退出旧提示。
         // 2.116：手机悬浮窗贴边自动隐藏为设备状态小圆点边条，触摸/悬停附近弹出完整浮窗（无论是否点击穿透）。
-        versionCode 145
-        versionName "2.116"
+        // 2.117：域内激活态无线调试优先；Android 17 以前系统自动关闭无线调试导致不通时，自动兜底系统投屏授权（CapturePolicy）。
+        // 2.118：修正域内采音策略——无线调试可用时优先走无线调试（免弹窗）；已配对但无线调试不通时自动拉起系统共享屏幕授权兜底，不再一律强制投屏。
+        // 2.119：用户明确——只要已配对且无线调试当前可用，域内「出声」也优先无线调试（可像蓝牙耳机一样自由调送音设备音量）；仅无线调试不可用/蓝牙路由时自动兜底共享屏幕。
+        // V3.0.0：项目进入 V3 阶段；本轮修复 PC 端路由同步一致性，手机端无代码改动，只同步版本号进入 V3。
+        versionCode 152
+        versionName "3.0.0"
         // ★ 2026-12-10：2.32（对应电脑端 2.47.0）。界面与协议沿用 2.31.13，
         //   版本号用于把「2.47 这一轮交付」和之前的 2.31.x 明确分开。
         // ★ 2026-12-15：2.36（对应电脑端 2.48.1）。
@@ -400,7 +404,7 @@ android {
         //   ① 设置里不再让手机自己选外观/主题色；连上电脑后按电脑信标里的 theme
         //      套用亮暗 + 预设色/自定义两色 + 渐变（和电脑面板同一套颜色算法）；
         //   ② 电脑改主题后 2 秒内自动跟随并重建界面。
-        buildConfigField "String", "BUILD_TAG", "\"b20261227d\""
+        buildConfigField "String", "BUILD_TAG", "\"b20261231a\""
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -439,6 +443,7 @@ def jvmSelfTestClasses = [
         'AutomationSharePolicyTest',
         'WifiAutomationTrackerTest',
         'NetPickTest',
+        'CapturePolicyTest',
 ]
 def jvmSelfTestTasks = jvmSelfTestClasses.collect { shortName ->
     tasks.register("run${shortName}", JavaExec) {
@@ -458,7 +463,7 @@ def jvmSelfTestTasks = jvmSelfTestClasses.collect { shortName ->
 }
 tasks.register('runAndroidJvmSelfTests') {
     group = 'verification'
-    description = '运行全部 6 个 Android 纯 JVM 自检类；任一失败则构建失败'
+    description = '运行全部 7 个 Android 纯 JVM 自检类；任一失败则构建失败'
     dependsOn jvmSelfTestTasks
 }
 tasks.matching { it.name == 'testDebugUnitTest' }.configureEach {

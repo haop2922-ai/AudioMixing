@@ -574,12 +574,15 @@ public final class AudioSend {
                     elevatedNormGain = 0f;
                 } else {
                     float curve = streamCurveAmplitude(am, idx, max);
-                    float linear = Math.max(0.02f, Math.min(1f, idx / (float) max));
                     float k = elevatedAtten > 0.02f ? elevatedAtten : 1f;
                     float denom = Math.max(0.0005f, k * curve);
-                    float sendG = linear / denom;
+                    // ★ 2026-12-30（用户反馈手机低音量送出白噪底噪）：不再用
+                    //   linear/(k×曲线) 把发送电平拉回线性目标 —— REMOTE_SUBMIX 采到的
+                    //   固定量化/电路底噪会随补偿倍数一起被放大，手机音量越低底噪越大。
+                    //   现在发送端保持原样（1.0），手机音量降低时电脑听到自然变小，底噪不放大；
+                    //   本机监听仍走 1/(k×曲线) 还原（后面还要再乘真实设备音量，净底噪不变）。
+                    elevatedSendQ14 = Proto.GAIN_ONE;
                     float monG = 1f / denom;
-                    elevatedSendQ14 = Math.round(Math.max(0.02f, Math.min(ELEVATED_GAIN_MAX, sendG)) * SendVolume.ONE);
                     elevatedMonQ14 = Math.round(Math.max(0.05f, Math.min(ELEVATED_GAIN_MAX, monG)) * SendVolume.ONE);
                     elevatedNormGain = 1f / denom;
                 }
@@ -639,7 +642,7 @@ public final class AudioSend {
         }
     }
 
-    /** ★ 2.54.20：本机是否在「出声播放」（域内 state=2）—— 是的话采音必须改走投屏授权。 */
+    /** ★ 2026-12-29：非域外放档或需要兜底时置 true；域内激活/出声有无线调试时保持 false（优先 Elevated）。 */
     public void setPreferProjection(boolean on) {
         if (preferProjection == on) {
             return;
@@ -1542,6 +1545,12 @@ public final class AudioSend {
                 if (appCtx != null && !preferProjection && ElevatedAdb.canUseElevatedForRoute(appCtx)) {
                     try {
                         ElevatedAdb.Stream es = ElevatedAdb.openAudio(appCtx);
+                        if (es == null) {
+                            // ★ 2026-12-28：助手没返回流也按「无线调试不通」处理，让 UI 自动走共享屏幕兜底。
+                            ElevatedAdb.setCapturing(false);
+                            ElevatedAdb.markUnavailable("采音：无线调试助手未返回音频流");
+                            note("Elevated 采音不可用（改用系统投屏授权）：助手未返回音频流");
+                        }
                         if (es != null) {
                             elevatedStream = es;
                             ElevatedAdb.setCapturing(true);
@@ -2176,7 +2185,8 @@ public final class AudioSend {
             int v = (buf[i] & 0xFF) | ((buf[i + 1] & 0xFF) << 8);
             v = (short) v;                                  // 还原成有符号 16 位
             // ★ 2.72：用 long 相乘 —— 无线调试采音校准补偿可能到 8~12 倍，int 相乘会溢出成爆音。
-            int g = (int) (((long) v * gainQ14) >> 14);
+            // ★ 2026-12-30：四舍五入而不是向下截断，避免整数右移本身引入量化噪声/直流偏移。
+            int g = (int) (((long) v * gainQ14 + 8192L) >> 14);
             if (g > 32767) {
                 g = 32767;                                  // 必须削顶，回绕会变成刺耳的爆音
             } else if (g < -32768) {

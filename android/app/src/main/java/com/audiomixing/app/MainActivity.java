@@ -235,6 +235,8 @@ public class MainActivity extends Activity {
     private String automationSharePromptedKey = "";
     /** ★ 2.56：进入私域后是否已经为「设备媒体声」拉起过系统投屏授权（避免每 150ms 重复弹）。 */
     private boolean zoneProjAsked;
+    /** ★ 2026-12-28：无线调试已配对但当前不通（Android 17 以前会自动关闭无线调试）时，是否已自动拉起过一次系统共享屏幕授权兜底。 */
+    private boolean zoneAutoProjTried;
     /** ★ 2.75：NectarLink 式应用内确认框的用途（点对点 / 域 / 本机声音开关）。 */
     private static final int CAP_PROMPT_ZONE = 1;
     private static final int CAP_PROMPT_SEND = 2;
@@ -861,6 +863,8 @@ public class MainActivity extends Activity {
         if (engine.zoneInDomain()) {
             // ★ 2.56：私域里刚拿到录音权限 → 下一拍继续申请「设备媒体声」的投屏授权。
             zoneProjAsked = false;
+            // ★ 2026-12-28：自动兜底投屏若停在录音权限申请，权限回来后下一拍继续自动拉起系统授权。
+            zoneAutoProjTried = false;
         }
         // 权限到手了，再叫一次服务把 microphone 这个前台类型补上（安卓 14 要求）。
         // 注意是"再叫一次"而不是 stop+start —— 后者会把刚开起来的送声一起掐掉。
@@ -2139,6 +2143,7 @@ public class MainActivity extends Activity {
         if (!engine.zoneInDomain()) {
             zoneProjAsked = false;
             zoneBtProjAsked = false;
+            zoneAutoProjTried = false;
             return;
         }
         if (engine.sourceKind() != AudioSend.SRC_PLAYBACK) {
@@ -2146,20 +2151,51 @@ public class MainActivity extends Activity {
         }
         if (engine.hasProjection()) {
             zoneProjAsked = true;
+            zoneAutoProjTried = false;   // 投屏授权已在；万一以后丢了还能再次自动兜底
             return;
         }
         // ★ 2.75/2.54.19：已配对且当前路由可用 → 无线调试直接采音，**不弹任何系统窗口**。
         //   蓝牙 A2DP/BLE 输出激活时，部分机型（K90 Android 17）REMOTE_SUBMIX 采到全零，
         //   必须改走系统投屏授权；即使用户中途接通蓝牙，也允许再弹一次应用内提示。
-        // ★ 2.54.20：域内「出声」(state=2) 本机在放域混合声，REMOTE_SUBMIX 会把媒体改道到
-        //   remote_submix —— 系统音量键只调 virtual 设备索引，真实扬声器/耳机音量调不动
-        //   （K90 出声很轻且关不掉）。出声时也必须走系统投屏授权，让媒体输出直通。
+        // ★ 2026-12-29 用户明确：域内「激活」与「出声」都优先无线调试（可像蓝牙耳机一样自由
+        //   调送音设备音量）；只有无线调试已配对但当前不可用时才自动兜底共享屏幕。
         boolean needPlaybackOutput = engine.needsProjectionForPlayback();
         boolean btBlocks = ElevatedAdb.mediaRouteBlocksElevated(this);
+        boolean paired = ElevatedAdb.isPaired(this);
+        boolean elevatedReady = ElevatedAdb.canUseElevatedForRoute(this);
+        if (!btBlocks && !needPlaybackOutput && elevatedReady) {
+            zoneBtProjAsked = false;
+            zoneAutoProjTried = false;   // 无线调试恢复可用 → 仍优先免弹窗；下次不通还能再自动兜底
+            return;
+        }
         if (!btBlocks && !needPlaybackOutput) {
             zoneBtProjAsked = false;
         }
-        if (!needPlaybackOutput && ElevatedAdb.canUseElevatedForRoute(this)) {
+        if (capturePromptShowing) {
+            return;      // 别和正在显示的授权/配对确认框叠窗
+        }
+        // ★ 2026-12-28/29（用户纠正）：域内激活/出声都优先无线调试；已配对但无线调试当前不通
+        //   （Android 17 以前系统会自动关闭无线调试）→ 不放弃，自动拉起系统共享屏幕授权兜底
+        //   （只传声音、不传画面）。授权后 AudioSend 直接用投屏采音；无线调试恢复后仍优先无线调试。
+        if (!btBlocks && !needPlaybackOutput && paired
+                && CapturePolicy.zoneAutoFallbackToProjection(Build.VERSION.SDK_INT,
+                        engine.zoneState(), engine.sourceKind(), paired, elevatedReady)) {
+            if (zoneAutoProjTried) {
+                return;
+            }
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                zoneAutoProjTried = true;   // 授权回调里复位 → 下一拍继续自动拉起共享屏幕授权
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                return;
+            }
+            zoneAutoProjTried = true;
+            zoneProjAsked = true;
+            toast("无线调试连不上，自动改用系统共享屏幕授权（只传声音、不传画面）；请在系统窗口点「允许」");
+            if (!requestProjection()) {
+                zoneAutoProjTried = false;
+                toast("这台设备没有投屏服务，采不了设备媒体声；请打开系统「无线调试」后再进域");
+            }
             return;
         }
         if (btBlocks || needPlaybackOutput) {
@@ -3142,22 +3178,14 @@ public class MainActivity extends Activity {
         box.addView(text(who + "想播放你手机的声音", 16f, FG, true));
         boolean paired = ElevatedAdb.isPaired(this);
         boolean btBlocks = ElevatedAdb.mediaRouteBlocksElevated(this);
-        // ★ 2.54.20：域内出声播放必须用系统投屏授权采集（媒体输出不改道，音量键才能调本机真实音量）。
-        final boolean zonePlayback = kind == CAP_PROMPT_ZONE && engine != null
-                && engine.needsProjectionForPlayback();
         // ★ 2.54.22：点对点/广播的「外放档」（手机也外放）同样必须走投屏采集：不再经过
         //   REMOTE_SUBMIX + 监听音轨回放（K90 上这条回路会拖慢/回采采音流，导致电脑端卡顿）。
+        // ★ 2026-12-29：域内激活/出声都优先无线调试，不再有「域内出声强制投屏」分支。
         final boolean sendPlayback = (kind == CAP_PROMPT_SEND || kind == CAP_PROMPT_BROADCAST)
                 && engine != null && (engine.sendWouldPlayOutLoud() || pendingSwitchToExternal);
-        final boolean playbackProj = zonePlayback || sendPlayback;
+        final boolean playbackProj = sendPlayback;
         String body;
-        if (zonePlayback) {
-            body = "现在域里选的是「出声」（本机播放整个域的混合声）。\n\n"
-                    + "出声播放时要用系统投屏授权来采本机声音（只传声音、不传画面）：这样媒体输出不会被改道，"
-                    + "音量键调的就是本机真实音量 —— 能调大、调小，也能把外放关掉。\n\n"
-                    + "Android 会弹一次「录制或投放」窗口（授权时选「共享整个屏幕」）；App 存活期间只需授权一次。\n"
-                    + "只想静默送声、不需要本机外放时，切回「激活」即可继续走无线调试免弹窗采音。";
-        } else if (pendingSwitchToExternal) {
+        if (pendingSwitchToExternal) {
             body = "当前正在「静音档」送声（手机不响，走无线调试 shell 采音）。\n\n"
                     + "切到外放档（手机也播放本机声音）需要系统投屏授权采集（只传声音、不传画面）："
                     + "这样媒体输出不会被改道，手机正常外放、音量键调的就是本机真实音量。\n\n"
@@ -3175,7 +3203,8 @@ public class MainActivity extends Activity {
                     + "请点「继续」用系统屏幕共享/投屏授权采集（授权时选「共享整个屏幕」；只传声音，不传画面），"
                     + "或者断开蓝牙后再进域使用无线调试免弹窗采音。";
         } else if (paired) {
-            body = "已配对无线调试，但当前连不上本机的无线调试服务（请确认系统设置里的「无线调试」还开着）。\n\n"
+            body = "已配对无线调试，但当前连不上本机的无线调试服务（Android 17 以前系统会自动关闭「无线调试」）。\n\n"
+                    + "域内采音会自动改用系统共享屏幕授权兜底；也可以在这里手动选择：\n"
                     + "· 重试无线调试：不弹任何系统窗，由无线调试助手直接采音。\n"
                     + "· 继续：Android 会弹一次「录制或投放」窗口（它写着共享屏幕，其实只传声音）。\n\n"
                     + "只采集手机正在播放的声音（音乐/视频/游戏），不包括屏幕画面，也不采麦克风。";
@@ -3198,6 +3227,7 @@ public class MainActivity extends Activity {
                     d.dismiss();
                     ElevatedAdb.clearUnavailable();
                     zoneProjAsked = false;
+                    zoneAutoProjTried = false;
                     resumeCaptureAfterElevated(kind, peer);
                 }
             });
@@ -3215,6 +3245,7 @@ public class MainActivity extends Activity {
                         pendingSendAfterPair = true;
                     }
                     zoneProjAsked = false;
+                    zoneAutoProjTried = false;
                     startElevatedPairingFlow();
                 }
             });
@@ -3276,9 +3307,7 @@ public class MainActivity extends Activity {
                 toast("这台设备没有投屏服务，采不了设备媒体声；可在应用内配对无线调试（免弹窗）");
                 return;
             }
-            toast(engine != null && engine.needsProjectionForPlayback()
-                    ? "请在系统窗口点「允许」（出声播放用系统投屏授权采集，本机音量键才能调真实音量）"
-                    : "请在系统窗口点「允许」。以后想免弹窗：在「设置」里配对一次无线调试即可");
+            toast("请在系统窗口点「允许」。（域内激活/出声都优先走无线调试；无线调试不通时会自动改用系统共享屏幕授权）");
             return;
         }
         if (kind == CAP_PROMPT_SEND) {
@@ -5112,6 +5141,7 @@ public class MainActivity extends Activity {
         addPermLine(box, "详细说明",
                 "配对方法：打开系统开发者选项里的「无线调试」，点「使用配对码配对设备」拿到 6 位配对码，再点下方按钮"
                 + "（会跳到无线调试页，同时把配对码输入框放到通知栏，需先允许通知权限）。系统关闭无线调试后需要重新打开；"
+                + "域内采音优先走无线调试（免弹窗）；Android 17 以前系统会自动关闭无线调试，无线调试不通时会自动改用系统投屏授权（一次授权）；"
                 + "部分品牌系统限制 REMOTE_SUBMIX 时会自动回退系统共享屏幕授权。", DIM);
         addPermActions(box, permAction(paired ? "重新配对无线调试" : "配对无线调试", !paired,
                 new View.OnClickListener() {

@@ -162,12 +162,10 @@ code,.mono{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-vari
 html:not(.fullui) .kitprefs .kitrow:nth-child(4),
 html:not(.fullui) .kitprefs .kitcolor,
 html:not(.fullui) .kitprefs .kitlbl{display:none!important}
-/* 简洁档的设置页只留人看的：端口设置、设备关系图属于排障/进阶，切「详细」再看。 */
+/* 简洁档的设置页只留人看的：端口设置属于排障/进阶，切「详细」再看。 */
 html:not(.fullui) .card[data-card="ports"],
-html:not(.fullui) .card[data-card="rel"]{display:none!important}
-/* 简洁档里端口/关系图分区不显示，左栏对应的两颗分区小标题也一起隐藏，避免点了没反应 */
+/* 简洁档里端口分区不显示，左栏对应的分区小标题也一起隐藏，避免点了没反应 */
 html:not(.fullui) .rail-set-btn[data-target="settingsPorts"],
-html:not(.fullui) .rail-set-btn[data-target="settingsRel"]{display:none!important}
 /* ★ 2026-12-18：监控时左栏换成老监控页的控制键（本机 / 恢复声音 / 放行防火墙 / 诊断）。 */
 .rail-monitor{display:none;flex-direction:column;gap:7px;margin:4px 0 0}
 body[data-pane="monitor"] .rail-tabs{display:none}
@@ -682,116 +680,6 @@ pre{
 .toast.ok{border-color:rgba(var(--ok-rgb),.45)}
 .toast.err{border-color:rgba(var(--err-rgb),.5)}
 
-/* ---------------- 设备关系图（ComfyUI 风格） ----------------
-   ★ 2026-10-18 用户要求：节点可拖、线是柔和的曲线、按连接方式分色（WiFi 蓝 / 蓝牙绿 / 广播橙），
-   整块当成"图标式的监控"，只表示连接关系。节点是绝对定位的 div（好做圆角卡片和圆点），
-   线画在它下面那层 SVG 里（好做贝塞尔 + 点线删除 + 命中测试）。 */
-#relWrap{position:relative;height:400px;overflow:hidden;border:1px solid var(--line);
-  border-radius:14px;background:
-    radial-gradient(700px 300px at 12% 0%,rgba(var(--acc-rgb),.06),transparent),
-    radial-gradient(600px 300px at 88% 100%,rgba(var(--acc2-rgb),.06),transparent),
-    rgba(var(--surf-rgb),.02);
-  /* ★ 2026-10-18 用户：「comfyui不要有滚动条，可以用按住CTRL+滚轮放大缩小。像网页一样。
-     但是不能连着外面主页面一起变」——所以这里 overflow:hidden（一条滚动条都不出现），
-     改用「Ctrl+滚轮缩放 + 在空白处按住拖平移」来逛整张图，见 relInitEvents 里的说明。 */
-  cursor:grab}
-#relWrap.panning{cursor:grabbing}
-#relCanvas{position:relative;min-width:100%;width:1000px;height:400px;min-height:100%;transform-origin:0 0}
-#relSvg{position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible}
-/* ★ 节点层必须 `pointer-events:none` + 节点自己 `auto`：这一层是一个铺满整块的 div，
-   默认会**挡住底下 SVG 里的线** —— 后果就是"点线删除"永远点不中（鼠标落在 div 上，
-   而不是在那条 path 上）。节点自己开着 auto，所以拖拽/圆点照常。
-   ★ 幽灵线（拖出来的那半条）也要 none：松手那一刻它正好停在指针底下，
-   不关掉的话 elementFromPoint 会先摸到它，落点判断就废了。 */
-#relNodes{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
-/* ★ 2.55：域用大框包住成员设备（公域/私域不再画中心节点+连线），标题贴在框上边框 */
-#relNodes .relzone{position:absolute;box-sizing:border-box;z-index:0;pointer-events:none;
-  border:1.5px solid rgba(176,108,255,.62);border-radius:18px;
-  background:rgba(176,108,255,.055);
-  box-shadow:inset 0 0 34px rgba(176,108,255,.06)}
-#relNodes .relzone .rzhead{position:absolute;left:14px;top:0;transform:translateY(-50%);
-  display:flex;align-items:baseline;gap:8px;max-width:calc(100% - 28px);
-  padding:3px 11px;border-radius:999px;background:var(--bg2);
-  border:1px solid rgba(176,108,255,.55);color:#e6d2ff;font-size:12px;font-weight:650;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#relNodes .relzone .rzhead span{color:var(--dim);font-size:10.5px;font-weight:400;
-  overflow:hidden;text-overflow:ellipsis}
-#relSvg .ln{fill:none;stroke-width:2.4;stroke-linecap:round;cursor:pointer;pointer-events:stroke}
-#relSvg .ln.wifi{stroke:var(--acc)}
-#relSvg .ln.bt{stroke:var(--ok)}
-#relSvg .ln.bc{stroke:var(--warn)}
-#relSvg .ln.zone{stroke:#b06cff;stroke-width:2.8}
-#relSvg .ln.dashed{stroke-dasharray:6 6;opacity:.55}
-/* ★ 2026-11-04（第四轮，用户截图「这个颜色也不对呀」）：**颜色只表示链路种类**，
-   状态一律只用线型/透明度表达 —— 同一链路永远同色，不随状态乱变。
-   红色是**回环专用**（见下面 .ln.cycle），状态类绝不再抢这个颜色。
-     · no_data  = 两端在线、这条流暂时没数据 → 本色实线 + 半透明；
-     · offline  = 见过面的真设备当前不在线 → 本色实线 + 更淡；
-     · missing  = 身份确实不存在 → 本来就不上图（relBuild 里直接跳过），
-                  这里只留一条保底样式，万一漏画也保持本色、只压淡。 */
-#relSvg .ln.nodata{opacity:.55}
-#relSvg .ln.offline{opacity:.3}
-#relSvg .ln.missing{stroke-dasharray:7 6;opacity:.4}
-/* ★ 2026-10-18 用户第 4 条：「如果comfyui的线图出现了回环，即声音回环。要在ui最上方表明警告。
-   并将回环线路标红，但是正常运行，一切后果让使用者自己承担。」——回环的线一律标红加粗，
-   程序照常跑（不拦），顶部那条警告条见 renderLoopWarn。 */
-#relSvg .ln.cycle{stroke:var(--err);stroke-width:3.6;opacity:1;stroke-dasharray:none}
-#relSvg .ln:hover{stroke-width:4}
-#relSvg .lnhot{fill:none;stroke:transparent;stroke-width:16;cursor:pointer}
-#relSvg .ghost{fill:none;stroke:var(--dim);stroke-width:2.4;stroke-dasharray:5 5;pointer-events:none}
-.relnode{position:absolute;z-index:1;width:158px;padding:9px 12px;border-radius:13px;cursor:grab;
-  background:rgba(var(--surf-rgb),.05);border:1px solid var(--line);user-select:none;
-  /* 上面那层 `pointer-events:none` 是为了不挡线；节点自己必须收回点击权。 */
-  pointer-events:auto;
-  transition:border-color .15s,box-shadow .15s}
-.relnode:hover{border-color:var(--line2)}
-/* ★ v2.27（用户第 6 条）：拖到另一张卡上时高亮，提示"松开即合并"。 */
-.relnode.merge-ready{border-color:var(--warn);box-shadow:0 0 0 3px rgba(var(--warn-rgb),.25),0 0 18px rgba(var(--warn-rgb),.35)}
-#relMergeHint{position:fixed;z-index:60;display:none;pointer-events:none;padding:5px 9px;border-radius:8px;
-  background:var(--pop);border:1px solid var(--warn);color:var(--warn-fg);font-size:12px;white-space:nowrap}
-.rmsplit{position:absolute;right:6px;bottom:5px;font-size:10px;line-height:1.4;padding:2px 7px;
-  border-radius:7px;border:1px solid var(--line2);background:rgba(var(--surf-rgb),.06);
-  color:var(--muted);cursor:pointer}
-.rmsplit:hover{color:var(--warn);border-color:var(--warn)}
-.relnode.self{border-color:rgba(var(--acc-rgb),.45);
-  background:linear-gradient(180deg,rgba(var(--acc-rgb),.10),rgba(var(--acc2-rgb),.06))}
-.relnode.bt{border-color:rgba(var(--ok-rgb),.35)}
-.relnode.zone{border-color:rgba(176,108,255,.65);background:rgba(176,108,255,.10);cursor:default;
-  box-shadow:0 0 0 1px rgba(176,108,255,.12) inset}
-.relnode.zone .rk{display:none}
-.relnode.off{opacity:.5}
-.relnode .rz{display:inline-block;margin-top:4px;font-size:10px;line-height:1.5;padding:1px 6px;border-radius:999px;
-  color:#d8b8ff;border:1px solid rgba(176,108,255,.55);background:rgba(176,108,255,.14);white-space:nowrap;
-  max-width:100%;overflow:hidden;text-overflow:ellipsis}
-.relnode .rn{font-weight:650;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;
-  white-space:nowrap;color:var(--fg)}
-.relnode .rs{font-size:11px;color:var(--dim);margin-top:2px;overflow:hidden;
-  text-overflow:ellipsis;white-space:nowrap;
-  font-family:ui-monospace,Menlo,Consolas,monospace}
-.relnode .rk{position:absolute;top:50%;width:12px;height:12px;margin-top:-6px;border-radius:50%;
-  background:var(--bg2);border:2px solid var(--line2)}
-/* ★ 2026-10-18 用户第 2 条：「comfyui中应当只能控制电脑的主动发送声音。我刚刚连线发现，
-   手机设备的发送线也能拖拽」——现在**只有本机那两个圆点能当拖拽起点**：
-     本机右侧「送」→ 拖到某台设备 = 本机送给它（主动发）；
-     本机左侧「收」→ 拖到某台设备 = 本机收听它（用户当场选了"送+收都留"）。
-   设备那一侧的圆点只是**落点提示**（不是拖拽起点）；蓝牙那张连落点都不给，免得拖半天
-   拖出一条不存在的路由（蓝牙是物理链路，不是路由端点）。 */
-.relnode .rk.send{right:-7px;cursor:crosshair}
-.relnode .rk.recv{left:-7px;cursor:crosshair}
-.relnode .rk.drop{left:-7px;background:rgba(var(--surf-rgb),.05);border-color:var(--line)}
-.relnode .rk:hover{border-color:var(--acc);background:var(--acc)}
-.relnode.bt .rk{display:none}
-.rellegend{display:flex;gap:18px;flex-wrap:wrap;align-items:center;margin-top:10px;
-  font-size:12px;color:var(--dim)}
-.rellegend .sw{display:inline-block;width:18px;height:3px;border-radius:2px;margin-right:6px;
-  vertical-align:middle}
-.rellegend .sw.wifi{background:var(--acc)}
-.rellegend .sw.bt{background:var(--ok)}
-.rellegend .sw.bc{background:var(--warn)}
-.rellegend .sw.zone{background:rgba(176,108,255,.10);border:1.5px solid rgba(176,108,255,.62);height:12px;border-radius:4px}
-.rellegend .sw.zone{width:14px;vertical-align:middle}
-.rellegend .sw.cyc{background:var(--err)}
-.rellegend .dim{color:var(--dim2)}
 /* ★ 2026-10-18 用户第 4 条：回环要在 UI 最上方警告。这一条是全局的（每一页都看得见），
    因为回环是**整套路由**的性质，不该非得点进「版本号」才知道。 */
 #loopWarn{display:none;margin:10px 18px 0;padding:10px 14px;border-radius:12px;
@@ -1457,8 +1345,6 @@ html:not(.fullui) .card .body { padding-top: 6px; }
                   title="端口设置：单击跳转到本分区">端口设置</button>
           <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="settingsVersion"
                   title="版本与运行：单击跳转到本分区">版本与运行</button>
-          <button class="tab rail-sub-btn rail-set-btn" type="button" data-target="settingsRel"
-                  title="设备关系图：单击跳转到本分区">设备关系图</button>
           <button class="tab rail-sub-btn" type="button" data-tab="report" onclick="reportBug()"
                   title="自动打包诊断包到「下载」文件夹 + 复制 QQ 群号 1012968310">我要报官</button>
           <button class="tab rail-sub-btn" type="button" data-tab="qr" onclick="setRail('qr')" title="手机端扫码打开控制台">手机端二维码</button>
@@ -2015,6 +1901,17 @@ html:not(.fullui) .card .body { padding-top: 6px; }
             <span class="mini">点一下卡片变成蓝色，就是把它的声音送出去；可以点好几张，接收方听到的是混在一起的一份。</span>
           </div>
           <div id="chSourceCards" class="chcards"></div>
+          <!-- ★ 2026-12-28：广播发送增益。现场（Win7 等）声音偏小时只放大发出去的那份样本，
+               不动 Windows 麦克风/声卡设置，也不影响本机监听音量。默认 1.0 与旧版完全一致。 -->
+          <div id="chSendGainRow" style="display:flex;align-items:center;gap:8px;margin-top:10px">
+            <label for="chBroadcastGain" style="font-size:12.5px;color:var(--dim);white-space:nowrap">广播发送音量</label>
+            <input type="range" id="chBroadcastGain" min="0" max="8" step="0.1" value="1"
+                   oninput="chBroadcastGainLabel(); setBroadcastGain(this.value)"
+                   title="只放大/缩小广播发出去的声音（0–8 倍），不修改 Windows 麦克风或声卡设置"
+                   style="flex:1;min-width:90px">
+            <span class="v mono" id="chBroadcastGainVal" style="min-width:3.5em;text-align:right">1.0×</span>
+          </div>
+          <div class="mini" style="margin-top:4px">发出去的声音太小时把它调大（1.0×＝原始音量，最大 8.0×）；只影响广播发给别人的那一份，本机监听和 Windows 设置不变。</div>
         </div>
         <div class="chblock" style="margin-top:14px">
           <div class="chhead">自己这边也放一份
@@ -2290,6 +2187,8 @@ html:not(.fullui) .card .body { padding-top: 6px; }
     <section class="card set-sec" id="settingsVersion" data-card="ver" data-pane="ver">
       <h2>版本与运行</h2>
       <div class="body tight">
+        <!-- ★ 2026-12-28：累计使用时长，放在版本号上面（值来自本地 /api/support 的 support_seconds）。 -->
+        <div class="mini" id="versionUsage" style="margin-bottom:6px;color:var(--dim)"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <!-- 版本号必须显眼：用户上次拿一个 7 小时前的旧 exe 测了一整天，
                而面板上没有任何地方写着自己在跑哪一版。 -->
@@ -2330,48 +2229,6 @@ html:not(.fullui) .card .body { padding-top: 6px; }
               <button type="button" class="ghost" onclick="cancelUninstall()">取消</button>
             </div>
           </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ★ 2026-10-18 用户：「在版本号那边加入comefyui（类似感觉就好，支持拖拽，可以连线最好）
-         以显示局域网内+蓝牙设备与本机关系，线条以柔和曲线分颜色标明是WIFI/蓝牙/广播模式连接。
-         （可以当作一个图标式的监控，但是仅表示连接关系）」
-         两个细节是按用户当场的两个选择做的：
-           · 「可操作：拖线 = 真建路由」—— 从一台的**右侧圆点**拖到另一台的**左侧圆点**，
-             就真的建一条「它送给你」路由（方向就是拖的方向），和点设备卡片上的按钮等价；
-           · 「连设备之间的路由也画」—— 不只是本机↔设备，两台设备之间已有的路由也画出来。
-         纯 SVG + 绝对定位的 div 手画，**不引任何外部库**（局域网里外链加载不出来，
-         自检脚本也会把外链判为不合格）。
-         ★ 2026-10-18 同样去掉 `full` 类：这是一张"看的"图，简洁档也该看得见。 -->
-    <section class="card set-sec" id="settingsRel" data-card="rel" data-pane="ver">
-      <h2>设备关系图
-        <span class="sub">拖节点摆位置；按住 Ctrl 滚轮缩放；在空白处按住拖可以平移；
-          从本机的圆点拖到某台设备 = 建一条路由（右边那个圆点＝送给它，左边＝收听它）；点线删掉它</span>
-        <span class="right">
-          <!-- ★ 2026-11-04（第四轮）：只有 `missing`（对端身份确实不存在、连续 60 秒解析不到）
-               才进这份清理清单；它**已经不上关系图**（图上不再出现"不在线 / 不可达"的幽灵卡片），
-               `no_data`（两端在线但暂时没数据）和 `offline`（见过面的真设备只是关机）一律保留。 -->
-          <button class="tiny ghost" onclick="purgeStaleRoutes()" title="删除所有对端身份确实不存在（配置里的旧 id / 脏数据）的路由；两端在线的活路由不受影响">清理失效路由</button>
-          <button class="tiny ghost" onclick="relResetPos()" title="把所有节点放回自动排的位置，并把视图复位">重排</button>
-          <button class="tiny ghost" onclick="relRefresh(true)" title="立刻重新读一次关系">刷新</button>
-        </span>
-      </h2>
-      <div class="body tight">
-        <div id="relWrap">
-          <div id="relMergeHint">松开即合并为同一台设备</div>
-          <div id="relCanvas">
-            <svg id="relSvg" xmlns="http://www.w3.org/2000/svg"></svg>
-            <div id="relNodes"></div>
-          </div>
-        </div>
-        <div class="rellegend">
-          <span><i class="sw wifi"></i>Wi-Fi / 点对点</span>
-          <span><i class="sw bt"></i>蓝牙</span>
-          <span><i class="sw bc"></i>广播 / 收听</span>
-          <span><i class="sw zone"></i>域框（框内设备 = 同一公域/私域 · 全双工）</span>
-          <span><i class="sw cyc"></i>回环（红色加粗，程序照常跑）</span>
-          <span class="dim">颜色 = 链路种类，同一条链路永远同色；实线 = 现在真的有声音在流　半透明实线 = 暂无数据　更淡 = 对端离线　虚线 = 现在没有（蓝牙等待媒体 / 还没开始）；失效路由（身份不存在）不上图，去路由表清理</span>
         </div>
       </div>
     </section>
@@ -4961,6 +4818,23 @@ let updateInstallMsg = '';
 let updateNotifiedVersion = '';
 /* ★ 2.59.19：安装器写入的首次安装/更新安装标记只提示一次。 */
 let installStateNotified = false;
+/* ★ 2026-12-28：累计使用时长（显示在版本号上方）。数据来自本地 /api/support 的
+   support_seconds（UsageTracker 按实际运行时间累计），与 48 小时支持作者入口互不影响。 */
+let usageSeconds = null;
+function formatUsageHours(sec){
+  const h = Math.max(0, Number(sec) || 0) / 3600;
+  return '累计使用 ' + h.toFixed(1) + ' 小时';
+}
+function renderUsageHours(){
+  if(usageSeconds === null) return;
+  const text = formatUsageHours(usageSeconds);
+  const tagEl = $('versionUsage');
+  if(tagEl) tagEl.textContent = text;
+  const railEl = $('verlineUsage');
+  if(railEl){ railEl.textContent = text; return; }
+  // 首次拿到时长时版本号可能已经画过（里面还没有这一行），补画一次。
+  if($('verline') && state.status && state.status.build) renderVersion();
+}
 function updateDismissed(ver){
   try{ return localStorage.getItem('am-update-dismiss-' + String(ver || '')) === '1'; }catch(e){ return false; }
 }
@@ -5027,7 +4901,9 @@ function renderVersion(){
   const line = $('verline');
   if(line && b){
     const day = String(b.build_time || '').slice(0, 10) || '未知';
-    let lineHtml = `<b>v${esc(b.version)}</b><br>构建 ${esc(day)}`;
+    let lineHtml = '';
+    if(usageSeconds !== null) lineHtml += `<span id="verlineUsage">${esc(formatUsageHours(usageSeconds))}</span><br>`;
+    lineHtml += `<b>v${esc(b.version)}</b><br>构建 ${esc(day)}`;
     if(ready) lineHtml += `<br><span style="color:var(--warn);font-weight:600">可更新 v${esc(upd.version)}</span>`;
     setHtml(line, lineHtml);
     line.title = (b.text || '') + (b.path ? ('\n' + b.path) : '') + updateTag;
@@ -5613,6 +5489,28 @@ async function saveChannelSources(){
   // 兼容旧调用点：卡片墙没有"保存"按钮，点卡即保存（toggleChannelSource）。
   loadChannelSources(true);
 }
+let chBroadcastGainTimer = 0, chBroadcastGainBusy = false;
+function chBroadcastGainLabel(){
+  const v = $('chBroadcastGainVal'), el = $('chBroadcastGain');
+  if(v && el) v.textContent = parseFloat(el.value || '1').toFixed(1) + '×';
+}
+function setBroadcastGain(value){
+  const el = $('chBroadcastGain');
+  const val = Math.max(0, Math.min(8, parseFloat(value) || 0));
+  if(el) el.value = String(val);
+  chBroadcastGainLabel();
+  chBroadcastGainBusy = true;
+  clearTimeout(chBroadcastGainTimer);
+  chBroadcastGainTimer = setTimeout(async () => {
+    try{
+      await api('/api/settings', {broadcast_gain: val});
+    }catch(e){
+      toast('广播发送音量设置失败：' + e.message, 'err');
+    }finally{
+      chBroadcastGainBusy = false;
+    }
+  }, 250);
+}
 function chGainLabel(){ const v = $('chGainVal'); if(v) v.textContent = Number($('chGain').value).toFixed(2); }
 function setChannelGain(value){
   const el = $('chGain');
@@ -5632,6 +5530,11 @@ function renderChannel(ch){
   if($('chLocal') && !chLocalBusy && ('local' in ch)) $('chLocal').checked = !!ch.local;
   if($('chGain') && document.activeElement !== $('chGain')) $('chGain').value = ch.gain;
   chGainLabel();
+  if($('chBroadcastGain') && ('send_gain' in ch) && !chBroadcastGainBusy
+     && document.activeElement !== $('chBroadcastGain')){
+    $('chBroadcastGain').value = String(ch.send_gain);
+  }
+  chBroadcastGainLabel();
   renderLocalCard();
   const parts = [];
   if(mode === 'broadcast') parts.push('本机正在广播', '不收听其它设备');
@@ -5823,7 +5726,7 @@ let btAlwaysList = [];
     按钮默认黑色，只有这里命中（或设备确实已连/已常驻）才变蓝。 */
 let btOpenOk = new Set();
 /**
- * 最近一次读到的**全量**蓝牙设备（含被隐藏的），供「设备关系图」复用。
+ * 最近一次读到的**全量**蓝牙设备（含被隐藏的），供回环判定等复用。
  *
  * <p>★ 2026-10-18 为什么要有这一份、而不是让关系图自己去问服务端：
  * `bluetooth.list_devices_cached()` 的 docstring 明确写着"每个枚举要起一个 PowerShell（约 3 秒），
@@ -5873,9 +5776,8 @@ async function btRefreshOne(deviceId, beforeCount){
   const all = r.devices || [];
   btAlwaysList = (r.always || []).slice();
   btDevices = btShowHidden ? all : all.filter(d => !btHidden().includes(d.name));
-  // 顺便把这份全量留给「设备关系图」（它绝不自己去枚举蓝牙，见 btSnapshot 的说明）。
+  // 顺便把这份全量留给回环判定（自动刷新绝不自己再枚举一次蓝牙，见 btSnapshot 的说明）。
   btSnapshot = all;
-  relFollowBt();
   // 中圈的「蓝牙」要用这个（见 renderQualityRings）。
   state.btLink = ['connected', 'hfp', 'always', 'waiting', 'error', 'off']
     .find(st => all.some(d => d.link === st)) || '';
@@ -5953,9 +5855,8 @@ async function loadBluetooth(force = true){
     const isHidden = d => hidden.includes(d.name)
       || (d.aliases || []).some(a => hidden.includes(a));
     btDevices = btShowHidden ? all : all.filter(d => !isHidden(d));
-    // 把这份全量留给「设备关系图」：它复用这一份，绝不自己去枚举蓝牙（见 btSnapshot 的说明）。
+    // 把这份全量留给回环判定：复用这一份，绝不自己去枚举蓝牙（见 btSnapshot 的说明）。
     btSnapshot = all;
-    relFollowBt();
     // 中圈的「蓝牙」要用这个（见 renderQualityRings）：取最强的那一个状态。
     state.btLink = ['connected', 'hfp', 'always', 'waiting', 'error', 'off']
       .find(st => all.some(d => d.link === st)) || '';
@@ -6144,124 +6045,6 @@ async function btClose(index){
   setTimeout(() => { btRefreshOne(d.id, btDevices.length).catch(() => {}); }, 1200);
 }
 
-/* ══════════════════ 设备关系图（ComfyUI 风格） ══════════════════
-
-   ★ 2026-10-18 用户：「在版本号那边加入comefyui（类似感觉就好，支持拖拽，可以连线最好）以显示
-   局域网内+蓝牙设备与本机关系，线条以柔和曲线分颜色标明是WIFI/蓝牙/广播模式连接。
-   （可以当作一个图标式的监控，但是仅表示连接关系）」
-
-   用户当场选定的两件事：
-     · **拖线 = 真建路由**（不是画着玩）：从一台的右侧圆点拖到另一台左侧圆点 → 真的建一条
-       「它送给你」路由，方向就是拖的方向；
-     · **设备之间的路由也画**：不只是本机↔设备。
-
-   实现上刻意守住的几条：
-     · 不引任何外部库（局域网里外链根本加载不出来，tools/check_ui_syntax.py 也会判不合格）——
-       节点是绝对定位的 div（圆角卡片 + 两个圆点），线画在下面那层 SVG 里（贝塞尔 + 点线删除）；
-     · 线是不是"真的在通"取自 /api/monitor：**那条流里真的有数据**（字节/速率非 0）= 实线；
-       配置了但当前没声音在流（对方离线、已经停了） = 虚线 —— 这正是"仅表示连接关系"要的那层信息；
-       ★ 2026-10-19 用户「线的形式和实际情况不匹配」：原来只要 route_id 出现在监控里就算实线，
-         而"已配置 · 当前没有数据"那几行也带 route_id（它要用它给「断开」按钮），于是离线设备
-         还被画成实线。现在按"有没有数据"判。
-     · 蓝牙设备那一份**复用蓝牙卡片读回来的 btSnapshot**，关系图自己一次枚举都不发起
-       （`/api/bluetooth` 冷缓存时会起一个约 3 秒的 PowerShell，而且枚举会扰动正在保持的
-       蓝牙连接 —— `bluetooth.py` 里那条禁令就是为它写的）；
-     · 蓝牙只画不连：蓝牙是点对点的物理链路、不是路由端点，所以蓝牙节点不给圆点，
-       CSS 里直接 `.relnode.bt .rk{display:none}`，免得用户拖半天拖出一条不存在的线。
-*/
-
-var REL_W = 158, REL_ROW = 78, REL_COL_GAP = 76;
-var relPos = {};          // key -> {x,y}：用户拖过就记住
-var relNodes = [];        // 本次渲染的节点
-var relLinks = [];        // 本次渲染的线
-var relRank = {};         // key -> 层级（0 = 最左=只出不进；越大越靠右=只进不出）
-var relH = {};            // key -> 卡片实际高度（线的两端要按真实高度算圆心）
-var relEl = {};           // key -> DOM 节点（拖动时直接改它的 left/top）
-var relData = { flows: [] };
-/* ★ 2026-11-06（第 4b 条）：relBuild 里建的「名字 → 节点 key」映射。
-   合并判定必须在渲染阶段也用同一套键，否则 `'bt:'+名字` 和局域网 key 对不上，
-   会出现"合并了却还挂着拆开"或"两个气泡各一个拆开"。 */
-var relKeyOf = {};
-var relDragNode = null, relDragLink = null, relPan = null, relMergeTarget = null;
-/** 视图：平移 + 缩放（Ctrl+滚轮 / 空白处拖动）。存这里是"图谱自己的"，不碰浏览器缩放。 */
-var relView = { x: 0, y: 0, k: 1 };
-
-/** 把 relView 落到 #relCanvas 的 transform 上。 */
-function relApplyView(){
-  const c = $('relCanvas');
-  if(!c || !c.style) return;
-  c.style.transform = 'translate(' + relView.x + 'px,' + relView.y + 'px) scale(' + relView.k + ')';
-}
-/** 屏幕坐标 → 画布内容坐标（画布整体被 translate+scale 过，所以要反着算回来）。 */
-function relToCanvas(ev){
-  const c = $('relCanvas');
-  const rect = c ? c.getBoundingClientRect() : {left: 0, top: 0};
-  return {x: (ev.clientX - rect.left) / relView.k, y: (ev.clientY - rect.top) / relView.k};
-}
-
-/* ★ 2026-11-04（第 14 条）：布局版本。旧版本把本机固定在最左列，和"左进右出"
-   矛盾；旧坐标一旦留着，升级后图还是错的。版本号变了就一次性清掉本地拖拽坐标。 */
-var REL_LAYOUT_V = '5';   // ★ 2.55：域改成大框（成员按组连续排列），旧的中心节点/连线时代坐标作废
-function relLoadPos(){
-  try {
-    if(localStorage.getItem('wl-relpos-v') !== REL_LAYOUT_V){ relPos = {}; return; }
-    relPos = JSON.parse(localStorage.getItem('wl-relpos') || '{}') || {};
-  } catch(e){ relPos = {}; }
-}
-function relSavePos(){
-  try {
-    localStorage.setItem('wl-relpos-v', REL_LAYOUT_V);
-    localStorage.setItem('wl-relpos', JSON.stringify(relPos));
-  } catch(e){}
-}
-function relResetPos(){
-  relPos = {};
-  relSavePos();
-  relView = {x: 0, y: 0, k: 1};     // 「重排」同时把视图复位（不然缩到很小之后找不回来）
-  relApplyView();
-  relRender();
-  toast('已把节点放回自动排的位置', 'ok');
-}
-
-/**
- * ★ 2026-11-04（第 1/10 条）：一键清理失效路由。
- *
- * 那些"已配置 / 当前没有数据 / 0 B / 延迟 -"、对端根本不存在（如 `b1fbc20c-…`）的路由，
- * 引擎会把它们标成 stale 并从关系图上拿掉；但配置里还留着一条条垃圾。用户要的是
- * "明确标失效并可一键清理"，这个按钮就是那一键：只删引擎已经判定失效的，不碰任何活路由。
- */
-async function purgeStaleRoutes(){
-  try{
-    const r = await api('/api/routes/purge-stale', {});
-    const n = Number((r && r.count) || 0);
-    toast(n ? ('已清理 ' + n + ' 条失效路由') : '没有失效路由需要清理', 'ok');
-    try{ state.routes = (await api('/api/routes')).routes || state.routes; }catch(e){}
-    refreshAll();
-    relRefresh(true);
-  }catch(e){ toast('清理失效路由失败：' + e.message, 'err'); }
-}
-function relCanvasW(){
-  const c = $('relCanvas');
-  return (c && c.clientWidth) || 1000;
-}
-/* 一条柔和的三次贝塞尔：控制点水平伸出去，两端离得越远伸得越长 —— ComfyUI 那种"软软的线"。 */
-function relPath(x1, y1, x2, y2){
-  const dx = Math.max(36, Math.abs(x2 - x1) * 0.45);
-  return 'M ' + x1 + ' ' + y1 + ' C ' + (x1 + dx) + ' ' + y1 + ', ' +
-         (x2 - dx) + ' ' + y2 + ', ' + x2 + ' ' + y2;
-}
-
-/**
- * ★ v2.28（用户第 4 条）：反向边（回环）的"返回弧"。
- *   旧写法用 relPath，控制点先往右拐，视觉上就是"从右边绕上去、又从右边钻进去"。
- *   这里把两个控制点都抬到卡片上方（左出右回），一眼能看出是绕回来的那条。
- */
-function relReturnPath(x1, y1, x2, y2){
-  const lift = 34 + Math.min(72, Math.abs(y2 - y1) * 0.28);
-  return 'M ' + x1 + ' ' + y1 + ' C ' + (x1 - 54) + ' ' + (y1 - lift) + ', ' +
-         (x2 + 54) + ' ' + (y2 - lift) + ', ' + x2 + ' ' + y2;
-}
-
 /**
  * ★ 2026-11-04（第 9 条）：把同一台设备的多个身份归一到同一个"规范键"。
  *
@@ -6302,7 +6085,7 @@ function identityMap(){
     if(mac.length === 12) map[String(d.address)] = key;
   });
   // ★ v2.33（Q1）：人工拖动合并（relation_merges）也必须参与身份归一。
-  //   relBuild 早就按这笔记录把蓝牙卡并到宿主节点上，routeCycleInfo 却只认
+  //   监控关系图早就按这笔记录把蓝牙卡并到宿主节点上，routeCycleInfo 却只认
   //   btSnapshot 的 MAC/名字证据 —— 手动合并后回环边两端仍是两个身份，环就断了。
   //   这里只把合并记录映射到**与 routeCycleInfo 相同的 peer: 规范键**，不改身份注册表。
   (state.relation_merges || []).forEach(function(m){
@@ -6426,953 +6209,8 @@ function renderLoopWarn(){
   setHtml(el, '⚠ <b>检测到声音回环</b>：' + shown.join('　')
     + (info.edges.length > 4 ? ('　… 共 ' + info.edges.length + ' 条') : '')
     + '　—— 声音会绕一圈回到自己，可能啸叫或叠加。<b>程序照常运行，后果自负</b>；'
-    + '要消除就在「设置 → 设备关系图」里点掉其中一条<b>红色</b>的线。');
+    + '要消除就在「监控」页的关系图里点掉其中一条回环路由的线（或在设备卡片上断开一条）。');
   el.style.display = 'block';
-}
-
-/** 把当前状态拼成节点 + 线。只做数据，不碰 DOM。 */
-function relBuild(){
-  const me = state.self || {};
-  const nodes = [], links = [];
-  const keyOf = {};
-  relKeyOf = keyOf;
-
-  function addNode(key, kind, name, sub, online, id){
-    nodes.push({key: key, kind: kind, name: name, sub: sub, online: online !== false, id: id || ''});
-    return key;
-  }
-
-  addNode('self', 'self', me.name || '本机', '本机' + (me.host ? (' · ' + me.host) : ''), true, me.id);
-  if(me.id) keyOf[me.id] = 'self';
-  if(me.short_id) keyOf[me.short_id] = 'self';
-  if(me.name) keyOf[me.name] = 'self';
-  keyOf['self'] = 'self';
-  keyOf['本机'] = 'self';
-
-  const peerRows = [];
-  (state.peers || []).forEach(function(p){
-    const key = 'lan:' + (p.node_id || p.host || p.name);
-    addNode(key, 'lan', p.name || p.node_id || '?',
-            (p.host || '') + (p.online ? '' : ' · 离线'), !!p.online, p.node_id);
-    [p.node_id, p.short_id, p.name, p.host].concat(p.alias_ids || []).forEach(function(v){ if(v) keyOf[v] = key; });
-    peerRows.push({peer: p, key: key});
-  });
-
-  // ★ 2026-11-04（第 9 条）：同一台手机的 WiFi 链路与蓝牙链路原来是两个节点，
-  //   图上就出现"自己绕自己"的绿线。这里把蓝牙设备并进对应的局域网节点，
-  //   但**只用强证据**：对端自报的 bt_mac 与这台蓝牙设备的 MAC 一致，或
-  //   蓝牙名与"唯一一台"局域网设备的名字完全一致。证据不够就仍然分开画 ——
-  //   宁可多一个节点，也不能把两台真机并成一台。
-  function normName(v){ return String(v == null ? '' : v).split(/\s+/).filter(Boolean).join(' ').toLowerCase(); }
-  function normMac(v){ return String(v == null ? '' : v).replace(/[^0-9a-f]/gi, '').toLowerCase(); }
-  const nameCount = {};
-  function peerNames(p){
-    return [p.name, p.observed_bt_name].concat(p.bt_aliases || []).map(normName).filter(Boolean);
-  }
-  peerRows.forEach(function(row){
-    const seen = {};
-    peerNames(row.peer || {}).forEach(function(nm){ seen[nm] = true; });
-    Object.keys(seen).forEach(function(nm){ nameCount[nm] = (nameCount[nm] || 0) + 1; });
-  });
-  // ★ 2026-11-06（Q3）：合并后气泡要把归并进来的**所有身份**都写出来。
-  //   旧实现只留局域网那一个名字，用户看到手机名却看不到蓝牙名，
-  //   以为蓝牙那半被吞了。这里按归一化名字去重后追加到 node.aliases，渲染时用
-  //   「主名 / 别名1 / 别名2」。
-  function rememberNames(key, list){
-    const node = nodes.find(function(n){ return n.key === key; });
-    if(!node) return;
-    const base = normName(node.name);
-    if(!node.aliases) node.aliases = [];
-    (list || []).forEach(function(v){
-      const nm = String(v == null ? '' : v).trim();
-      if(!nm) return;
-      const nn = normName(nm);
-      if(!nn || nn === base) return;
-      const dup = node.aliases.some(function(a){ return normName(a) === nn; });
-      if(!dup) node.aliases.push(nm);
-    });
-  }
-  const btMerged = {};   // 蓝牙名 -> 局域网节点 key
-  // ★ 2026-11-06（第 4b 条）：人工「合并」必须在**创建蓝牙节点之前**就生效。
-  //   旧顺序是：先 addNode('bt:<名字>') 建出气泡 → 再读 relation_merges 改映射。
-  //   气泡已经建出来了，改映射只能影响连线和点击，删不掉那个节点 —— 现场就是
-  //   「两个气泡各挂一个『拆开』」。这里先建成 名字→归属节点 的表，下面循环里命中
-  //   就直接跳过建节点，合并后只剩一个气泡。
-  const relMergeBt = {};  // 归一化后的蓝牙名 -> 局域网节点 key
-  (state.relation_merges || []).forEach(function(m){
-    const bt = String((m && m.bt) || '').trim();
-    const ownerKey = keyOf[String((m && m.peer) || '')];
-    if(bt && ownerKey) relMergeBt[normName(bt)] = ownerKey;
-  });
-  (btSnapshot || []).forEach(function(d){
-    if(!d || !d.name) return;
-    // ★ 2026-11-06（第 4b 条）：这条蓝牙已经和某台局域网设备合并 → 不建气泡，
-    //   把它的身份键都指向那台设备，界面上就是**一个**气泡（两条链路）。
-    const relOwner = relMergeBt[normName(d.name)];
-    if(relOwner){
-      btMerged[d.name] = relOwner;
-      keyOf[d.name] = relOwner;
-      keyOf['bt:' + d.name] = relOwner;
-      const node = nodes.find(function(n){ return n.key === relOwner; });
-      if(node && d.link === 'connected') node.online = true;
-      rememberNames(relOwner, [d.name].concat(d.aliases || []));
-      return;
-    }
-    const mac = normMac(d.address);
-    const names = [d.name].concat(d.aliases || []).map(normName).filter(Boolean);
-    const owner = peerRows.find(function(row){
-      const p = row.peer || {};
-      if(mac.length === 12 && normMac(p.observed_bt_mac) === mac) return true;
-      // ★ v2.27（Bug-2.2）：手机在信标里自报的蓝牙名（observed_bt_name）才是
-      //   和 Windows 蓝牙卡片对得上的证据；局域网名经常形如「机型-四位」，跟蓝牙名不同。
-      return names.some(function(nm){
-        return !!nm && peerNames(p).some(function(pn){ return pn === nm && nameCount[nm] === 1; });
-      });
-    });
-    if(owner){
-      btMerged[d.name] = owner.key;
-      keyOf[d.name] = owner.key;
-      // 合并后只要有一条链路活着，就代表这台设备在线（不能出现"同一台手机一张在线一张离线"）。
-      const node = nodes.find(function(n){ return n.key === owner.key; });
-      if(node && d.link === 'connected') node.online = true;
-      rememberNames(owner.key, [d.name].concat(d.aliases || []));
-      return;
-    }
-    addNode('bt:' + d.name, 'bt', d.name, d.address || '蓝牙', d.link === 'connected', '');
-    keyOf[d.name] = 'bt:' + d.name;
-    if(normMac(d.address).length === 12) keyOf['mac:' + normMac(d.address)] = 'bt:' + d.name;
-  });
-
-  // ★ v2.27（用户第 6 条）：人工拖动合并留下的记录（蓝牙 ↔ 局域网）。
-  //   这里只改面板归属，不动注册表身份；卡片上的「拆开」会把这笔记录删掉。
-  (state.relation_merges || []).forEach(function(m){
-    const bt = String((m && m.bt) || '').trim();
-    const ownerKey = keyOf[String((m && m.peer) || '')];
-    if(!bt || !ownerKey) return;
-    btMerged[bt] = ownerKey;
-    keyOf[bt] = ownerKey;
-    keyOf['bt:' + bt] = ownerKey;
-    rememberNames(ownerKey, [bt]);
-  });
-
-  // ★ 2026-11-04（第四轮，用户截图）：图上只画**当前真的在设备列表里**的端点 ——
-  //   查不到就返回空，这条边直接不画。绝不现造"不在线 / 不可达"的卡片：
-  //   手机会重装换 id、老设备换网，否则图上永远挂着幽灵卡片，还拖着一条线（用户当场指的就是这个）。
-  //   路由本身仍在配置里（路由页可以删，也能一键「清理失效路由」）；设备回来时 keyOf 有了它，边自动恢复。
-  function keyForId(id){
-    const t = String(id || '');
-    if(!t || t === '*') return '';
-    return keyOf[t] || '';
-  }
-
-  // ★ 2.54：域关系 —— 关系图真实反映域：
-  //   · 域关闭 = 完全隐身（不画任何域节点/徽标，没开域的设备绝不标记）；
-  //   · 公域：画「公域」中心节点，连本机与所有打开域且在公域的设备（紫色全双工边）；
-  //   · 私域：画「私域 · 服务端名 · 端口 X」中心节点，只连同一私域成员；
-  //   · 不在私域时，局域网里的其它私域服务端也作为独立 hub 画出它的成员。
-  const zone = (state.zone && typeof state.zone === 'object') ? state.zone : {};
-  const zoneOn = !!zone.on;
-  const zoneMode = String(zone.mode || '');
-  const inDomain = zoneOn && !!zone.in_domain;
-  const zoneIsServer = !!zone.server;
-  const zonePort = Number(zone.port || 0);
-  function markZoneRole(key, text){
-    const node = nodes.find(function(n){ return n.key === key; });
-    if(node && text) node.zoneRole = text;
-  }
-  // ★ 2.55：域不再画「中心节点 + 连线」—— hub 节点只参与层级排版（frameOnly，不渲染成卡片），
-  //   成员键记在 hub.zoneMembers 上，relRender 用一个大圆角框把所有成员包起来。
-  function addZoneLink(hubKey, memberKey, live){
-    if(!hubKey || !memberKey) return;
-    const hubNode = nodes.find(function(n){ return n.key === hubKey; });
-    if(hubNode){
-      if(!hubNode.zoneMembers) hubNode.zoneMembers = [];
-      if(hubNode.zoneMembers.indexOf(memberKey) < 0) hubNode.zoneMembers.push(memberKey);
-    }
-    if(links.some(function(l){ return l.kind === 'zone' && l.from === hubKey && l.to === memberKey; })) return;
-    links.push({from: hubKey, to: memberKey, kind: 'zone', live: live !== false, both: true});
-  }
-  const zonePeers = (state.peers || []);
-  if(inDomain && zoneMode === 'public'){
-    const pm = Array.isArray(zone.public_members) ? zone.public_members : [];
-    const hubKey = 'zone:public';
-    addNode(hubKey, 'zone', '公域',
-            '所有打开域的设备自动互通 · ' + (1 + pm.length) + ' 台 · 全双工', true, '');
-    nodes[nodes.length - 1].frameOnly = true;
-    addZoneLink(hubKey, 'self', true);
-    markZoneRole('self', '公域 · ' + (Number(zone.state || 0) === 2 ? '出声' : '激活'));
-    pm.forEach(function(row){
-      const key = keyOf[String(row.node_id || '')] || keyOf[String(row.host || '')] || '';
-      if(!key || key === 'self') return;
-      markZoneRole(key, '公域 · ' + (Number(row.zone_state || 0) === 2 ? '出声' : '激活'));
-      addZoneLink(hubKey, key, !!row.online);
-    });
-  } else if(inDomain && zoneMode === 'private'){
-    const g = Array.isArray(zone.green) ? zone.green : [];
-    const masterId = String(zone.master || '');
-    const masterPeer = masterId ? zonePeers.find(function(p){ return String(p.node_id || '') === masterId; }) : null;
-    const masterName = zoneIsServer ? (me.name || '本机')
-      : String(zone.master_name || (masterPeer && masterPeer.name) || masterId || '私域');
-    const count = Number(zone.active_count || (1 + g.length));
-    const hubKey = 'zone:local';
-    addNode(hubKey, 'zone', '私域 · ' + masterName,
-            (zoneIsServer ? '本机主持' : '已加入') + ' · 专用端口 ' + zonePort + ' · ' + count + ' 台 · 全双工', true, '');
-    nodes[nodes.length - 1].frameOnly = true;
-    addZoneLink(hubKey, 'self', true);
-    markZoneRole('self', '私域 · ' + (zoneIsServer ? '服务端' : '成员') + ' · ' +
-                 (Number(zone.state || 0) === 2 ? '出声' : '激活'));
-    g.forEach(function(row){
-      const key = keyOf[String(row.node_id || '')] || keyOf[String(row.host || '')] || '';
-      if(!key || key === 'self') return;
-      const role = row.role || (row.zone_server ? 'server' : 'member');
-      const rs = Number(row.zone_state || 0);
-      markZoneRole(key, role === 'server' ? '私域 · 服务端'
-        : ('私域 · 成员 · ' + (rs === 2 ? '出声' : '激活')));
-      addZoneLink(hubKey, key, !!row.online);
-    });
-  }
-  if(zoneOn && inDomain){
-    // ★ 2.75（用户第 1 条）：未加入的私域不可见 —— 不再把局域网里其它私域 hub/成员画出来；
-    //   只标记当前所在域（公域或同一私域）的成员，其它私域设备不标记、不显示域徽标。
-    const myMaster = String(zone.master || '');
-    const ownServer = zoneIsServer ? String((me && me.node_id) || zone.server_id || '') : myMaster;
-    zonePeers.forEach(function(p){
-      if(!p.zone_on || Number(p.zone_state || 0) <= 0) return;
-      const key = keyOf[String(p.node_id || '')] || '';
-      if(!key || key === 'self') return;
-      const node = nodes.find(function(n){ return n.key === key; });
-      if(node && node.zoneRole) return;
-      if(zoneMode === 'public'){
-        if(p.zone_mode !== 'public') return;
-        markZoneRole(key, '公域 · ' + (Number(p.zone_state) === 2 ? '出声' : '激活'));
-      } else if(zoneMode === 'private'){
-        if(p.zone_mode !== 'private') return;
-        const pm = String(p.zone_master || '');
-        const sameGroup = p.node_id === myMaster || (ownServer && pm === ownServer) || (myMaster && pm === myMaster);
-        if(!sameGroup) return;
-        markZoneRole(key, p.zone_server ? '私域 · 服务端' : '私域 · 成员');
-      }
-    });
-  }
-
-  // 点对点路由（含「设备↔设备」——用户当场选的就是要画这一层）
-  const cycInfo = routeCycleInfo();
-  const cyc = cycInfo.pairs, imap = cycInfo.canon;
-  (state.routes || []).forEach(function(r){
-    // ★ 2026-11-04（第四轮）：身份确实不存在（missing / stale）的路由不上图。
-    //   它只留在路由表里，等用户点「清理失效路由」；图上不再出现"不在线 / 不可达"的幽灵卡片。
-    if(String(r.state || '') === 'missing' || r.stale) return;
-    const fromIds = [].concat(r.from || []), toIds = [].concat(r.to || []);
-    fromIds.forEach(function(aId){
-      toIds.forEach(function(bId){
-        const a = keyForId(aId), b = keyForId(bId);
-        if(!a || !b || a === b) return;
-        // ★ 第 9 条：归一后仍是同一台设备 → 这是同一台手机的 WiFi/蓝牙两条链路，不画自环。
-        const u = identityCanonId(aId, imap), v = identityCanonId(bId, imap);
-        if(u === v) return;
-        links.push({from: a, to: b, kind: 'wifi', route: r.id || '', mute: !!r.mute,
-                    live: false,
-                    // ★ 2026-11-04（第 1/14 条）：三态跟着边传下去 —— `no_data` 实线标注，
-                    //   只有 `missing` 才画虚线；`cycle` 仍然标红（程序照常跑）。
-                    state: String(r.state || 'ok'),
-                    // ★ 第 4 条：这条边属于某个环 → 画成红的（程序照常跑）
-                    cycle: !!cyc[u + '|' + v]});
-      });
-    });
-  });
-
-  // 广播 / 只听：从 monitor 的两条频道流里认，认出来的就是"本机↔全网设备"那一片橙线。
-  let bcSend = false, bcListen = false;
-  (relData.flows || []).forEach(function(f){
-    const ch = String(f.channel || '');
-    const rid = String(f.route_id || '');
-    // 有流在同一条路上 → 这条线是实线（真的在通）
-    // ★ 2026-10-19 用户：「线的形式和实际情况不匹配」——监控页里那些
-    //   「已配置 · 当前没有数据」的路由行**也带 route_id**（它要靠这个 id 提供「断开」按钮），
-    //   原来"只要这个 id 出现在监控里就算有声音在流"，于是"对方离线 + 已经停止发送"的路由
-    //   被画成了**实线** —— 而实线在图例里的意思正是"现在真的有连接/有声音在流"。
-    //   现在要求这条流里**真的有数据**（字节数和速率都不是 0）才算"在流"，否则画虚线。
-    const flowing = Number(f.bytes || 0) > 0 || Number(f.rate_kbps || 0) > 0;
-    if(rid && flowing){
-      const hit = links.filter(function(l){
-        return l.route && rid.split(',').indexOf(String(l.route)) >= 0;
-      });
-      hit.forEach(function(l){ l.live = true; });
-    }
-    if(ch === '广播' && String(f.state || '') === '正在广播') bcSend = true;
-    // ★ 2026-10-20：监控页那两路已经分开标了（"点对点" / "广播"），所以这里不再依赖通道名，
-    //   直接看 route_id：带 channel 的那条就是"本机在听广播"。
-    if(rid.indexOf('channel') >= 0 && String(f.to) === '本机') bcListen = true;
-  });
-  const lanOnline = nodes.filter(function(n){ return n.kind === 'lan' && n.online; })
-                         .map(function(n){ return n.key; });
-  // ★ 2.54：域打开（公域或私域）时，监控里的 channel 流属于域全双工，不是普通广播 ——
-  //   不能再把它画成对全网在线设备的橙色广播线（关系图必须真实反映域成员）。
-  if(!zoneOn){
-    if(bcSend) lanOnline.forEach(function(k){ links.push({from: 'self', to: k, kind: 'bc', live: true}); });
-    if(bcListen) lanOnline.forEach(function(k){ links.push({from: k, to: 'self', kind: 'bc', live: true}); });
-  }
-
-  // 蓝牙链路：连着 = 实线；电脑这边已就绪但手机还没发媒体音频 = 虚线。
-  // 并进局域网节点的那些也照样画（线接到那台设备上，标成蓝牙），但不重复画。
-  const btSeen = {};
-  (btSnapshot || []).forEach(function(d){
-    if(!d || !d.name) return;
-    const mergedKey = btMerged[d.name];
-    const key = mergedKey || ('bt:' + d.name);
-    if(btSeen[key]) return;
-    // ★ 2026-11-06（第 4a 条，用户图 3）：蓝牙链路的**方向是手机 → 电脑**。
-    //   现场把本机画成了发送方（self → 手机），而实际是手机先连上（电脑是 A2DP
-    //   Sink）、把声音送进电脑。箭头必须跟着实际收发方向走；双向就分别画两条，
-    //   这里两条 BT 边不合并（见下面的 bc 边也各自一条）。
-    if(d.link === 'connected'){
-      const bu = identityCanonId(d.name, imap);
-      btSeen[key] = 1;
-      links.push({from: key, to: 'self', kind: 'bt', live: true,
-                  cycle: !!cyc[bu + '|self']});
-    }
-    else if(d.link === 'waiting'){ btSeen[key] = 1; links.push({from: key, to: 'self', kind: 'bt', live: false}); }
-  });
-
-  // ★ 2.70：同一域框内的成员之间不画任何连线 —— 域本身就是全双工大框（成员自动互通），
-  //   框里再画旧路由/广播/蓝牙线既不真实（域内不走点对点路由），也会让用户误以为
-  //   "域里还有一条单独的连接"（现场截图：公域框里两台设备之间挂着一条蓝色路由线）。
-  //   在算层级之前就剔掉，避免旧路由把域内成员的排位拉开。
-  const zoneFrameOf = {};
-  nodes.forEach(function(n){
-    if(n.frameOnly && n.kind === 'zone'){
-      (n.zoneMembers || []).forEach(function(k){ if(!zoneFrameOf[k]) zoneFrameOf[k] = n.key; });
-    }
-  });
-  for(let zi = links.length - 1; zi >= 0; zi--){
-    const lk = links[zi];
-    if(lk.kind === 'zone') continue;
-    const fa = zoneFrameOf[lk.from], fb = zoneFrameOf[lk.to];
-    if(fa && fa === fb) links.splice(zi, 1);
-  }
-  relNodes = nodes;
-  relLinks = links;
-  // ★ 第 14 条：层级必须在"节点+边"都齐了之后才算（广播/蓝牙边也要参与）。
-  relRank = relComputeRank();
-}
-
-/**
- * ★ 2026-11-04（第 14 条）：算层级 —— **左入右出**的排位依据。
- *
- * ★ v2.28 起改为**以本机为参照的双向 BFS**（用户第 4 条的判据：源在左、本机在右）：
- *   · 上游（把声音送到本机的设备）→ 沿**入边**反向 BFS，离本机越远越靠左（层级 -1、-2…）；
- *   · 本机 → 第 0 层；
- *   · 下游（本机送出去的，例如蓝牙耳机）→ 沿**出边** BFS，越靠右（+1、+2…）。
- *   正向边于是永远从左指向右；反向边（互送形成的回环）单独画成返回弧并标红。
- *   这一步只做数据，不碰 DOM。
- */
-function relComputeRank(){
-  const nodes = relNodes, links = relLinks;
-  const outAdj = {}, inAdj = {};
-  nodes.forEach(function(n){ outAdj[n.key] = []; inAdj[n.key] = []; });
-  links.forEach(function(l){
-    if(l.from === l.to) return;
-    if(outAdj[l.from] && inAdj[l.to]){ outAdj[l.from].push(l.to); inAdj[l.to].push(l.from); }
-  });
-  const rank = {};
-  const selfKey = nodes.some(function(n){ return n.key === 'self'; }) ? 'self' : (nodes[0] && nodes[0].key);
-  if(!selfKey) return rank;
-  rank[selfKey] = 0;
-  // ① 上游：沿入边反向走，声音"流到本机"的方向 → 越上游越左（负层级）。
-  let queue = [selfKey];
-  while(queue.length){
-    const u = queue.shift();
-    (inAdj[u] || []).forEach(function(v){
-      if(rank[v] === undefined){ rank[v] = rank[u] - 1; queue.push(v); }
-    });
-  }
-  // ② 下游：沿出边正着走（本机 → 蓝牙耳机这类）→ 越下游越右（正层级）。
-  queue = [selfKey];
-  while(queue.length){
-    const u = queue.shift();
-    (outAdj[u] || []).forEach(function(v){
-      if(rank[v] === undefined){ rank[v] = rank[u] + 1; queue.push(v); }
-    });
-  }
-  // ③ 两个方向都走不到的（孤立/离线设备）：跟本机同一列，别假装它在左或在右。
-  nodes.forEach(function(n){ if(rank[n.key] === undefined) rank[n.key] = 0; });
-  return rank;
-}
-
-/** 没摆过的节点自动排位：层级越小越靠左（上游）……本机在右，下游更右；同层内往下堆。 */
-function relAutoPos(){
-  const W = relCanvasW();
-  let minRank = 0, maxRank = 0;
-  relNodes.forEach(function(n){
-    if(n.frameOnly) return;
-    const r = Number(relRank[n.key] || 0);
-    minRank = Math.min(minRank, r); maxRank = Math.max(maxRank, r);
-  });
-  // 层数多的时候把列距压紧，绝不让整张图撑出画布右边。
-  const cols = Math.max(1, maxRank - minRank);
-  const span = Math.max(REL_W + 24,
-    Math.min(REL_W + REL_COL_GAP, Math.max(1, (W - 44 - REL_W)) / cols));
-  function xFor(r){ return Math.round(22 + (r - minRank) * span); }
-  const placed = {};
-  let cursorY = 24;
-  // ① ★ 2.55：域成员按组连续排（同一列紧挨着）→ 域的大框只包住自己的成员，
-  //   不会把夹在中间的无关设备一起框进去。
-  relNodes.forEach(function(hub){
-    if(!hub.frameOnly || hub.kind !== 'zone') return;
-    let any = false;
-    (hub.zoneMembers || []).forEach(function(k){
-      if(placed[k]) return;
-      const node = relNodes.find(function(n){ return n.key === k && !n.frameOnly; });
-      if(!node) return;
-      if(!relPos[k]){
-        relPos[k] = {x: xFor(Number(relRank[k] || 0)), y: cursorY};
-      }
-      const p = relPos[k];
-      placed[k] = true;
-      any = true;
-      cursorY = Math.max(cursorY + REL_ROW, p.y + REL_ROW);
-    });
-    if(any) cursorY += Math.round(REL_ROW * 0.6);   // 两个域框之间留出间距
-  });
-  // ② 其它设备（不在任何域框里的）照旧按层级排；同列从域框之后接着堆，避免重叠。
-  const used = {};
-  relNodes.forEach(function(n){
-    if(placed[n.key] || n.frameOnly) return;
-    if(relPos[n.key]) return;
-    const r = Number(relRank[n.key] || 0);
-    if(used[r] === undefined) used[r] = (r === 0) ? Math.ceil((cursorY - 24) / REL_ROW) : 0;
-    relPos[n.key] = {x: xFor(r), y: 24 + used[r] * REL_ROW};
-    used[r] += 1;
-  });
-}
-
-/**
- * ★ 2026-11-04（第 14 条）：边的样式只由两个维度决定 ——
- *   ① **链路种类决定颜色**（Wi-Fi 蓝 / 蓝牙绿 / 广播橙），同一条链路永远同色，不随状态乱变；
- *   ② **状态只决定线型/透明度**（有数据=实线、暂无数据=本色半透明实线、离线=本色更淡实线、
- *      回环=红色加粗 —— 红色是回环专用）。
- * `missing` 的边本来就不上图（relBuild 里直接跳过），这里的 `missing` 分支只是兜底。
- */
-function relLinkClass(l){
-  let cls = 'ln ' + l.kind;
-  if(l.cycle) return cls + ' cycle';
-  if(l.state === 'missing') return cls + ' missing';
-  if(l.state === 'offline') return cls + ' offline';
-  if(l.state === 'no_data' || !l.live) return l.kind === 'bt' ? (cls + ' dashed') : (cls + ' nodata');
-  return cls;
-}
-/** 箭头颜色跟着**链路本色**走（回环仍是红色）—— 状态不再换箭头颜色。 */
-function relArrowId(l){
-  if(l.cycle) return 'arr-cycle';
-  return l.kind === 'bt' ? 'arr-bt' : (l.kind === 'bc' ? 'arr-bc' : (l.kind === 'zone' ? 'arr-zone' : 'arr-wifi'));
-}
-/** 箭头（SVG 不支持 context-stroke，按链路本色各定义一份；回环另有一份红色）。 */
-var REL_ARROWS =
-  '<defs>' +
-  '  <marker id="arr-wifi" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto" style="color:var(--acc)"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
-  '  <marker id="arr-bt" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto" style="color:var(--ok)"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
-  '  <marker id="arr-bc" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto" style="color:var(--warn)"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
-  '  <marker id="arr-zone" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto-start-reverse" style="color:#b06cff"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
-  '  <marker id="arr-cycle" viewBox="0 0 8 8" markerUnits="strokeWidth" markerWidth="6" markerHeight="6" refX="6.5" refY="4" orient="auto" style="color:var(--err)"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker>' +
-  '</defs>';
-
-/** ★ 2.55：算某个「域框」的包围盒 —— 用当前成员卡片的位置/高度实时算（拖节点时框跟着走）。 */
-function relFrameBounds(hubKey){
-  const hub = relNodes.find(function(n){ return n.key === hubKey; });
-  const members = (hub && hub.zoneMembers) || [];
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, count = 0;
-  members.forEach(function(k){
-    const p = relPos[k];
-    if(!p) return;
-    if(!relNodes.some(function(n){ return n.key === k && !n.frameOnly; })) return;
-    const h = relH[k] || 52;
-    minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
-    maxX = Math.max(maxX, p.x + REL_W); maxY = Math.max(maxY, p.y + h);
-    count++;
-  });
-  if(!count) return null;
-  const padX = 16, padTop = 16, padBottom = 18;
-  const left = Math.max(4, minX - padX);
-  const top = Math.max(14, minY - padTop);
-  return {left: left, top: top, width: (maxX + padX) - left, height: (maxY + padBottom) - top};
-}
-function relDrawFrames(){
-  const box = $('relNodes');
-  if(!box) return;
-  Array.prototype.forEach.call(box.querySelectorAll('.relzone'), function(el){
-    const b = relFrameBounds(el.dataset.hub);
-    if(!b){ el.style.display = 'none'; return; }
-    el.style.display = '';
-    el.style.left = b.left + 'px';
-    el.style.top = b.top + 'px';
-    el.style.width = b.width + 'px';
-    el.style.height = b.height + 'px';
-  });
-}
-
-/** 只重画线（拖节点时每次 mousemove 都要调，绝不能顺手重建 DOM，否则拖到一半就被换掉）。 */
-function relDrawLinks(){
-  const svg = $('relSvg');
-  if(!svg) return;
-  const out = [REL_ARROWS];
-  relLinks.forEach(function(l, i){
-    // ★ 2.55：域关系已经改成大框包住成员，不再画中心节点到成员的紫色连线。
-    if(l.kind === 'zone') return;
-    const a = relPos[l.from], b = relPos[l.to];
-    if(!a || !b) return;
-    const y1 = a.y + (relH[l.from] || 52) / 2;
-    const y2 = b.y + (relH[l.to] || 52) / 2;
-    // ★ 第 14 条：来源在左、去向在右。正常边从"源卡片右边缘"画到"目标卡片左边缘"；
-    //   只有回环的返回边（环里绕回来那一条）才反过来，从源左边缘画回目标右边缘 ——
-    //   那是环本身的几何，不这么做两条线会叠成一条，看起来像"方向错了"。
-    // ★ v2.28：端口由**层级**决定，不再由当前 x 坐标决定。坐标只是显示，层级才是规则：
-    //   正向（目标层 > 来源层）→ 源右边缘 → 目标左边缘（左进右出）；
-    //   同层 → 右侧小弧；反向（回环）→ 从上/下方绕回的返回弧，绝不从右侧"钻进去"。
-    const ra = Number(relRank[l.from] || 0), rb = Number(relRank[l.to] || 0);
-    let d;
-    if(ra === rb){
-      d = relPath(a.x + REL_W, y1, b.x + REL_W - 4, y2);
-    } else if(rb > ra){
-      d = relPath(a.x + REL_W, y1, b.x, y2);
-    } else {
-      d = relReturnPath(a.x, y1, b.x + REL_W, y2);
-    }
-    // 一条加粗的透明命中层 + 一条看得见的线：线才 2.4px，直接点它太难点中。
-    const cls = relLinkClass(l);
-    const arrow = ' marker-end="url(#' + relArrowId(l) + ')"' +
-      (l.both ? ' marker-start="url(#' + relArrowId(l) + ')"' : '');
-    out.push('<path class="lnhot" data-i="' + i + '" d="' + d + '"></path>');
-    out.push('<path class="' + cls + '" data-i="' + i + '"' + arrow +
-             ' d="' + d + '"><title>' + esc(relLinkText(l)) + '</title></path>');
-  });
-  if(relDragLink){
-    const a = relPos[relDragLink.from];
-    if(a){
-      const y1 = a.y + (relH[relDragLink.from] || 52) / 2;
-      out.push('<path class="ghost" d="' + relPath(a.x + REL_W, y1, relDragLink.x, relDragLink.y) + '"></path>');
-    }
-  }
-  svg.innerHTML = out.join('');
-  relDrawFrames();
-}
-
-function relNameOf(key){
-  const n = relNodes.find(function(x){ return x.key === key; });
-  return n ? n.name : key;
-}
-function relLinkText(l){
-  const a = relNameOf(l.from), b = relNameOf(l.to);
-  const kind = l.kind === 'bt' ? '蓝牙' : (l.kind === 'bc' ? '广播 / 收听'
-    : (l.kind === 'zone' ? '域（公域/私域成员，全双工）' : 'Wi-Fi 点对点'));
-  return (l.cycle ? '⚠ 回环：' : '') + kind + '：' + a + ' → ' + b +
-         (l.live ? '（现在有声音在流）' : '（当前没有声音在流）') +
-         (l.route ? '　点这条线可以删掉这条路由' : '');
-}
-
-function relRender(){
-  const box = $('relNodes'), svg = $('relSvg'), canvas = $('relCanvas');
-  if(!box || !svg) return;
-  if(!relNodes.length){
-    box.innerHTML = '<div class="empty" style="padding:24px">正在读取设备关系…</div>';
-    svg.innerHTML = '';
-    return;
-  }
-  relAutoPos();
-  const visibleNodes = relNodes.filter(function(n){ return !n.frameOnly; });
-  box.innerHTML = visibleNodes.map(function(n){
-    const p = relPos[n.key] || {x: 0, y: 0};
-    let cls = 'relnode';
-    if(n.kind === 'self') cls += ' self';
-    if(n.kind === 'bt') cls += ' bt';
-    if(n.online === false) cls += ' off';
-    // ★ 2026-10-18 用户第 2 条：「应当只能控制电脑的主动发送声音。我刚刚连线发现，
-    //   手机设备的发送线也能拖拽」——只有本机那两个圆点是**拖拽起点**；
-    //   设备那侧只是**落点提示**（拖着本机的圆点往它身上一放就行）。
-    const ports = n.kind === 'self'
-      ? '<span class="rk send" title="从这儿拖到某台设备 = 把这台电脑的声音送给它（主动发）"></span>'
-        + '<span class="rk recv" title="从这儿拖到某台设备 = 收听那台设备送来的声音"></span>'
-      : (n.kind === 'bt' ? '' : '<span class="rk drop" title="把本机那个「送」或「收」圆点拖到这儿"></span>');
-    // ★ v2.27（用户第 6 条）：合并过的卡片给一个明确的「拆开」入口。
-    // ★ 2026-11-06（第 4b 条）：判断"这张卡是不是合并后的那一张"必须走 keyOf ——
-    //   合并后蓝牙名和 'bt:<蓝牙名>' 都指向**同一个**局域网节点 key。旧实现只认
-    //   'bt:'+名字，局域网那张卡靠 `m.peer === n.id` 兜底，两边都可能命中，于是
-    //   两个气泡各挂一个「拆开」。改成"归属键 === 这张卡的 key"，保证只有一个入口。
-    let splitBtn = '';
-    let mergedByRelation = false;
-    if(n.kind !== 'self'){
-      mergedByRelation = (state.relation_merges || []).some(function(m){
-        const bt = String(m && m.bt || '');
-        if(!bt) return false;
-        const owner = relKeyOf[bt] || relKeyOf['bt:' + bt] || relKeyOf[String(m.peer || '')];
-        return owner ? owner === n.key : ('bt:' + bt === n.key);
-      });
-      const mergedByIdentity = (state.identity_merges || []).some(function(m){
-        return relKeyOf[String(m.keep || '')] === n.key || relKeyOf[String(m.drop || '')] === n.key;
-      });
-      if(mergedByRelation || mergedByIdentity){
-        splitBtn = '<button class="rmsplit" data-key="' + esc(n.key) + '" data-name="' + esc(n.name)
-          + '" title="把合并过的两半恢复成两张卡">拆开</button>';
-      }
-    }
-    // ★ 2026-11-06（第 4b 条）：合并后气泡要能看出"同一台设备的两条链路"
-    //   （Wi-Fi 点对点 + 蓝牙），否则用户会以为蓝牙那条丢了。
-    const subText = mergedByRelation
-      ? ((n.sub ? n.sub + ' · ' : '') + '含蓝牙链路')
-      : (n.sub || '');
-    // ★ 2026-11-06（Q3）：合并后的气泡显示「主名 / 归并进来的蓝牙名 / 别名」，
-    //   让用户一眼看出这是同一台设备的两条链路，而不是只留第一个名字。
-    const shownNames = [n.name].concat(n.aliases || []).filter(Boolean);
-    const fullName = shownNames.join(' / ');
-    return '<div class="' + cls + '" data-key="' + esc(n.key) + '"'
-      + ' style="left:' + p.x + 'px;top:' + p.y + 'px">'
-      + '<div class="rn" title="' + esc(fullName) + '">' + esc(fullName) + '</div>'
-      + '<div class="rs" title="' + esc(subText) + '">' + esc(subText) + '</div>'
-      + (n.zoneRole ? '<span class="rz" title="' + esc(n.zoneRole) + '">' + esc(n.zoneRole) + '</span>' : '')
-      + ports + splitBtn
-      + '</div>';
-  }).join('');
-
-  // 量一次真实高度：卡片里的字可能换行，圆心必须按量出来的来。
-  relH = {}; relEl = {};
-  Array.prototype.forEach.call(box.querySelectorAll('.relnode'), function(el){
-    const k = el.dataset.key;
-    relH[k] = el.offsetHeight || 52;
-    relEl[k] = el;
-  });
-  // ★ 2.55：域的大框（在节点下面一层；框的位置/大小由 relDrawFrames 按成员实际位置实时算）
-  const framesHtml = relNodes.filter(function(n){
-    return n.frameOnly && n.kind === 'zone' && (n.zoneMembers || []).length;
-  }).map(function(n){
-    return '<div class="relzone" data-hub="' + esc(n.key) + '">'
-      + '<div class="rzhead"><b>' + esc(n.name) + '</b><span>' + esc(n.sub || '') + '</span></div>'
-      + '</div>';
-  }).join('');
-  if(framesHtml) box.insertAdjacentHTML('afterbegin', framesHtml);
-  const W = relCanvasW();
-  let maxY = 0;
-  visibleNodes.forEach(function(n){
-    const p = relPos[n.key];
-    if(p) maxY = Math.max(maxY, p.y + (relH[n.key] || 52));
-  });
-  const H = Math.max(400, maxY + 40);
-  if(canvas) canvas.style.height = H + 'px';
-  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
-  svg.setAttribute('width', W);
-  svg.setAttribute('height', H);
-  relApplyView();
-  relDrawLinks();
-}
-
-/** 读一次关系数据并重画。不在「版本号」那一页就**不去请求**（省得白跑）。
-
- *  ★ 2026-10-18：这里**只**问 `/api/monitor`，**不问** `/api/bluetooth` —— 后者在缓存过期时
- *  会真的去起一个 PowerShell 枚举（约 3 秒），而且枚举本身会扰动正在保持的蓝牙连接，
- *  `bluetooth.py` 里那条"绝不能在面板轮询的请求上跑"的禁令就是为它写的。
- *  蓝牙那一份改用 btSnapshot（蓝牙卡片自己读回来的那份，见它的说明）。
- *  `/api/monitor` 是**便宜**的：它只读缓存里的设备名单和收发表，监控页自己就每 1 秒问一次。
- */
-async function relRefresh(force){
-  if(!force && activePane !== 'ver') return;
-  try{
-    const mon = await api('/api/monitor');
-    relData.flows = (mon && mon.flows) || [];
-  }catch(e){
-    // 读不到就按"只有本机、没有别的"画 —— 整块空白比一句"读不到"更让人以为功能坏了。
-  }
-  relBuild();
-  relRender();
-}
-
-/** 蓝牙卡片刚换了数据 → 关系图跟着重画一次（只在「版本号」那一页上才动手）。 */
-function relFollowBt(){
-  if(activePane !== 'ver') return;
-  relBuild();
-  relRender();
-}
-
-/** 拖线松开：真的建一条路由（方向 = 拖动方向）。 */
-async function relCreate(fromKey, toKey){
-  const a = relNodes.find(function(n){ return n.key === fromKey; });
-  const b = relNodes.find(function(n){ return n.key === toKey; });
-  if(!a || !b || fromKey === toKey) return;
-  if(a.kind === 'bt' || b.kind === 'bt'){
-    toast('蓝牙是点对点的物理链路，不能当路由端点：请在上面蓝牙那张卡上点「连接」', 'err');
-    return;
-  }
-  if(!a.id || !b.id){
-    toast('这台设备还没上报过节点 id（等它发一次信标再来拖）', 'err');
-    return;
-  }
-  // 同一条 from→to 已经在表里了就别再建一条：两条完全一样的路由在图上是**重叠的一条线**，
-  // 用户下次点它只会删掉其中一条，看起来就是"点了没反应"。重复路由对声音没有任何区别。
-  const already = (state.routes || []).some(function(r){
-    const f = [].concat(r.from || []).map(String), t = [].concat(r.to || []).map(String);
-    return f.length === 1 && t.length === 1 && f[0] === String(a.id) && t[0] === String(b.id);
-  });
-  if(already){
-    toast(a.name + ' → ' + b.name + ' 这条线已经有了（图上那条蓝线就是它）', 'ok');
-    return;
-  }
-  try{
-    await api('/api/routes/add', {route: {from: [a.id], to: [b.id], codec: 'pcm_s16', gain: 1.0}});
-    toast('已建路由：' + a.name + ' 送给 ' + b.name, 'ok');
-    // 自取一次路由表再画：refreshAll() 有可能因为"上一轮还没回来"（inFlight）整轮被跳过，
-    // 那样这条新线要等到下一个 2.5 秒才出现 —— 用户刚拖完却看不到线，就是"点了没反应"。
-    try{ state.routes = (await api('/api/routes')).routes || state.routes; }catch(e){}
-    refreshAll();
-    relRefresh(true);
-  }catch(e){ toast('建路由失败：' + e.message, 'err'); }
-}
-
-/**
- * 松手时指针落在**哪一张卡**上 —— 按几何位置算，不用 elementFromPoint。
- *
- * ★ 2026-10-18 实测换掉 elementFromPoint 的两个理由：
- *   ① SVG 里的线（`.ln` / `.lnhot` 都是 `pointer-events:stroke`）会**抢走命中**：
- *      指针明明落在某张卡上，elementFromPoint 却摸到一条从卡上穿过的线，于是
- *      `closest('.relnode')` 得空、"拖过去什么也没发生"；
- *   ② 画布整体被 translate+scale 过，elementFromPoint 的结果还受滚动位置影响，
- *      同一套坐标在不同视口下指向不同卡片（探针里反复复现）。
- *   改成直接拿每张卡的 getBoundingClientRect 比：点在卡里 = 命中；都不在卡里就取最近的
- *   一张（36px 以内），再远就当"没落上"，免得松手在空白处也被判成拖到了某台设备。
- */
-function relHitNode(clientX, clientY){
-  let best = '', bestD = Infinity;
-  Object.keys(relEl).forEach(function(k){
-    const el = relEl[k];
-    if(!el || !el.getBoundingClientRect) return;
-    const r = el.getBoundingClientRect();
-    if(!r.width || !r.height) return;
-    const dx = Math.max(r.left - clientX, 0, clientX - r.right);
-    const dy = Math.max(r.top - clientY, 0, clientY - r.bottom);
-    if(dx === 0 && dy === 0){ best = k; bestD = 0; return; }   // 点在卡片里，直接定案
-    if(bestD === 0) return;                                    // 已经命中卡里的了，别被顶掉
-    const d = Math.sqrt(dx * dx + dy * dy);
-    if(d < bestD){ bestD = d; best = k; }
-  });
-  return bestD <= 36 ? best : '';
-}
-
-/** 点线 = 删掉它（广播那两条没路由可删，指路到「广播」页）。 */
-async function relDeleteLink(l){
-  const text = relNameOf(l.from) + ' → ' + relNameOf(l.to);
-  if(l.kind === 'bc'){
-    toast('这条是广播 / 收听关系：请到「广播」那一页把开关关掉', 'err');
-    return;
-  }
-  if(l.kind === 'zone'){
-    toast('这条是域成员关系：请到「域」页退出私域或关闭域', 'err');
-    return;
-  }
-  if(!l.route){
-    toast('这条线不是本机建的路由，删不掉（它由对方那台管）', 'err');
-    return;
-  }
-  if(!window.confirm('删掉这条路由吗？\n' + text)) return;
-  try{
-    await api('/api/routes/delete', {id: l.route});
-    toast('已删掉 ' + text, 'ok');
-    try{ state.routes = (await api('/api/routes')).routes || state.routes; }catch(e){}
-    refreshAll();
-    relRefresh(true);
-  }catch(e){ toast('删除失败：' + e.message, 'err'); }
-}
-
-/* ---- 交互：拖节点摆位置 / 从**本机**的圆点拖出一条线 / Ctrl+滚轮缩放 / 空白处拖动平移 ---- */
-function relNodeName(key){
-  const n = (relNodes || []).find(function(x){ return x.key === key; });
-  return n ? (n.name || key) : '';
-}
-function relFindMergeTarget(key){
-  const source = relEl[key];
-  if(!source) return null;
-  const a = source.getBoundingClientRect();
-  let best = null, bestRatio = 0;
-  (relNodes || []).forEach(function(n){
-    if(n.key === key || n.kind === 'self' || n.kind === 'zone') return;
-    const el = relEl[n.key];
-    if(!el) return;
-    const b = el.getBoundingClientRect();
-    const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
-    const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
-    const area = w * h;
-    const smaller = Math.max(1, Math.min(a.width * a.height, b.width * b.height));
-    const ratio = area / smaller;
-    // 至少 25% 叠在一起才算"想合并"，避免拖过头误触。
-    if(ratio >= 0.25 && ratio > bestRatio){ best = n.key; bestRatio = ratio; }
-  });
-  return best;
-}
-async function relMergeDrop(aKey, bKey){
-  const a = (relNodes || []).find(function(n){ return n.key === aKey; });
-  const b = (relNodes || []).find(function(n){ return n.key === bKey; });
-  if(!a || !b){ relRender(); return; }
-  const msg = '把「' + a.name + '」和「' + b.name + '」合并为同一台设备？\n\n'
-    + '合并后：图上一张卡、共用路由入口；不会再出现"同一台手机两条线"。\n'
-    + '随时可以在卡片上的「拆开」恢复成两张卡。\n\n确定合并吗？';
-  if(!window.confirm(msg)){ relRender(); return; }
-  try{
-    const r = await api('/api/relation/merge', {a: a.key, b: b.key, a_name: a.name, b_name: b.name});
-    delete relPos[b.key];
-    toast('已合并：' + a.name + ' ↔ ' + b.name);
-    await refreshAll();
-  }catch(e){
-    toast('合并失败：' + e.message, 'err');
-    relRender();
-  }
-}
-async function relSplitIdentity(key, name){
-  if(!window.confirm('把「' + (name || key) + '」拆开成独立的设备？\n\n'
-    + '只撤销面板上的合并；路由一条都不会删。')) return;
-  try{
-    await api('/api/relation/split', {key: key, name: name || ''});
-    delete relPos[key];
-    toast('已拆开：' + (name || key));
-    await refreshAll();
-  }catch(e){
-    toast('拆开失败：' + e.message, 'err');
-  }
-}
-function relInitEvents(){
-  const box = $('relNodes'), svg = $('relSvg'), wrap = $('relWrap');
-  if(!box || !svg) return;
-  if(wrap){
-    /** 空白处按住拖 = 平移（第 3 条：不要滚动条，就像网页那样逛）。 */
-    wrap.addEventListener('mousedown', function(ev){
-      if(ev.target.closest && ev.target.closest('.relnode')) return;   // 节点上的事节点自己处理
-      relPan = {sx: ev.clientX, sy: ev.clientY, vx: relView.x, vy: relView.y};
-      wrap.classList.add('panning');
-      ev.preventDefault();
-    });
-    /**
-     * Ctrl+滚轮 = **只**缩放这张图。
-     *
-     * ★ 2026-10-18 用户第 3 条：「comfyui不要有滚动条，可以用按住CTRL+滚轮放大缩小。像网页一样。
-     * 但是不能连着外面主页面一起变（现在的主页面也可以滚轮放大缩小，别删。就是分开放大缩小）」
-     * —— `preventDefault()` 是这里的关键：不挡的话浏览器会把**整个页面**一起放大。
-     * 不按 Ctrl 时直接 return，滚轮照旧交给页面（用户明确要求主页面那套别删）。
-     * 缩放围绕**指针那一点**：指针底下的那个节点不会跑掉。
-     */
-    wrap.addEventListener('wheel', function(ev){
-      if(!ev.ctrlKey) return;
-      ev.preventDefault();
-      const rect = wrap.getBoundingClientRect();
-      const cx = (ev.clientX - rect.left - relView.x) / relView.k;
-      const cy = (ev.clientY - rect.top - relView.y) / relView.k;
-      const k = Math.max(0.35, Math.min(2.5,
-        relView.k * (ev.deltaY < 0 ? 1.12 : (1 / 1.12))));
-      relView.k = k;
-      relView.x = ev.clientX - rect.left - cx * k;
-      relView.y = ev.clientY - rect.top - cy * k;
-      relApplyView();
-    }, {passive: false});
-  }
-  box.addEventListener('mousedown', function(ev){
-    if(ev.target.closest && ev.target.closest('.rmsplit')) return;   // 「拆开」按钮不触发拖动
-    const card = ev.target.closest ? ev.target.closest('.relnode') : null;
-    if(!card) return;
-    const port = ev.target.closest ? ev.target.closest('.rk') : null;
-    const key = card.dataset.key;
-    // ★ 第 2 条：**只有本机那两个圆点**能当拖拽起点（右侧=送、左侧=收）。
-    //   设备那侧的圆点只是落点提示，从它拖不动 —— 这正是用户报的那个 bug。
-    if(port && key === 'self' && (port.classList.contains('send') || port.classList.contains('recv'))){
-      const c = relToCanvas(ev);
-      relDragLink = {from: key, mode: port.classList.contains('send') ? 'send' : 'recv',
-                     x: c.x, y: c.y};
-      ev.preventDefault();
-      return;
-    }
-    if(port) return;
-    const p = relPos[key];
-    if(!p) return;
-    const c = relToCanvas(ev);
-    relDragNode = {key: key, ox: c.x - p.x, oy: c.y - p.y};
-    ev.preventDefault();
-  });
-  document.addEventListener('mousemove', function(ev){
-    if(relPan){
-      relView.x = relPan.vx + (ev.clientX - relPan.sx);
-      relView.y = relPan.vy + (ev.clientY - relPan.sy);
-      relApplyView();
-      return;
-    }
-    if(!relDragNode && !relDragLink) return;
-    const c = relToCanvas(ev);
-    if(relDragNode){
-      const p = relPos[relDragNode.key];
-      if(!p) return;
-      p.x = Math.max(0, c.x - relDragNode.ox);
-      p.y = Math.max(0, c.y - relDragNode.oy);
-      const el = relEl[relDragNode.key];
-      if(el){ el.style.left = p.x + 'px'; el.style.top = p.y + 'px'; }
-      // ★ v2.27（用户第 6 条）：拖动时找重叠的另一张卡，高亮 + 提示"松开即合并"。
-      relMergeTarget = relFindMergeTarget(relDragNode.key);
-      Object.keys(relEl).forEach(function(k){ relEl[k].classList.remove('merge-ready'); });
-      const hint = $('relMergeHint');
-      if(relMergeTarget){
-        if(relEl[relMergeTarget]) relEl[relMergeTarget].classList.add('merge-ready');
-        if(hint){
-          hint.textContent = '松开即把「' + (relNodeName(relMergeTarget) || '这张卡') + '」合并为同一台设备';
-          hint.style.display = 'block';
-          hint.style.left = (ev.clientX + 12) + 'px';
-          hint.style.top = (ev.clientY + 12) + 'px';
-        }
-      }else if(hint){ hint.style.display = 'none'; }
-      relDrawLinks();
-      return;
-    }
-    relDragLink.x = c.x;
-    relDragLink.y = c.y;
-    relDrawLinks();
-  });
-  document.addEventListener('mouseup', function(ev){
-    if(relPan){
-      relPan = null;
-      if(wrap) wrap.classList.remove('panning');
-      return;
-    }
-    if(relDragLink){
-      // 松手时看指针落在哪一张卡片上。**整张卡片都是落点**（不用精确命中那个小圆点，
-      // 那个圆点只是提示），蓝牙那张也照样落得下去 —— 落上去由 relCreate 给人话说明。
-      const from = relDragLink.from, mode = relDragLink.mode;
-      relDragLink = null;
-      const to = relHitNode(ev.clientX, ev.clientY);
-      if(to && to !== from){
-        if(mode === 'recv') relCreate(to, from);      // 本机「收」→ 拉着的那台送给本机
-        else relCreate(from, to);                     // 本机「送」→ 本机送给它
-      }else{
-        relDrawLinks();
-      }
-      return;
-    }
-    if(relDragNode){
-      const from = relDragNode.key, target = relMergeTarget;
-      relDragNode = null;
-      relMergeTarget = null;
-      const hint = $('relMergeHint');
-      if(hint) hint.style.display = 'none';
-      Object.keys(relEl).forEach(function(k){ relEl[k].classList.remove('merge-ready'); });
-      if(target && target !== from){
-        relMergeDrop(from, target);      // 松手即进入"警告确认 → 合并 / 取消"
-        return;
-      }
-      relSavePos();
-      relRender();
-    }
-  });
-  box.addEventListener('click', function(ev){
-    const btn = ev.target.closest ? ev.target.closest('.rmsplit') : null;
-    if(!btn) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    relSplitIdentity(btn.dataset.key, btn.dataset.name);
-  });
-  svg.addEventListener('click', function(ev){
-    const path = ev.target.closest ? ev.target.closest('path[data-i]') : null;
-    if(!path) return;
-    const i = parseInt(path.dataset.i, 10);
-    if(relLinks[i]) relDeleteLink(relLinks[i]);
-  });
 }
 
 /* ---------------- settings ---------------- */
@@ -7769,10 +6607,8 @@ async function refreshAll(){
     renderStreams();
     if(zone) applyZoneBlock(zone);
     if(activePane === 'zone') renderZone(zone);
-    // ★ 第 4 条：回环警告是**全局**的（每一页都看得见），所以放在这里、不放在关系图那一页里。
+    // ★ 第 4 条：回环警告是**全局**的（每一页都看得见），所以放在这里。
     renderLoopWarn();
-    // 设备关系图：只停在「版本号」那一页时才会真的去请求（函数里自己会挡）。
-    relRefresh();
 
     // First successful render: the page is genuinely working, drop the boot notice.
     const boot = document.getElementById('boot');
@@ -7822,7 +6658,7 @@ async function refreshAll(){
         if($('setWebPortText')) $('setWebPortText').textContent = '自动 · 当前 ' + (cfg.web_port || '—');
         if($('setAudioPortText')) $('setAudioPortText').textContent = '自动 · 当前 ' + (cfg.audio_port || '—');
         if($('setBroadcastPortText')) $('setBroadcastPortText').textContent = '自动 · 当前 ' + (cfg.broadcast_port || '—');
-        renderChannel({broadcast: cfg.broadcast, listen: cfg.listen, local: cfg.local, gain: cfg.channel_gain});
+        renderChannel({broadcast: cfg.broadcast, listen: cfg.listen, local: cfg.local, gain: cfg.channel_gain, send_gain: cfg.broadcast_gain});
         loadChannelSources();
         // ★ 2026-12-18：首次打开走缓存（引擎后台已经在刷新），只有点「刷新」才强制枚举。
         loadBluetooth(false);
@@ -9369,7 +8205,6 @@ function setRail(page){
   try { localStorage.setItem('wl-pane', page); } catch (e) {}
   applyPane();       // 两个维度互不相干：这里一个字都不动密度那一维
   // 切到「版本号」时立刻把关系图画出来，不等那 2.5 秒一轮 —— 否则点过去先是空的。
-  if(page === 'ver') relRefresh(true);
   if(page === 'auto') loadAutomations(true);
 }
 /* 监控/诊断的 iframe 延迟到第一次真正进入时才加载：平时不额外轮询。
@@ -10311,8 +9146,6 @@ function openDiagTitle(){
   });
 })();
 initPane();
-relLoadPos();
-relInitEvents();
 
 /* ---------------- ★ 2.59.15 使用须知（首次启动）与支持作者（仅 PC，48H 后） ---------------- */
 let firstRunNoticeBusy = false;
@@ -10424,6 +9257,11 @@ async function loadSupportState(){
   const sec = $('settingsSupport');
   try{
     const r = await api('/api/support');
+    // ★ 2026-12-28：累计使用时长（本地按实际运行时间累计；没到 48 小时也照常显示）。
+    if(r && r.support_seconds !== undefined && r.support_seconds !== null){
+      usageSeconds = Number(r.support_seconds) || 0;
+      renderUsageHours();
+    }
     if(!r || !r.entry_visible){
       if(supportBackdoorVisible){
         if(sec) sec.style.display = '';

@@ -714,6 +714,12 @@ public final class Diagnosis {
             sb.append(String.format(Locale.US, "%.1f", st.jitterMs)).append("ms）\n");
             sb.append("流数    ：").append(st.streamCount).append('\n');
             sb.append("混音电平：").append(percent(st.peak)).append('\n');
+            sb.append("播放链路：PreferSpeaker=").append(st.preferSpeaker ? "是" : "否")
+                    .append(" · AudioTrack 音量=").append(String.format(Locale.US, "%.2f", st.trackGain))
+                    .append(" · 播放中=").append(st.trackPlaying ? "是" : "否")
+                    .append(" · mixAgc=").append(String.format(Locale.US, "%.3f", st.mixAgc))
+                    .append(" · 期望设备=").append(nz(st.preferredDevice))
+                    .append(" · 实际路由=").append(nz(st.routedDevice)).append('\n');
             if (st.trackErrors > 0) {
                 sb.append("音频轨错误：").append(st.trackErrors).append(" 次\n");
             }

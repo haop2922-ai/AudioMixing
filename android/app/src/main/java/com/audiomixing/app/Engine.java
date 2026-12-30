@@ -1219,19 +1219,20 @@ public final class Engine {
     }
 
     /**
-     * ★ 2.54.20 / 2.54.22：只要本机「有可听的外放播放」，本机声音采集就必须走系统投屏授权
-     * （AudioPlaybackCapture），不能走无线调试 REMOTE_SUBMIX：
-     * · 域内「出声」(state=2)：REMOTE_SUBMIX 会把媒体改道到 remote_submix，系统音量键只调
-     *   virtual 设备索引，真实扬声器/耳机音量调不动（K90 出声很轻、按音量键没用、关不掉）；
-     * · 域外点对点/广播的「外放档」(sendMode=1)：REMOTE_SUBMIX 改道后手机本来没声，要靠
-     *   AudioSend 的监听音轨把采到的 PCM 再播回扬声器；K90 上这条监听回路会拖慢采音线程或
-     *   被回采，导致电脑端声音卡顿、音质断崖下降。投屏采集下手机媒体直接正常外放，不再有
-     *   监听回路；静音档(sendMode=2)仍走 Elevated 免弹窗采音。
+     * ★ 2.54.20 / 2.54.22：域外点对点/广播的「外放档」本机声音采集走系统投屏授权
+     * （AudioPlaybackCapture），不能走无线调试 REMOTE_SUBMIX：REMOTE_SUBMIX 改道后手机本来没声，
+     * 要靠 AudioSend 的监听音轨把采到的 PCM 再播回扬声器；K90 上这条监听回路会拖慢采音线程或
+     * 被回采，导致电脑端声音卡顿、音质断崖下降。
+     *
+     * <p>★ 2026-12-29 用户明确：只要已配对且无线调试当前可用，**域内激活与出声都优先走
+     * 无线调试**（可像蓝牙耳机一样自由调送音设备音量）；只有无线调试不可用（系统关闭/连不上、
+     * 蓝牙输出）时才由 AudioSend/MainActivity 自动兜底投屏（见 CapturePolicy）。
      */
     public boolean needsProjectionForPlayback() {
         synchronized (lock) {
             if (zoneOn && zoneState > 0) {
-                return zoneState == 2;
+                return CapturePolicy.zoneRequiresProjection(
+                        Build.VERSION.SDK_INT, zoneState, sourceKind);
             }
             return (broadcastOn || !sendIds.isEmpty()) && effectiveSendMode() == 1;
         }
@@ -1878,7 +1879,8 @@ public final class Engine {
                 s.setSourceKind(sourceKind);
                 s.setSendMode(effectiveSendMode()); // ★ 域内激活=静音源档(2) / 出声=外放档(1)
                 s.setSendKeyVolume(st == 2 ? 1f : sendKeyVolume);
-                s.setPreferProjection(st == 2);     // ★ 2.54.20：出声不用 REMOTE_SUBMIX
+                // ★ 2026-12-29：域内激活/出声都优先无线调试，不通自动兜底投屏（needsProjectionForPlayback 域内恒 false）
+                s.setPreferProjection(needsProjectionForPlayback());
             } catch (Throwable ignored) {
             }
         }
@@ -1973,7 +1975,8 @@ public final class Engine {
                 s.setSourceKind(sourceKind);
                 s.setSendMode(effectiveSendMode());
                 s.setSendKeyVolume(st == 2 ? 1f : sendKeyVolume);
-                s.setPreferProjection(st == 2);     // ★ 2.54.20：出声改投屏采音，切回激活恢复 Elevated
+                // ★ 2026-12-29：激活/出声都优先无线调试，不通再自动兜底投屏
+                s.setPreferProjection(needsProjectionForPlayback());
             } catch (Throwable ignored) {
             }
         }
@@ -4301,17 +4304,12 @@ public final class Engine {
             }
             if (on) {
                 if (elevatedHandlesSilence()) {
-                    // 由 REMOTE_SUBMIX 改道实现本机静音；若之前已压过音量先还原，并确保没有 mute 标志。
+                    // 由 REMOTE_SUBMIX 改道实现本机静音；若之前已压过音量先还原一次。
+                    // ★ 2026-12-30：不再每个 tick 都尝试 ADJUST_UNMUTE —— 音量落到 0 时
+                    //   会被 silentVolumeTick 每 100ms 重复调用，AudioService 也不起作用。
                     if (silentVolumeOn) {
                         restoreSilentVolumeIfNeeded();
                         silentVolumeOn = false;
-                    }
-                    try {
-                        if (am.isStreamMute(AudioManager.STREAM_MUSIC)) {
-                            am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
-                                    AudioManager.ADJUST_UNMUTE, 0);
-                        }
-                    } catch (Throwable ignored) {
                     }
                     return;
                 }
@@ -4321,7 +4319,8 @@ public final class Engine {
                     int orig = am.getStreamVolume(AudioManager.STREAM_MUSIC);
                     sp.edit()
                             .putBoolean(PREF_SILENT_ACTIVE, true)
-                            .putInt(PREF_SILENT_ORIG, orig)
+                            // ★ 2026-12-30：不要把 0 当成可恢复原音量，避免以后用 0/旧值来回折腾。
+                            .putInt(PREF_SILENT_ORIG, orig > 0 ? orig : -1)
                             .putLong(PREF_SILENT_AT, System.currentTimeMillis())
                             .commit();          // 先落盘再静音：崩在下一行也能还原
                 } else {
@@ -4379,18 +4378,22 @@ public final class Engine {
                 return;
             }
             int orig = sp.getInt(PREF_SILENT_ORIG, -1);
+            // ★ 2026-12-30：只有本次运行里确实由我们压过静音（silentVolumeOn）才允许在
+            //   解除静音后仍为 0 时补回保存原值；启动残留恢复不强行抬高音量，避免把用户
+            //   已经调低的音量恢复成旧的高音量、连带其它应用突然变响。
+            boolean ownMute = silentVolumeOn;
             AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
             if (am != null) {
-                // ★ 2.54.18：只解除静音，让系统恢复最后可听音量；只有系统解除后仍为 0
-                //   时才补设保存值。旧实现无条件 setStreamVolume(orig)，若保存值被历史
-                //   静音/音量键污染成极小值，会把手机音量整体拉到极低（K90 现场）。
                 if (am.isStreamMute(AudioManager.STREAM_MUSIC)) {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                             AudioManager.ADJUST_UNMUTE, 0);
                 }
                 int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                if (cur <= 0 && orig > 0) {
+                if (cur <= 0 && orig > 0 && ownMute) {
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, orig, 0);
+                } else if (cur <= 0 && orig > 0) {
+                    Log.w(TAG, "解除静音后媒体音量仍为 0，保留用户当前音量（不强行恢复旧值 "
+                            + orig + "）");
                 }
             }
             sp.edit()
@@ -4528,7 +4531,7 @@ public final class Engine {
                 AudioSend fresh = new AudioSend(app);
                 fresh.setGain(volume);
                 fresh.setSendKeyVolume(sendKeyVolume);
-                // ★ 2.54.20：域内出声播放改走系统投屏授权采集（避免 REMOTE_SUBMIX 改道媒体）。
+                // ★ 2026-12-29：域内激活/出声都优先无线调试，不通才兜底投屏。
                 fresh.setPreferProjection(needsProjectionForPlayback());
                 fresh.setSelfOriginId(selfOriginId());
                 fresh.setExtEnabled(extOk);
@@ -6143,6 +6146,8 @@ public final class Engine {
         try {
             // 带 Context 的构造会拿 WifiLock：不收包时 Wi-Fi 进省电模式会把抖动缓冲冲垮。
             AudioRecv r = new AudioRecv(app, audioPort, hostGate);
+            // ★ 2026-12-30：新建接收器立即套用当前「我们这一层」音量，避免重建后跳回 1.0。
+            r.setGain(Math.min(1f, Math.max(0f, volume)));
             // ★ 2.42.3（第 1 条）：点对点接收器换口时不许抢占广播口 47832。
             r.setReservedPort(broadcastPort);
             // ★ 2.46.13：抖动目标跟随电脑当前档位（没有电脑时按均衡 = 45ms）。
@@ -6318,6 +6323,8 @@ public final class Engine {
                 }
             }
             AudioRecv r = new AudioRecv(app, listenPort, hostGate);
+            // ★ 2026-12-30：域/广播接收器新建时也立即套用当前「我们这一层」音量。
+            r.setGain(Math.min(1f, Math.max(0f, volume)));
             // ★ 2.42.3（第 1 条）：广播接收器换口时不许抢占点对点口 47831。
             r.setReservedPort(audioPort);
             // ★ 2.46.13：广播接收器同样跟随电脑档位。
@@ -6445,9 +6452,11 @@ public final class Engine {
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build();
                 MediaSession s = new MediaSession(app, "AudioMixing");
+                // ★ 2026-12-30：显式传主线程 Handler，避免发现线程（无 Looper）调
+                //   changeZoneRoleLocked 时 MediaSession.setCallback 抛 NullPointerException。
                 s.setCallback(new MediaSession.Callback() {
                     // 不接管播放/暂停：这个会话只为让系统看见"我们在放媒体"。
-                });
+                }, mainHandler);
                 s.setPlaybackToLocal(attrs);
                 PlaybackState state = new PlaybackState.Builder()
                         .setState(PlaybackState.STATE_PLAYING,
@@ -9445,12 +9454,21 @@ public final class Engine {
                 // 调不了音量不影响传输
             }
         }
+        float g = Math.min(1f, Math.max(0f, v));
         AudioRecv r = receiver;
         if (r != null) {
             try {
-                r.setGain(Math.min(1f, Math.max(0f, v)));
+                r.setGain(g);
             } catch (Throwable ignored) {
                 // 同上
+            }
+        }
+        // ★ 2026-12-30：域/广播接收器同样跟随全局播放音量。
+        AudioRecv ch = channelReceiver;
+        if (ch != null) {
+            try {
+                ch.setGain(g);
+            } catch (Throwable ignored) {
             }
         }
     }

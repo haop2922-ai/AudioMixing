@@ -26,7 +26,8 @@ from ctypes.wintypes import DWORD
 from typing import Any
 
 from ..base import AudioDevice, BackendBase, KIND_SINK, KIND_SOURCE, register
-from ..format import CHANNELS, SAMPLE_RATE, Resampler, as_float_array, channel_map, to_float32
+from ..format import (CHANNELS, SAMPLE_RATE, Resampler, as_float_array, channel_map,
+                      peak_and_rms, to_float32)
 from . import wasapi_com as wc
 
 # --- constants -------------------------------------------------------------
@@ -798,6 +799,20 @@ class WasapiSource:
         self.overflows = 0
         self.glitches = 0
         self.name = ""
+        self._diag_blocks = 0
+        self._diag: dict[str, Any] = {
+            "backend": "wasapi",
+            "device_channels": 0,
+            "device_sample_rate": 0,
+            "device_bits": 0,
+            "device_sample_format": "",
+            "channel_mask": 0,
+            "pre_map_peak": 0.0,
+            "pre_map_rms": 0.0,
+            "post_map_peak": 0.0,
+            "post_map_rms": 0.0,
+            "resampler": False,
+        }
 
     def start(self) -> None:
         # ★ 2.54.26：stop() 后再次 start 时清掉停止标记，否则 read() 一进来就返回空块。
@@ -823,6 +838,14 @@ class WasapiSource:
         if device_rate != SAMPLE_RATE:
             self._resampler = Resampler(device_rate, SAMPLE_RATE, CHANNELS)
         self._device_channels = device_ch
+        self._diag.update({
+            "device_channels": device_ch,
+            "device_sample_rate": int(device_rate or 0),
+            "device_bits": int(self._info.get("bits", 0) or 0),
+            "device_sample_format": str(self._info.get("sample_format") or ""),
+            "channel_mask": int(self._info.get("channel_mask", 0) or 0),
+            "resampler": self._resampler is not None,
+        })
         self._client.start()
 
     def read(self):
@@ -859,10 +882,22 @@ class WasapiSource:
                         size = frames * self._device_channels * _sample_bytes(self._info, self._device_channels)
                         raw = ctypes.string_at(data_ptr, size)
                         block = _decode_device_bytes(raw, frames, self._info)
+                    # ★ 2026-12-30：诊断采样（每 8 块算一次，避免实时采集多一倍 Python 循环）
+                    sample_diag = (self._diag_blocks % 8) == 0
+                    if sample_diag:
+                        pre_peak, pre_rms = peak_and_rms(block)
+                        self._diag["pre_map_peak"] = round(pre_peak, 4)
+                        self._diag["pre_map_rms"] = round(pre_rms, 4)
                     if self._device_channels != CHANNELS:
-                        block = channel_map(block, self._device_channels, CHANNELS)
+                        block = channel_map(block, self._device_channels, CHANNELS,
+                                            src_mask=int(self._info.get("channel_mask") or 0))
                     if self._resampler is not None:
                         block = self._resampler.process(block)
+                    if sample_diag:
+                        post_peak, post_rms = peak_and_rms(block)
+                        self._diag["post_map_peak"] = round(post_peak, 4)
+                        self._diag["post_map_rms"] = round(post_rms, 4)
+                    self._diag_blocks += 1
                     out.extend(block)
                     self.frames_captured += len(block) // CHANNELS
             finally:
@@ -871,6 +906,13 @@ class WasapiSource:
                 except OSError:
                     pass
         return out
+
+    def diagnostic_info(self) -> dict[str, Any]:
+        info = dict(self._diag)
+        info["frames_captured"] = self.frames_captured
+        info["glitches"] = self.glitches
+        info["overflows"] = self.overflows
+        return info
 
     def stop(self) -> None:
         self._stop.set()

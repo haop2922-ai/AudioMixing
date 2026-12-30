@@ -834,21 +834,39 @@ public final class Updater {
             state = "ready";
             error = "";
         }
+        // ★ 2026-12-30：有效包恢复后清掉目录里其它历史 APK，只保留当前待安装这一颗。
+        cleanUpdatesDir(filename);
     }
 
-    private void cleanStrayFiles() {
+    /**
+     * 清理更新缓存目录：始终删 .part；删除所有 .apk，只保留 keepFilename（当前有效待安装包）。
+     * ★ 2026-12-30：旧实现只删 .part，导致每次更新留下的旧 APK 越堆越多（K90 实测 24 个约 112MB）。
+     */
+    private void cleanUpdatesDir(String keepFilename) {
         try {
             File[] files = updatesDir.listFiles();
             if (files == null) {
                 return;
             }
+            String keep = (keepFilename == null || keepFilename.isEmpty()) ? "" : keepFilename;
             for (File f : files) {
-                if (f != null && f.getName().endsWith(".part")) {
+                if (f == null) {
+                    continue;
+                }
+                String name = f.getName();
+                if (name.endsWith(".part")) {
+                    f.delete();
+                } else if (name.endsWith(".apk") && !name.equals(keep)) {
                     f.delete();
                 }
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /** 没有有效 pending 时的清理入口（兼容旧调用名）。 */
+    private void cleanStrayFiles() {
+        cleanUpdatesDir(null);
     }
 
     private void clearPendingLocked() {
@@ -868,6 +886,8 @@ public final class Updater {
             app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply();
         } catch (Throwable ignored) {
         }
+        // ★ 2026-12-30：pending 清掉后，目录里所有旧 APK/.part 一并清掉，避免用户数据累计。
+        cleanUpdatesDir(null);
     }
 
     private void savePending(Pending p) {
@@ -1134,6 +1154,8 @@ public final class Updater {
                 } catch (Throwable ignored) {
                 }
             }
+            // ★ 2026-12-30：下载成功后统一清理所有历史 APK，只保留刚收到的这一颗。
+            cleanUpdatesDir(filename);
             Log.i(TAG, "已从「" + sourceName + "」收到新版安装包 v" + version + "（等待用户确认安装）");
             return true;
         } catch (Throwable t) {

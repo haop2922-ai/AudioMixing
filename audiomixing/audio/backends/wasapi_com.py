@@ -984,6 +984,76 @@ def session_mute_states() -> list:
     return rows
 
 
+def _process_name_for_pid(pid: int) -> str:
+    """只读取进程名（诊断用）；失败返回空串。"""
+    if int(pid) <= 0:
+        return ""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [DWORD, ctypes.c_int, DWORD]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p, DWORD, ctypes.c_wchar_p, ctypes.POINTER(DWORD)]
+    k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    handle = k32.OpenProcess(0x1000, 0, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = DWORD(1024)
+        if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value.rsplit("\\", 1)[-1]
+        return ""
+    finally:
+        k32.CloseHandle(handle)
+
+
+def audio_session_snapshot() -> list[dict]:
+    """只读列出 Windows 所有活动播放端点上的音频会话（含每应用音量/静音）。
+
+    ★ 2026-12-30：现场排查发现 B 站音量合成器 13%、QQ 音乐 24%，手机听到的大小
+    完全跟随这里。只读，绝不修改任何会话状态。
+    """
+    try:
+        ole32.CoInitialize(None)
+    except Exception:
+        pass
+    rows: list[dict] = []
+    seen: set[tuple[int, int, int, bool]] = set()
+    for ctl, pid in _iter_session_controls():
+        state = ctypes.c_int()
+        if failed(ctl.call("GetState", byref(state))):
+            continue
+        try:
+            volume = ctl.query(IID_ISimpleAudioVolume, ISimpleAudioVolume)
+        except OSError:
+            continue
+        try:
+            master = ctypes.c_float(-1.0)
+            mute = ctypes.c_int(-1)
+            ok_vol = not failed(volume.call("GetMasterVolume", byref(master)))
+            ok_mute = not failed(volume.call("GetMute", byref(mute)))
+            vol_val = round(float(master.value), 4) if ok_vol else None
+            mute_val = bool(mute.value) if ok_mute else None
+            key = (int(pid), int(state.value),
+                   int(round((vol_val or 0.0) * 10000)), bool(mute_val))
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({
+                "pid": int(pid),
+                "process": _process_name_for_pid(int(pid)),
+                "state": int(state.value),
+                "volume": vol_val,
+                "muted": mute_val,
+            })
+        finally:
+            volume.release()
+    rows.sort(key=lambda r: (r.get("process") or "", r.get("pid") or 0))
+    return rows
+
+
 def set_all_sessions_mute(muted: bool) -> dict:
     """把所有活动播放端点上的会话统一静音 / 取消静音。
 

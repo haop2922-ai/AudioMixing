@@ -325,13 +325,99 @@ def from_float32_fmt(samples: Sequence[float], fmt: str) -> bytes:
     raise ValueError("unsupported output sample format %r" % (fmt,))
 
 
-def channel_map(samples: Sequence[float], src_ch: int, dst_ch: int, dst_mask: int = 0) -> array:
+def peak_and_rms(samples: Sequence[float]) -> tuple[float, float]:
+    """返回 (峰值, RMS)，供采集分层诊断使用。"""
+    n = len(samples)
+    if n <= 0:
+        return 0.0, 0.0
+    pk = 0.0
+    ss = 0.0
+    for v in samples:
+        f = float(v)
+        a = f if f >= 0.0 else -f
+        if a > pk:
+            pk = a
+        ss += f * f
+    return pk, (ss / n) ** 0.5
+
+
+def _default_src_mask(src_ch: int) -> int:
+    """No dwChannelMask: assume standard WAVEFORMATEXTENSIBLE order."""
+    if src_ch == 4:
+        return 0x33          # FL FR BL BR
+    if src_ch == 6:
+        return 0x3F          # FL FR FC LFE BL BR
+    if src_ch == 8:
+        return 0x63F         # FL FR FC LFE BL BR SL SR
+    return 0
+
+
+def _downmix_to_stereo(samples: Sequence[float], src_ch: int, n_frames: int,
+                       src_mask: int) -> array:
+    """Weighted downmix for >2ch sources (games / 5.1 / 7.1 / spatial audio).
+
+    ★ 2026-12-30：旧实现直接取前两个声道，5.1/7.1 中置（人声/对白）和环绕全部丢失；
+    这里按 dwChannelMask 的扬声器位加权下混，未知/低音声道不参与，避免爆音。
+    """
+    mask = int(src_mask or 0)
+    bit_indices: list[int] = []
+    if mask > 0:
+        bit_indices = [b for b in range(32) if mask & (1 << b)]
+    if len(bit_indices) != src_ch:
+        # 驱动给的 mask 和声道数不一致：退回标准顺序推断
+        mask = _default_src_mask(src_ch)
+        bit_indices = [b for b in range(32) if mask & (1 << b)] if mask > 0 else []
+    if len(bit_indices) != src_ch:
+        # 仍无法对应：保留前左/前右（旧行为），避免把声音变成噪声。
+        out = array("f")
+        for i in range(n_frames):
+            base = i * src_ch
+            out.append(samples[base])
+            out.append(samples[base + 1])
+        return out
+    # WAVEFORMATEXTENSIBLE speaker positions -> (left weight, right weight)
+    weights: dict[int, tuple[float, float]] = {
+        0: (1.0, 0.0),          # FL
+        1: (0.0, 1.0),          # FR
+        2: (0.70710678, 0.70710678),  # FC
+        4: (0.70710678, 0.0),   # BL
+        5: (0.0, 0.70710678),   # BR
+        6: (0.70710678, 0.0),   # FLC
+        7: (0.0, 0.70710678),   # FRC
+        8: (0.5, 0.5),          # BC
+        9: (0.70710678, 0.0),   # SL
+        10: (0.0, 0.70710678),  # SR
+        11: (0.0, 0.0),         # TC
+        # bit 3 (LFE) and unknown positions: ignored
+    }
+    out = array("f")
+    for i in range(n_frames):
+        base = i * src_ch
+        left = 0.0
+        right = 0.0
+        for ch, bit in enumerate(bit_indices):
+            wl, wr = weights.get(bit, (0.0, 0.0))
+            if wl == 0.0 and wr == 0.0:
+                continue
+            v = float(samples[base + ch])
+            left += v * wl
+            right += v * wr
+        out.append(clamp(left))
+        out.append(clamp(right))
+    return out
+
+
+def channel_map(samples: Sequence[float], src_ch: int, dst_ch: int, dst_mask: int = 0,
+                src_mask: int = 0) -> array:
     """Cheap interleaved channel conversion (mono<->stereo by duplicate/average).
 
     ★ 2.52.9（用户："要符合市面上常见设备的适配"）：`dst_mask` 是 WASAPI 的
     `dwChannelMask`。多声道端点（5.1/7.1/空间音频）的声道顺序按**扬声器位**
     从低到高排，前左(bit0)/前右(bit1) 不一定永远在第 0/1 个位置。这里按 mask
     找到 FL/FR 的真实下标，其余声道补 0 —— 而不是盲目前两个。
+
+    ★ 2026-12-30：`src_ch > 2 → dst_ch <= 2` 按源端 `src_mask` 加权下混到立体声，
+    不再丢弃中置/环绕；`src_mask` 未传/缺失时按标准 5.1/7.1 顺序推断。
     """
     if src_ch == dst_ch:
         return as_float_array(samples)
@@ -346,6 +432,14 @@ def channel_map(samples: Sequence[float], src_ch: int, dst_ch: int, dst_mask: in
     if src_ch == 2 and dst_ch == 1:
         for i in range(n_frames):
             out.append((samples[2 * i] + samples[2 * i + 1]) * 0.5)
+        return out
+    if src_ch > 2 and dst_ch <= 2:
+        stereo = _downmix_to_stereo(samples, src_ch, n_frames, src_mask)
+        if dst_ch == 2:
+            return stereo
+        out = array("f", bytes(4 * n_frames))
+        for i in range(n_frames):
+            out[i] = (stereo[2 * i] + stereo[2 * i + 1]) * 0.5
         return out
     # ★ 2.52.8（真机：「本机音质很棒，用户电脑上变音」）：输出端点是 8 声道的
     #   蓝牙耳机（Windows Sonic / Atmos / LE Audio 会把设备暴露成 7.1）时，

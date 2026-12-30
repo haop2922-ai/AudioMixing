@@ -44,6 +44,31 @@ def _service_log(message: str) -> None:
         pass
 
 
+def _serve_uses_tray() -> bool:
+    """serve 模式是否进入托盘消息循环。
+
+    ★ 2026-12-28 现场（Win11/Win7）：发行版是 GUI 子系统（Nuitka --windows-console-mode=disable）。
+      从资源管理器/开机自启启动时没有真正的控制台，但 sys.stdout.isatty() 仍会返回 True，
+      旧条件 ``not sys.stdout.isatty()`` 于是整块跳过托盘 —— 进程照常在后台常驻，任务栏却没有图标，
+      launcher.log 也没有任何“托盘不可用”记录（实测安装版 2.60 通过注册表/ShellExecute 启动
+      无 AudioMixingTrayWnd 窗口；带 stdout 管道启动才出现）。
+      发行版非 headless 一律进托盘；源码在交互式终端里跑仍保持 Ctrl+C 形态。
+    """
+    if globals().get("__compiled__") is not None or getattr(sys, "frozen", False):
+        return True
+    try:
+        exe_name = os.path.basename(str(sys.argv[0] or "")).lower()
+        if exe_name.endswith(".exe") and not exe_name.startswith("python"):
+            return True
+    except Exception:
+        pass
+    try:
+        out = sys.stdout
+        return not bool(out is not None and out.isatty())
+    except Exception:
+        return True
+
+
 def _ordered_lan_ips(node: Any, report: dict[str, Any]) -> list[str]:
     """按「对端最可能连得上」的顺序排私网地址。
 
@@ -506,8 +531,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             _service_log("打开面板失败: %s" % exc)
 
     # 有控制台时（开发者在终端里跑）保持原来的 Ctrl+C 形态，不额外加托盘；
-    # 没有控制台时（开机自启 / 双击 exe）才需要托盘当唯一入口。
-    if not headless and not (getattr(sys.stdout, "isatty", lambda: False)()):
+    # 发行版（含开机自启 / 双击 exe）一律要托盘 —— 不再用 sys.stdout.isatty() 判断，
+    # 因为 GUI 子系统无控制台时它在 Windows 上仍可能返回 True（2026-12-28 实测）。
+    if not headless and _serve_uses_tray():
         try:
             from . import tray as tray_module
 
@@ -543,7 +569,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
                                 on_toggle_overlay=_toggle_overlay,
                                 overlay_enabled=_overlay_on,
                                 on_toggle_overlay_move=_toggle_overlay_move,
-                                overlay_move_enabled=_overlay_move_on).run():
+                                overlay_move_enabled=_overlay_move_on,
+                                on_ready=lambda: _service_log("托盘已启动（消息循环运行中）"),
+                                log=_service_log).run():
                 _service_log("托盘图标已退出，进程结束")
                 try:
                     if overlay is not None:

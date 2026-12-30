@@ -5142,6 +5142,7 @@ class AudioMixingNode:
                 "broadcast": False,
                 "listen": False,
                 "gain": round(float(self.config.channel_gain), 3),
+                "send_gain": round(float(getattr(self.config, "broadcast_gain", 1.0)), 3),
                 "id": CHANNEL_ROUTE_ID,
                 "zone_active": True,
                 "zone_mode": self._zone_mode(),
@@ -5166,6 +5167,7 @@ class AudioMixingNode:
             "broadcast": bool(self.config.broadcast),
             "listen": bool(self.config.listen),
             "gain": round(float(self.config.channel_gain), 3),
+            "send_gain": round(float(getattr(self.config, "broadcast_gain", 1.0)), 3),
             "id": CHANNEL_ROUTE_ID,
             # 配置里每个音源的判定（能不能用、为什么不能、现在有没有数据）
             "sources": report["sources"],
@@ -5289,6 +5291,20 @@ class AudioMixingNode:
             "loop_restarted": self._loop is not None,
         }
 
+    def _sender_audio_gain(self, rule: dict[str, Any]) -> float:
+        """★ 2026-12-28：这条发送路由在编码前要乘的样本增益。
+
+        只有频道广播（kind=broadcast）使用 config.broadcast_gain（0–8，默认 1.0）；
+        点对点、私域等其它路由一律 1.0 —— 不改原有 gain / 协议语义，也不动本机接收增益。
+        """
+        if rule.get('kind') != 'broadcast':
+            return 1.0
+        try:
+            g = float(getattr(self.config, 'broadcast_gain', 1.0))
+        except (TypeError, ValueError):
+            g = 1.0
+        return max(0.0, min(8.0, g))
+
     def _apply_routes_once(self) -> None:
         self.last_reconcile_at = time.time()
         self._track_peer_liveness()
@@ -5318,6 +5334,8 @@ class AudioMixingNode:
         for rid, target, rule in wanted:
             spec = self._source_spec_for(rule)
             target_port = self._send_target_port(rule, target)
+            # ★ 2026-12-28：只有频道广播吃「广播发送增益」；点对点/域路由保持 1.0。
+            send_gain = self._sender_audio_gain(rule)
             source_key = str(spec.get('backend')), str(spec.get('device'))
             resolved_key = self._resolved_source_key(spec)
             session = self.sender.get(rid)
@@ -5350,6 +5368,9 @@ class AudioMixingNode:
             if same_target and getattr(session, 'source_resolved', None) == resolved_key:
                 if session.gain != rule['gain']:
                     session.gain = rule['gain']
+                # ★ 2026-12-28：广播发送增益改了要原地生效，不能等会话重建（否则断流）。
+                if abs(float(getattr(session, 'audio_gain', 1.0)) - send_gain) > 1e-6:
+                    session.audio_gain = send_gain
                 if getattr(session, 'target_node_id', None) != target.node_id:
                     session.target_node_id = target.node_id
                 # ★ 2.54.13：均衡↔高音质 帧长/编码完全相同，只有码率/复杂度不同。
@@ -5412,7 +5433,7 @@ class AudioMixingNode:
             # ★ 2.42.3：每条会话按「本机 vs 这台对端」协商出来的较低档取参数。
             #   frames_per_packet / Opus 码率与复杂度都真的接进编码链路，不只是面板数字。
             # ★ 2.46.3：Android 的 PCM16 只能 480 帧/包，帧长按 frames_for_target 收敛。
-            session = SenderSession(source, target.host, target_port, codec=codec, gain=rule['gain'], node_id=self.node_id, node_name=self.name, source_name=source.name if hasattr(source, 'name') else spec.get('device', ''), route_id=rid, origin_id=self.origin_id if bool(getattr(target, 'ext', False)) else 0, hop=0, frames_per_packet=int(want_frames), opus_bitrate=int(qprof['opus_bitrate']), opus_complexity=int(qprof['opus_complexity']))
+            session = SenderSession(source, target.host, target_port, codec=codec, gain=rule['gain'], audio_gain=send_gain, node_id=self.node_id, node_name=self.name, source_name=source.name if hasattr(source, 'name') else spec.get('device', ''), route_id=rid, origin_id=self.origin_id if bool(getattr(target, 'ext', False)) else 0, hop=0, frames_per_packet=int(want_frames), opus_bitrate=int(qprof['opus_bitrate']), opus_complexity=int(qprof['opus_complexity']))
             session.quality_preset = want_q
             session.request_codec = want_codec
             session.source_key = source_key

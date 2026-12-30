@@ -226,6 +226,9 @@ class Config:
     broadcast: bool = False
     listen: bool = False
     channel_gain: float = 1.0
+    # ★ 2026-12-28：广播发送增益。只放大/缩小广播发出去的样本（0–8 倍），不修改
+    #   Windows 麦克风/声卡设置；默认 1.0 = 与旧版完全一致的发送音量。
+    broadcast_gain: float = 1.0
     # ★ 2.46.25（用户 图1 / 图3）：频道工作状态改成三段互斥（收听 / 未工作 / 广播），
     #   并为「正在广播的设备」提供逐台收听开关。这里存的是**本机不听**的对端 node_id：
     #   默认空 = 所有正在广播的设备都听；点一下某台设备就把它加进来，本机不再收它从
@@ -493,6 +496,7 @@ class Config:
         cfg.route_epoch = _cfg_int(getattr(cfg, "route_epoch", 0), 0, 0)
         cfg.jitter_ms = _cfg_float(getattr(cfg, "jitter_ms", 55.0), 55.0, 0.0, 5000.0)
         cfg.channel_gain = _cfg_float(getattr(cfg, "channel_gain", 1.0), 1.0, 0.0, 2.0)
+        cfg.broadcast_gain = _cfg_float(getattr(cfg, "broadcast_gain", 1.0), 1.0, 0.0, 8.0)
         cfg.netmic_jitter_ms = _cfg_int(getattr(cfg, "netmic_jitter_ms", 50), 50, 10, 1000)
         cfg.mini_overlay_opacity = _cfg_int(getattr(cfg, "mini_overlay_opacity", 80), 80, 30, 100)
         cfg.mini_overlay_x = _cfg_int(getattr(cfg, "mini_overlay_x", 0), 0, 0)
@@ -819,6 +823,7 @@ class Config:
             "broadcast": self.broadcast,
             "listen": self.listen,
             "channel_gain": self.channel_gain,
+            "broadcast_gain": self.broadcast_gain,
             "channel_muted": self.channel_muted,
             "phone_volume_mode": self.phone_volume_mode,
             "phone_silent_vol_policy": self.phone_silent_vol_policy,
@@ -919,6 +924,7 @@ class Config:
             "broadcast": self.broadcast,
             "listen": self.listen,
             "channel_gain": self.channel_gain,
+            "broadcast_gain": self.broadcast_gain,
             "channel_muted": self.channel_muted,
             "phone_volume_mode": self.phone_volume_mode,
             "phone_silent_vol_policy": self.phone_silent_vol_policy,

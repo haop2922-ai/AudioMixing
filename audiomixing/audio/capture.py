@@ -161,9 +161,18 @@ class _Capture:
         loud = float(getattr(self, "last_loud_at", 0.0) or 0.0)
         now = time.monotonic()
         silent_for = (now - loud) if loud > 0 else (now - float(getattr(self, "created_at", now) or now))
+        info: dict[str, Any] = {}
+        try:
+            diag_fn = getattr(self.source, "diagnostic_info", None)
+            if callable(diag_fn):
+                info = diag_fn()
+        except Exception:
+            info = {}
         return {
             "name": self.endpoint_name(),
             "spec": dict(self.spec),
+            # ★ 2026-12-30：采集端点格式/声道转换前后峰值，用于区分 Windows 前级衰减与转换丢声道。
+            "source_info": info,
             "consumers": self.consumers,
             "blocks_read": self.blocks_read,
             "frames_read": self.frames_read,

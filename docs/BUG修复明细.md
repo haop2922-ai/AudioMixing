@@ -9566,6 +9566,141 @@ if peer is None or not bool(online):
   - APK **4,920,140 字节** SHA256 **`F26B5F4248A243CCBB766764B3DFB07E43BB929EC6E790C9BE86C7BE30AF2F1D`**：构建输出 / `tools\installer_payload` / `audiomixing\ui` / 桌面 / `release\` / `release\GOGO\` 六处一致，版本归档另留一份；未做 git commit。
 - **仍需真机现场确认**：手机实际触摸圆点边条弹出、点击穿透下仅边条可点、自动收回时机；电脑端新圆点边条在用户实际 DPI/多屏下的观感（本轮未操作真机）。
 
+## 2026-12-28 未打包（PC 2.60 已交付版之后的待发改动）：Win7 现场三项 —— 托盘图标、广播发送增益、累计使用时长
+
+### BUG-20261228-01 / Win7 等现场托盘图标不显示（开机自启 / Explorer 重启后消失）
+- **根因类**：RC-05（生命周期 / 收尾 / 残留）、RC-04（界面状态与真实状态不同步）
+- **位置**：`audiomixing/tray.py`（`Tray.__init__`、`_declare`、`_create_window` 内 WndProc、`_add_icon/_remove_icon`、`run`）、`audiomixing/cli.py`（创建 `Tray` 处）、`tools/audiomixing.ico`。
+- **现象 / 证据链**：
+  - 用户反馈部分 Win7 系统托盘没有图标（诊断包来自 Win10 22H2 19045，本机 Win10 实测 `ExtractIconW`/`NIM_ADD`/`Shell_NotifyIconGetRect` 正常，Win7 真机问题无法在本机复现，以下为静态证据）。
+  - `Tray.run()` 原来只调用一次 `_add_icon()`，失败就直接 `return False`（cli 退化成“托盘不可用，退化为无界面常驻”，无任何托盘入口）；WndProc 不处理 `TaskbarCreated`，Explorer 晚于本体启动或崩溃重启后系统清掉的图标永远不会补回；`_add_icon` 失败无重试、无日志。
+  - `tools/audiomixing.ico` 的 16/24/32/48/64/128/256 七帧原来全是 PNG 数据；Win7 对小尺寸 PNG 帧的托盘图标兼容性差（仅 256 帧保留 PNG 是 Vista+ 的常规做法）。
+- **修复**：
+  - `Tray` 注册 `RegisterWindowMessageW("TaskbarCreated")`，WndProc 收到该消息立即重新 `NIM_ADD`（必要时回退 `NIM_MODIFY`）；新增 `WM_TIMER` + `SetTimer(2s)` 重试（`_add_icon_or_retry/_schedule_retry/_stop_retry`），首次失败不再退出托盘，成功后 `KillTimer` 并写日志；`Tray` 增加可选 `log` 回调，cli 注入 `_service_log` 写 `launcher.log`；`_remove_icon` 复位重试状态。
+  - 重新生成 `tools/audiomixing.ico`：16/24/32/48/64/128 改为 32 位 BMP/DIB 帧（含 AND mask），256 保留 PNG；Pillow 回读 7 帧与原图逐像素一致（diff=0），本机 `ExtractIconW` 返回图标且 `GetIconInfo` 成功。
+- **回归**：`tests/test_audiomixing.py::Test20261228Win7TrayGainAndUsage`
+  - `test_tray_handles_taskbar_created_and_retries_instead_of_giving_up`（TaskbarCreated 接线、失败挂 SetTimer、成功 KillTimer、日志与 cli 注入）。
+  - `test_tray_icon_small_frames_are_bmp_for_win7`（7 帧尺寸齐全，小尺寸非 PNG 且为 40 字节 BITMAPINFOHEADER / 32bpp）。
+- **仍需现场验证**：Win7 真机开机自启、Explorer 重启后的托盘图标显示与右键菜单（本机无 Win7，无法复现）。
+
+### BUG-20261228-02 / Win7 等现场广播声音很小（加“广播发送增益”手动放大）
+- **根因类**：RC-01（音量 / 采集 / 回放链路）
+- **位置**：`audiomixing/config.py`（`Config.broadcast_gain`、`load/save/to_json`）、`audiomixing/engine.py`（`_sender_audio_gain`、`_reconcile_senders`、`channel_state`）、`audiomixing/net/rtpaudio.py`（`SenderSession.audio_gain`、`_send_chunk`）、`audiomixing/webui.py`（`set_settings`）、`audiomixing/ui/index.html`（频道卡片 `#chBroadcastGain`）。
+- **现象 / 证据链**：
+  - 用户反馈 Win7 安装版声音很小，需拉到最大才勉强听清；**2026-12-28 用户进一步明确旧版是 2.38**（此前误记为 2.55）；随后软件用户补充：**2.60 的声音大小其实可以用、也能听清，只是和 2.38 相比轻了很多**（即不是无声/坏音，而是整体电平明显偏低）。
+  - **2.38 vs 当前端到端实测（隔离临时 home + 随机端口 + 模拟音源 tone:440 0.15 幅值，PC→PC 广播同源同码流）**：v2.38 发送端 peak=0.15、gain=1.0、接收流 peak=0.15、mix_peak=0.14999、sink gain=1.0；当前 2.60 同为发送 peak=0.15、gain=1.0、接收流 peak=0.15、mix_peak=0.14999、sink gain=1.0 —— **同一采到的源信号下，两版端到端链路电平逐级一致，没有额外衰减**。
+  - 已实测归档旧版 v2.55 / 2.60 / 2.59.8 同一配置（`broadcast=true`、`tone:440`、同对端广播口收包）峰值均为 0.15、发送增益 1.0、包速率一致；`wasapi.py/wasapi_com.py/audio/base.py/audio/format.py` 在 2.55→2.60 未改；诊断包显示广播源是 `麦克风 (3- USB PnP Sound Device)`、发送增益 1.0、诊断时该源静音 387 秒 peak=0；`channel_gain` 只影响收听/本机监听，不影响发出去的那份。
+  - **2.38 → 2.60 静态对比（本次补充）**：
+    - 发送链路：v2.38 `net/rtpaudio.py::SenderSession._send_chunk` 与当前一样不在发送端缩样本（只在包头写 `gain_q14`）；`proto.py` 编码/字段无音量相关变化。**发送样本缩放没有衰减证据**。
+    - 音源语义：v2.38 `engine.py::_source_spec_for` 在 `kind=="broadcast"` 且 `channel_sources` 为空时**回落到 `default_source_spec()`（系统默认输出回环）**；v2.38 UI 文案写明「音源默认是系统声音（这台电脑正在播放的一切）」。2.42.2 起改为「空音源 = 不广播、绝不回落桌面」，2.76 起系统声音统一为 `@system` 单卡，必须显式点亮「系统声音」卡；旧 2.38 配置里的空 `channel_sources` 不会自动补 `@system`。若新版本用户点亮的是麦克风卡（诊断包即 USB 麦克风），采到的是环境麦低电平，听感就是"声音存在但拉满才勉强听清"。
+  - 结论：**已证实**的是 2.38 与当前版本在「广播默认音源」语义上不同，且诊断包里的广播源是麦克风而非系统声音；**未证实**该 Win7 用户的旧配置具体内容和当前点亮的卡片（需现场确认）。本轮按用户批准方案提供手动放大能力，不自动修改 Windows 设置，也不擅自把空音源改回广播桌面（2.42.2 明确为避免"没选音源却把桌面广播出去"而改成空不发）。
+- **修复**：
+  - 新增配置 `broadcast_gain`（默认 `1.0`，允许 0.0–8.0，load 夹取、坏值回落 1.0，save/to_json 落盘；旧配置无字段自动默认 1.0）。
+  - `engine._sender_audio_gain(rule)` 只对 `kind == 'broadcast'` 返回 `config.broadcast_gain`，点对点 / 私域等路由恒 1.0；`_reconcile_senders` 传给 `SenderSession(audio_gain=...)`，`same_target` 原地更新 `session.audio_gain`（不断流、不重建会话）。
+  - `SenderSession._send_chunk` 在编码前对样本乘 `audio_gain`（`apply_gain(..., limit=True)` 防削波），默认 1.0 完全跳过；`gain` 元数据与 `gain_q14` 语义不变；`peak` 用增益后的样本。
+  - `set_settings` 接受 `broadcast_gain`（数字校验、0–8 夹取、非法值 400 且不覆盖旧值）；`channel_state()` 返回 `send_gain`；UI 频道卡片增加「广播发送音量」滑杆 0–8（步进 0.1，显示倍率），250ms 防抖保存，状态轮询同步且拖动/保存中不被拨回。
+- **回归**：
+  - `test_broadcast_gain_config_default_clamp_and_roundtrip`（默认/越界/坏值/旧配置/落盘回读）。
+  - `test_sender_audio_gain_scales_payload_before_encode_and_clamps_peak`（1.0/2.0/0.5 样本倍率、8.0 限幅到 1.0、`gain_q14` 不变）。
+  - `test_broadcast_gain_only_scales_broadcast_and_is_live`（API 修改原地生效不重建会话、夹取/非法拒绝、非广播路由不吃增益）。
+- **仍需现场验证**：
+  1. 优先让 Win7 用户在 2.60 广播页确认「把谁的声音送出去」亮蓝的是哪张卡：若要广播电脑里的声音，必须点亮「系统声音」卡（不要点「麦克风 (… USB PnP Sound Device)」卡）；同源同码流端到端已证明发送/接收链路不衰减，若采到麦克风（环境麦低电平）或旧配置里是多个旧 loopback 名被 2.76 统一成单卡，听感就会比 2.38 轻很多。确认后听感是否恢复 2.38 时的正常音量。
+  2. 同时确认收听端是什么设备、版本是否也变了（2.38 时代手机多为 2.26；若手机同时升级到新版，需把手机侧接收增益/媒体音量一并纳入对比）；并对比两版面板「送」电平条：**若 2.60 的送出 peak 本身就更低，问题在采集源侧；若送出 peak 相同而对方听到更轻，问题在接收端**。
+  3. 若确实需要采麦克风或希望补偿，再调整「广播发送音量」滑杆（>1 是否削波），并检查 Windows 麦克风/声卡采集音量（程序不会自动改）。
+
+### BUG-20261228-03 / 版本号上方显示「累计使用 XXX 小时」
+- **根因类**：RC-04（界面显示与真实状态）
+- **位置**：`audiomixing/ui/index.html`（设置页 `#versionUsage`、左栏 `#verline` 内 `#verlineUsage`、`renderVersion`、`loadSupportState`、`formatUsageHours/renderUsageHours`）。
+- **现象 / 需求**：用户原话「我想在版本号上面增加一个“累计使用XXX小时”」。
+- **实现**：
+  - 数据源复用已有 `ui_state.json` 的 `support_seconds`（`UsageTracker` 10s 采样/30s 落盘，本地 `/api/support` 返回；不新建统计、不联网、不写 `config.json`）。
+  - `loadSupportState()` 拿到 `r.support_seconds` 后先更新显示（在 `entry_visible` 判断之前，未到 48 小时也照常显示），`formatUsageHours` 按小时保留 1 位小数（如「累计使用 12.3 小时」）；设置页 `#versionUsage` 放在 `#versionTag` 上方；左栏版本行 `#verline` 顶部插入 `#verlineUsage`，由 `renderVersion()` 重建时保留；原有 48 小时支持作者入口/弹窗逻辑不变。
+- **回归**：`test_usage_hours_shown_above_version_and_broadcast_gain_control_wired`（元素在版本号上方、`support_seconds` 更新早于 `entry_visible`、左栏/设置页/滑杆接线）。
+- **验证**：PC 全量 `python -m unittest discover -s tests -q`：**802 项 OK**（110.6s，含本轮 6 项）；静态门禁 `check_ui_syntax`/`check_page_js`/`check_ui_residue` PASS、`node --check audiomixing\ui\audiomixing-sdk.js` PASS。
+- **打包落地**：已随 PC 2.60.1 / 手机 2.117 打包交付（见下方「2.60.1 / 2.117 打包发布落地」）。
+
+### BUG-20261228-04 / Win11（及 Win7）安装版 serve 开机自启后托盘窗口根本不存在
+- **根因类**：RC-04（界面状态与真实状态不同步）、RC-05（生命周期入口缺失）
+- **位置**：`audiomixing/cli.py`（`cmd_serve` 托盘启动条件、新增 `_serve_uses_tray()`）、`audiomixing/cli.py` 创建 `Tray` 的 `on_ready` 日志。
+- **现象 / 实测复现（本机 Win11 10.0.26200）**：
+  - 用户反馈自己这台 Win11 也找不到托盘图标。只读检查发现运行中 `E:\AudioMixing\AudioMixing.exe`（安装版 2.60，PID 26300）由注册表 `HKCU\...\Run` 以 `"E:\AudioMixing\AudioMixing.exe" serve` 启动（cwd=`C:\WINDOWS\system32`），`launcher.log` 只有 `[serve] 已启动 ...（后台常驻，不弹面板）`，没有任何“托盘图标”记录；枚举该 PID 全部窗口只有 `AudioMixingMiniOverlayWnd` / GDI+ / IME，**没有 `AudioMixingTrayWnd`**。
+  - 用隔离临时 `AUDIOMIXING_HOME` + 随机端口分别以两种方式启动同一颗已装 exe 复现：① `Start-Process`（等价资源管理器/注册表 ShellExecute，无控制台）→ 无 `AudioMixingTrayWnd`、日志无托盘记录；② `subprocess.Popen` 带 stdout 管道 → 出现 `AudioMixingTrayWnd`。PE 头子系统=2（GUI），Nuitka `--windows-console-mode=disable` 下 `sys.stdout.isatty()` 仍可能返回 True，旧条件 `if not headless and not sys.stdout.isatty()` 整块跳过托盘；且跳过分支不写任何日志，所以先前 Win7 排查里“无托盘不可用日志”实际是压根没进托盘代码。
+- **修复**：
+  - 新增 `cli._serve_uses_tray()`：`__compiled__` / `sys.frozen` / `sys.argv[0]` 以 `.exe` 结尾的发行版一律返回 True（非 headless 必进托盘，不再看 `isatty()`）；源码在交互式终端运行时仍返回 False 保持 Ctrl+C 形态；源码无控制台启动返回 True。
+  - `cmd_serve` 条件改为 `if not headless and _serve_uses_tray():`；创建 `Tray` 时传 `on_ready=lambda: _service_log("托盘已启动（消息循环运行中）")`，成功启动也写 `launcher.log`；配合 BUG-20261228-01 的 TaskbarCreated 重加、SetTimer 重试、BMP 小帧，覆盖开机晚于 explorer / Explorer 重启 / Win7 小尺寸 PNG 兼容。
+- **回归**：`tests/test_audiomixing.py::Test20261228Win7TrayGainAndUsage::test_serve_tray_gate_ignores_isatty_for_packaged_gui_build`（模拟 `__compiled__` + isatty=True/False、源码终端/无控制台、cli 调用与 on_ready 日志接线）。
+- **打包与验证**：已随 PC 2.60.1 打包；新打包 exe 用 ShellExecute 等价方式 + 临时 home/随机端口实测创建了 `AudioMixingTrayWnd` 且日志含「托盘已启动（消息循环运行中）」。用户当前运行中的旧 2.60 exe 未触碰；Win7/Win11 真机开机自启托盘显示、右键菜单、Explorer 重启补图标仍需现场确认。
+
+### BUG-20261228-05 / Android 17 以前系统自动关闭无线调试 → 加入域后实际采不到手机声音（后续已被 BUG-20261229-01 纠正为「无线调试优先、不通自动兜底共享屏幕」，不再强制投屏）
+- **根因类**：RC-01（音量/采集链路）、RC-02（判据分散）
+- **位置**：新增 `android/app/src/main/java/com/audiomixing/app/CapturePolicy.java`；`Engine.java`（`needsProjectionForPlayback`、`enterZoneLocked`、`changeZoneRoleLocked`）；`MainActivity.java`（`maybeRequestZoneProjection`、`showCapturePrompt`、`proceedWithSystemProjection`、权限页无线调试说明）。
+- **现象 / 根因**：
+  - Android 17（API 37）以前，系统会自动关闭「无线调试」。域是长期互通会话，加入域后默认「激活」态（`zoneState=1`、音源=本机声音）原来只判断 `zoneState==2` 才走系统投屏授权；激活态优先走已配对的无线调试 Elevated/REMOTE_SUBMIX。无线调试被系统关掉后 Elevated 连接失败/断开，`projection` 又从未授权 → `Engine.syncSenderTargets` 因 `!canUseElevatedForCapture()` 停掉发送，域内实际一个采样都采不到（手机端还会因此按静音档静音媒体输出）。
+- **修复**：
+  - 新增纯策略 `CapturePolicy`：`ANDROID_17_API=37`；`zoneRequiresProjection(sdk,zoneState,sourceKind)`：域内出声(2) 任何版本都要投屏；激活(1) + 本机声音在 `sdk < 37` 也必须投屏；麦克风、非域、Android 17+ 保留原行为（继续走无线调试免弹窗）。另提供 `zoneProjectionFromLegacyWirelessOff` 给提示文案/标记用。
+  - `Engine.needsProjectionForPlayback()` 域内分支改走 `CapturePolicy.zoneRequiresProjection(...)`；`enterZoneLocked` / `changeZoneRoleLocked` 的 `setPreferProjection(...)` 从写死的 `st == 2` 改为 `needsProjectionForPlayback()`，保证进域、切角色、重建发送会话都一致走投屏授权；投屏授权由 `onProjectionGranted` 接管重建发送端，App 存活期间复用，不再受无线调试开关影响。
+  - `MainActivity` 域内授权提示：新增 `zoneLegacyProjection` 分支，提示文案明确「Android 17 以前系统会自动关闭无线调试，域内采音改用系统投屏授权（一次、不传画面）」并只给「继续（系统会弹一次屏幕共享授权）」/取消；`zonePlayback` 改按真实 `zoneState==2` 判定；出声提示中“切回激活继续走无线调试”在旧系统上改为说明激活也走投屏；`proceedWithSystemProjection` toast 同步区分；权限页无线调试说明补充 Android 17 以前域内自动改用投屏授权。
+- **回归**：
+  - Android 纯 JVM `CapturePolicyTest`（已加入 `build.gradle` 的 `runAndroidJvmSelfTests` 7 类之一）：8 项全 PASS（API 36 激活+本机声音必须投屏、API 37/38 不强制、麦克风不需要、出声任何版本投屏、未进域不强制、旧系统标记只针对激活态）。
+  - PC `tests/test_audiomixing.py::Test20261228Win7TrayGainAndUsage::test_android_legacy_wireless_debug_projection_policy`（静态守卫 Engine/策略/提示/构建清单接线）。
+  - Android `gradle testDebugUnitTest --offline`：BUILD SUCCESSFUL，7 类纯 JVM 自检全 PASS（AutomationShare 9 / CapturePolicy 8 / HostGate 12 / NetPick 28 / Proto 21 / UsageNotice 34 / WifiAutomationTracker 20）。
+- **打包与仍需真机验证**：已随手机 2.117 打包并进 PC 2.60.1 安装包；本轮按红线未操作真机，Android <17 真机进域后应弹出一次投屏授权、授权后域内持续有声且无线调试自动关闭后不断流，需在真机确认。
+
+### 2.60.1 / 2.117 打包发布落地（2026-12-28）
+- **版本**：PC `__version__` 2.60→**2.60.1**（仅升第三位，未动第二段）；手机 `__phone_version__` 2.116→**2.117**、`versionCode` 145→**146**、`BUILD_TAG` `b20261227d`→**`b20261228a`**；`tools/check_apk.py` 的 `REQUIRED_VERSION/PAYLOAD/DESKTOP_APK/DELIVERY_COPIES`、`CLASSES`（+`CapturePolicy`）、`REQUIRED_SYMBOLS`（+`CapturePolicy/zoneRequiresProjection/zoneProjectionFromLegacyWirelessOff`）同步。
+- **门禁**：PC 全量单测 **804 项 OK**（115.4s）；静态门禁 `check_ui_syntax/check_page_js/check_ui_residue/check_android_proto/check_volume_chain/check_quality_curves/check_self_loop` + `node --check audiomixing-sdk.js` 全 PASS；Android `gradle testDebugUnitTest assembleDebug --offline` BUILD SUCCESSFUL，7 类纯 JVM **132 项 PASS**（AutomationShare 9 / CapturePolicy 8 / HostGate 12 / NetPick 28 / Proto 21 / UsageNotice 34 / WifiAutomationTracker 20）；`check_apk --release` PASS（2.117 / versionCode 146 / `b20261228a` / 18 项权限一致 / 六处同哈希）。
+- **Nuitka 与冻结验证**：`python tools\build_nuitka.py --onedir --installer --test` 成功；AVX-512(zmm) **0 条**；构建自检 `channel='exe' version='2.60.1' build_time='2026-12-28 22:06' 中文配置落盘=True => OK`；`verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（用户配置 `config.json` 前后 SHA256 `A973099CA1F809D92C5CFEDE50E753C8483D92C0033902D3B7BC5A326029CF13` 一致）；`selftest_twonode` **44/44 PASS**；新打包 exe 用 `Start-Process`（等价资源管理器/注册表 ShellExecute）+ 临时 `AUDIOMIXING_HOME` + 随机端口 `serve --simulate` 实测创建 `AudioMixingTrayWnd`，日志含「托盘已启动（消息循环运行中）」。
+- **交付**：PC 安装包 `AudioMixing-v2.60.1-安装版.exe` **42,564,836 字节** SHA256 **`CF652944C04634331F07E9477E81D8142AC2F1C604B012F0EC6C61CC12F2B4A6`**（`release\` / 桌面 / 版本归档三处一致）；APK `AudioMixing-手机版-v2.117.apk` **4,920,140 字节** SHA256 **`FD0D86D5212B63FBF22D161D69AC74A45AAAE03C6396EFA0AE19E6F5D7A541D5`**（构建输出 / `tools\installer_payload` / `audiomixing\ui` / 桌面 / `release\` / `release\GOGO` 六处一致 + 归档一份）；归档 `版本备份\电脑端\v2.60.1-20261228-2215-修复Win托盘与安卓域采音及广播增益使用时长\成品\`；旧桌面 `AudioMixing-v2.60-安装版.exe` 与 `AudioMixing-手机版-v2.116.apk` 移入 `回收站\20261228-221530\`；用户运行中的 `E:\AudioMixing\AudioMixing.exe` 2.60 未触碰；未生成源码包（用户只要求打包）。
+- **未验证/现场**：Win7 真机开机自启与 Explorer 重启托盘显示；Android 17 以前真机进域投屏授权及无线调试自动关闭后域内持续有声；2.38 对比下的广播听感/系统声音卡选择。
+
+### BUG-20261228-06 / 监控关系图全面接管编辑能力，设置页设备关系图彻底移除（已随 PC 2.60.2 打包；手机保持 2.117）
+- **根因类**：RC-04（界面状态与真实状态不同步 / 重复入口）
+- **用户要求**：设置页「设备关系图」取消掉，由监控页「图像」全面替代，并顺带精简界面；确认方案为：监控图**全部接管**（拖线建路由、点线删路由、拖卡合并/拆开设备、清理失效路由），设置页**整张卡片和代码一起删**。
+- **改动**：
+  - `webui.py` `/api/monitor` 的 `graph` 新增只读字段 `relation_merges`、`identity_merges`（旧客户端忽略即可，API 兼容）。
+  - `web_pages/monitor.py`：`monBuildGraph` 节点补 `id/mergeable/aliases/relationMerged/identityMerged`、边补 `routes`（从 `flows.route_id` 拆逗号收集）与 `routes` 列表，`selfId=graph.node_id`；人工合并记录把蓝牙卡并入宿主设备并标「拆开」，身份合并也标「拆开」；新增本机发送/接收圆点拖拽建路由（`/api/routes/add`）、点线/标签删路由（多路由确认后逐个 `/api/routes/delete`）、拖卡重叠合并（`/api/relation/merge`，含「松开即合并」提示与确认）、拆开（`/api/relation/split`）、清理失效路由（`/api/routes/purge-stale`）、`monToast` 反馈、`monApi` POST 封装；域内禁止建点对点路由并提示。保留 8 方向折线、速率/累计标签、Ctrl+滚轮缩放、空白拖动平移、重排、本机过滤。
+  - 界面精简：关系图头部说明压缩为一行操作提示，按钮合并为「清理失效路由 / 重排」，图例去掉冗余长句，保留 5 类链路 + 「线越粗·实时速率越高」。
+  - `ui/index.html`：删除设置页 `#settingsRel` 整张卡片（含说明注释）、左栏 `data-target="settingsRel"` 按钮、简洁档隐藏规则、`rel*` CSS/JS 及调用（`relFollowBt`/`relRefresh`/`relInitEvents`/`relLoadPos`/`purgeStaleRoutes` 等）；保留 `identityMap/routeCycleInfo/renderLoopWarn`，回环警告文案改为指向监控页关系图；后端 `/api/relation/*`、`/api/routes/*` 与身份注册表语义不变。
+- **浏览器实测抓到并修掉的隐患**：`monitor.py` 是三引号字符串，`monDeleteEdge/monMergeDrop/monSplitIdentity` 的 JS 字符串里写了 `\n`，渲染后变成真实换行导致整个监控脚本 `Uncaught SyntaxError`（关系图空白）。已改用 `String.fromCharCode(10)`/`String.fromCharCode(10,10)` 拼接换行；回归测试增加对**渲染后完整监控 `<script>`** 的 `node --check`，不再只检局部函数。
+- **回归与实测**：
+  - `tests/test_audiomixing.py` 更新：`test_monitor_comfyui_graph_octilinear_and_data_volume` 断言设置页 `settingsRel/func relPath` 已不存在、监控图具备编辑函数/按钮/接口/圆点/拆开入口、`webui.py` 监控 payload 带 `relation_merges/identity_merges`；Node 数据层新增验证 `selfId/id/mergeable`、人工蓝牙合并、身份合并标记、边 `routes:['r1']`；左栏/设置分区测试由 9 颗改为 8 颗（无设备关系图）；失效路由清理入口与自环断言迁到监控页。
+  - PC 全量单测 **804 项 OK**；静态门禁 `check_ui_syntax/check_page_js/check_ui_residue` + `node --check audiomixing-sdk.js` PASS。
+  - 浏览器实机检查（隔离临时 home + 随机端口 62011，Chrome via browser_use）：监控页两张卡（本机/测试手机）正常渲染、本机 send/recv 圆点存在、按钮与紧凑图例无重叠、控制台无 JS 错误；拖拽 send 圆点到测试手机成功调用 `/api/routes/add` 返回 200 并生成路由（测试设备与本机同机同名被监控流归为本机自环，按设计不画自环线；不同名真实对端的连线仍按既有流渲染）；设置页 `#settingsRel` 为 null、左栏无「设备关系图」按钮、控制台无错误、布局正常。
+  - 清理：临时测试 home/脚本已删除；期间误用 PowerShell 只读变量 `$HOME` 在 `C:\Users\75341\config.json` 生成的一份临时配置已删除（真实 `%APPDATA%\AudioMixing\config.json` 未触碰）。
+- **打包落地（PC 2.60.2 / 手机 2.117 不变）**：用户随后要求「打包给我试试」。仅 PC 第二段不动、第三位 `2.60.1`→**`2.60.2`**；手机无实际改动，保持 `2.117`/versionCode 146/`b20261228a`，不重打 APK。重跑门禁：PC 全量 **804 项 OK**（114.188s）；静态门禁 8 项 + `node --check audiomixing-sdk.js` 全 PASS；`check_apk --release` PASS（2.117 六处同哈希 `FD0D86D5...41D5` 未变）；Nuitka `--onedir --installer --test` 成功（AVX-512 0 条；自检 `version='2.60.2' build_time='2026-12-28 22:52' 中文配置落盘=True => OK`）；`verify_exe` 13/13 PASS（控制台页 435,915 字节；用户配置 `config.json` 前后 SHA256 `4948A35C7336BDB8619865F982591E925F3724B271DD9D220A5559234E5E5A8C` 一致）；`selftest_twonode` 44/44 PASS。安装包 `AudioMixing-v2.60.2-安装版.exe` **42,548,008 字节** SHA256 **`226BAB7930BCB71DBA69AC301485612ECF1EE22D2FCEC021FE098C6570CECB9C`**（release / 桌面 / 版本归档三处一致）；归档 `版本备份\电脑端\v2.60.2-20261228-2300-监控关系图全面接管设置页关系图\成品\`（安装包 + 手机 2.117 APK）；旧桌面 2.60.1 安装包移入 `回收站\20261228-230030\`；构建中间目录已清理；未导出源码包。
+
+### BUG-20261229-01 / 用户纠正：域内采音应「无线调试优先，不通自动兜底共享屏幕」，不能一律禁用无线调试（已仅打包手机 APK 2.118；PC 2.60.2 不变）
+- **根因类**：RC-02（判据分散 / 策略过激）
+- **用户反馈（2026-12-29）**：手机现在采音都不走无线调试了，这不好。要求：无线调试能用时仍走无线调试；**无线调试不通的时候自动走共享屏幕，而不是直接放弃**。
+- **原实现问题**：BUG-20261228-05 为了防 Android 17 以前系统自动关闭无线调试，在 `CapturePolicy.zoneRequiresProjection` 里对所有 `sdk < 37` 的域内激活态一律强制投屏（`Engine` 再把它同步给 `setPreferProjection`），导致即使用户已配对且无线调试正常，也完全不尝试 Elevated；这是过度修正。
+- **修正后行为**：
+  - `CapturePolicy`：`zoneRequiresProjection(sdk,zoneState,sourceKind)` 只对域内出声（`zoneState==2`）返回 true；新增 `zoneAutoFallbackToProjection(sdk,zoneState,sourceKind,paired,elevatedReady)`：仅「激活态(state=1)+本机声音+已配对+无线调试当下不可用」时返回 true，表示应自动兜底投屏。
+  - `Engine.needsProjectionForPlayback()` 域内恢复为仅 `state==2` 强制投屏；`enterZoneLocked/changeZoneRoleLocked` 继续用 `needsProjectionForPlayback()` 设 `preferProjection`，激活态为 false → 无线调试可用时正常走 Elevated 免弹窗。
+  - `AudioSend.openCapture()` 保持「无线调试优先、失败 `markUnavailable` 后若已有 `projection` 立即改走投屏」；补充 `openAudio` 返回 null 也按无线调试不通处理（`markUnavailable`），避免空等/不触发兜底。
+  - `MainActivity.maybeRequestZoneProjection()`：域内激活态+本机声音，无线调试可用时直接返回（不弹窗）；已配对但 `ElevatedAdb.canUseElevatedForRoute` 为 false（Android 17 以前系统自动关闭无线调试/连不上）时，**不展示额外确认框直接拉起系统共享屏幕授权**（`requestProjection()`，toast 说明「无线调试连不上，自动改用系统共享屏幕授权（只传声音、不传画面）；请在系统窗口点允许」）；用 `zoneAutoProjTried` 防重复弹窗，投屏授权到手/无线调试恢复/离开域/重试或重新配对时复位；无录音权限时先申请权限并在回调里复位后下一拍继续自动拉起；`capturePromptShowing` 时不与已有对话框叠窗。若投屏此前已授权，`AudioSend` 重建时自动使用投屏，无需再次授权。
+  - `showCapturePrompt/proceedWithSystemProjection/权限页`：去掉「Android 17 以前激活态一律投屏」的旧文案，改为说明无线调试优先、不通自动兜底投屏；出声提示恢复「切回激活继续走无线调试免弹窗（不通自动投屏）」。
+- **回归**：
+  - Android 纯 JVM `CapturePolicyTest` 重写 8 项：Android 16/17/18 激活态本机声音不强制投屏；已配对+无线调试不可用→自动兜底；已配对+可用→不弹投屏；未配对→不自动强制；出声任何版本投屏；麦克风不触发；未进域不强制且出声不走激活兜底分支。`gradle testDebugUnitTest --offline` BUILD SUCCESSFUL，7 类纯 JVM 132 项全 PASS（`CapturePolicyTest` 8/8）。
+  - PC `tests/test_audiomixing.py::Test20261228Win7TrayGainAndUsage::test_android_legacy_wireless_debug_projection_policy` 更新为断言 `zoneAutoFallbackToProjection` 与自动共享屏幕提示存在、旧 `zoneProjectionFromLegacyWirelessOff` 已移除；PC 全量 **804 项 OK**（118.339s）；静态门禁 `check_ui_syntax/check_page_js/check_ui_residue` + `node --check audiomixing-sdk.js` PASS。
+  - `tools/check_apk.py` 的 `REQUIRED_SYMBOLS` 同步替换为 `zoneAutoFallbackToProjection`（与本次源码一致；当时的 2.117 APK 是旧策略，本轮已重打 2.118 并通过新符号门槛）。
+- **仅 APK 打包落地（2026-12-29，手机 2.118；PC 2.60.2 不变）**：用户要求「可以只打包 APK 吗？可以就打包」。
+  - Android 版本 `2.117`→**`2.118`**、`versionCode` 146→**147**、`BUILD_TAG` `b20261228a`→**`b20261229a`**；`audiomixing/__init__.py` `__phone_version__` 同步 2.118；`tools/check_apk.py` 路径/版本清单全部切到 2.118，符号门槛已是新策略 `zoneAutoFallbackToProjection`。**PC `__version__` 保持 2.60.2 未升、未重跑 Nuitka/未重做安装包**（按仅手机改动闭环）。
+  - 验证：`gradle --no-daemon --console=plain testDebugUnitTest assembleDebug --offline` BUILD SUCCESSFUL（7 类纯 JVM 132 项 PASS，`CapturePolicyTest` 8/8）；`check_apk --release` **PASS**（2.118 / versionCode 147 / `b20261229a` / 18 项权限 / 六处同 SHA256 **`FD21E9639CA49F0FD56F06B2CACBD018E47CFA7FB1E6CC20D7643D14FFB64144`** / 4,920,140 字节）；定向 PC 回归 `Test20261228Win7TrayGainAndUsage` 8 项 OK。
+  - 交付：`AudioMixing-手机版-v2.118.apk` 六处一致（构建输出 / `tools\installer_payload` / `audiomixing\ui` / 桌面 / `release` / `release\GOGO`）；旧桌面 2.117 APK 移入 `回收站\20261229-011847\`；PC 2.60.2 安装包未重做（其内部 payload 仍是 2.117，下次重做 PC 包会按 `__phone_version__` 自动带入 2.118）；未导出源码包。
+  - **仍需真机验证**：无线调试开着时域内走无线调试（免弹窗）；关闭无线调试/系统自动关闭后进域或中途断开，自动弹系统共享屏幕授权，允许后域内持续有声；再次恢复无线调试后重新进域仍优先无线调试。
+
+### BUG-20261229-02 / 用户明确：只要有无线调试权限且当前可用，域内「出声」也优先无线调试（已仅打包手机 APK 2.119；PC 2.60.2 不变）
+- **根因类**：RC-02（判据分散 / 策略与用户语义不一致）
+- **用户反馈（2026-12-29）**：问「为什么在有无线调试权限的前提条件下，还是会弹共享屏幕」；说明「我只知道，在有无线调试权限的前提条件下音频应当走无线调试的路线。因为这个路线可以像是带了个蓝牙耳机一样自由调节送音设备的声音大小」。确认选择：**域内「出声」也优先无线调试**。
+- **原因**：`MainActivity` 进域默认 `zoneJoinSpeaker=true` → 默认 `zoneState=2`（出声）；`CapturePolicy.zoneRequiresProjection` 对 `zoneState==2` 无视无线调试直接返回 true，`Engine.needsProjectionForPlayback()` 再把它传给 `setPreferProjection`，于是即使已配对且无线调试当前可用，也必然弹共享屏幕授权；这是 2.54.20 为 K90 出声音量问题加的旧限制，与用户「有无线调试就走无线调试」的要求冲突。
+- **修正后行为（2026-12-29）**：
+  - `CapturePolicy.zoneRequiresProjection` 域内改为恒 `false`：不再把域内出声列为强制投屏角色；`zoneAutoFallbackToProjection` 的自动兜底范围由 `zoneState==1` 扩为 `zoneState==1 || zoneState==2`（仅本机声音+已配对+无线调试当前不可用/蓝牙时返回 true）。
+  - `Engine.needsProjectionForPlayback()` 域内调用策略恒 false → 激活/出声进域、切角色、重建 sender、授权回调等所有路径 `setPreferProjection(false)`，`AudioSend.openCapture` 优先尝试 `Elevated`（无线调试）；无线调试连不上/返回 null 时 `markUnavailable`，若已有投屏则自动切投屏，否则由 `MainActivity.maybeRequestZoneProjection` 对 state=1/2 都直接 `requestProjection()` 自动拉起系统共享屏幕授权。
+  - `MainActivity.maybeRequestZoneProjection/showCapturePrompt/proceedWithSystemProjection` 去掉「域内出声强制投屏」专属提示分支与提示文案，统一说明域内激活/出声都优先无线调试、不通自动兜底；蓝牙音频输出（`mediaRouteBlocksElevated`）与未配对场景仍按原逻辑提示/走投屏。
+  - `AudioSend.setPreferProjection` 注释同步；`CapturePolicyTest` 重写为 9 项（含出声 Android 16/17/18 不强制投屏、出声+已配对+不可用自动兜底、出声+可用不弹、未配对不自动、麦克风不触发、未进域不触发）；PC 静态回归更新为新口径。
+- **验证与仅 APK 打包落地（2026-12-29，手机 2.119；PC 2.60.2 不变）**：用户明确要求「打包手机 APK」后仅升 Android 版本：`2.118`→**`2.119`**、`versionCode` 147→**148**、`BUILD_TAG` `b20261229a`→**`b20261229b`**；`audiomixing/__init__.py` `__phone_version__` 同步 2.119；`tools/check_apk.py` 路径/版本清单全部切到 2.119（符号清单不变，仍含 `CapturePolicy/zoneRequiresProjection/zoneAutoFallbackToProjection`）。本地 Gradle 8.7 执行 `testDebugUnitTest assembleDebug --offline` BUILD SUCCESSFUL，7 类纯 JVM **133 项 PASS**（`CapturePolicyTest` 重写 **9/9**）；`check_apk --release` **PASS**（2.119 / versionCode 148 / `b20261229b` / 18 项权限 / 六处同 SHA256 **`DF5E016F0F2372A6EB537B11EBED57E511F994ABA0FAEAB2153CE13E4E821168`**，4,920,140 字节）；PC 定向 `Test20261228Win7TrayGainAndUsage` **8 项 OK**。交付：`AudioMixing-手机版-v2.119.apk` 六处一致（构建输出 / `tools\installer_payload` / `audiomixing\ui` / 桌面 / `release` / `release\GOGO`）；旧桌面 2.118 APK 移入 `回收站\20261229-014706\`；**PC 保持 2.60.2 未升版、未重做 exe/安装包**（2.60.2 安装包内仍为旧 2.117 APK，下次重做 PC 包会按 `__phone_version__` 自动带入 2.119）；未导出源码包。
+- **风险与待验证**：此前 2.54.20 在 K90 上记录过「出声走 REMOTE_SUBMIX 时外放极轻、音量键只调 remote_submix 索引、真实扬声器音量调不动」；本次按用户明确要求恢复无线优先，该旧现象可能在该类机型复发，**需真机重点验证**域内出声时无线调试路线下：本机外放大小、音量键是否可自由调节送音设备音量、切激活/出声与蓝牙输出时是否自动正确兜底；以及关闭无线调试后是否自动弹共享屏幕兜底。
+
 ## 历史版本与专项存档（已合并，原独立文档不再保留）
 
 > 以下为原独立文档全文合并（保留原始日期与数字，供追溯）；最新状态以 `版本分类与索引.md` 第 0 节与本文后续记录为准。
@@ -11806,3 +11941,112 @@ nuitka_args 里含 --zig 和 --target-arch=x86_64
 - [ ] 回归写了具体测试名；没有测试的写明"缺，待补"
 - [ ] 写清"旧版本对端是否兼容"与"哪一端必须重新打包"
 - [ ] 没有修改 `C:\Users\75341\Desktop\31`（那是另一个项目，只读）
+
+---
+
+## 2026-12-29 电脑向手机传声异常排查与修复（2026-12-30 已随 PC 2.60.3 / 手机 2.120 打包）
+
+### BUG-20261229-03 PC 多声道转立体声丢中置/环绕
+- **位置**：`audiomixing/audio/format.py::channel_map`、`audiomixing/audio/backends/wasapi.py::WasapiSource.read`
+- **现象**：5.1/7.1 端点只有中置声道有声音（人声/对白/部分游戏）时，转立体声后左右全 0；对应电脑播游戏/B 站比 QQ 音乐明显偏小。
+- **原因**：`src_ch > 2 → dst_ch == 2` 旧实现只取前两个声道，忽略 `dwChannelMask` 的中置/环绕；`WasapiSource.read` 也未把端点 `channel_mask` 传给 `channel_map`。
+- **修复**：`channel_map` 新增 `src_mask` 参数与 `_downmix_to_stereo`（FL/FR 原样，FC 0.7071，环绕 0.7071，LFE 忽略，输出 clamp）；未给 mask 时按标准 5.1/7.1 顺序推断；`src_ch <= 2` 的既有逻辑不变；`WasapiSource.read` 传入 `int(self._info.get("channel_mask") or 0)`。
+- **回归**：`tests/test_audio_format.py` 新增 `test_multichannel_to_stereo_downmixes_center_and_surround`、`test_multichannel_to_mono_and_seven_point_one_downmix`；本轮 19 项 OK。
+- **边界**：本机默认耳机端点 2 声道、`ProcessLoopbackSource` 固定请求 2 声道，本轮未在该路径触发；需在多声道端点/广播点对点回环现场验证听感。
+- **兼容**：PC 端单独重打包生效；协议/配置默认值不变。
+
+### BUG-20261229-04 Android 静音状态机与 MediaSession 线程
+- **位置**：`android/.../Engine.java::applySilentVolume`、`restoreSilentVolumeIfNeeded`、`silentVolumeTick`、`ensureMediaSession`
+- **现象**：域内「激活」时 `STREAM_MUSIC` 在 Android 17 分设备音量下可能落到 `0/静音`，随后每约 100ms 重复调用 `ADJUST_UNMUTE`；通过发现层控制消息切域角色时日志 `创建媒体会话失败（分应用音量可能不显示）` + `NullPointerException`（Handler 无 Looper）；其他应用在解除静音时突然变响。
+- **原因**：`elevatedHandlesSilence` 分支每个 tick 无脑尝试 `ADJUST_UNMUTE`；`PREF_SILENT_ORIG` 可能保存 0；`restoreSilentVolumeIfNeeded` 无条件用旧 `orig` 回设音量；`ensureMediaSession` 用无 Looper 线程构造 Handler。
+- **修复**：静音/解除静音改为边沿处理；elevated 分支最多还原一次不再重复 unmute；`PREF_SILENT_ORIG` 仅在 `orig > 0` 时保存，否则存 -1；仅本次运行由本应用静音（`silentVolumeOn`）且解除后仍为 0 才回设原值，启动残留不强行抬高；`MediaSession.setCallback(..., mainHandler)` 显式主线程 Handler。
+- **回归**：`tests/test_audiomixing.py::Test20261228Win7TrayGainAndUsage::test_android_silent_volume_state_machine_and_receiver_gain_sync`；Android Gradle 7 类纯 JVM 133 项 PASS（2026-12-29 重新编译）。
+- **待验证**：真机 K90 Android 17 上激活↔出声、音量落 0、其他应用同时播放场景。
+
+### BUG-20261229-05 Android 接收器音量不同步与路由诊断
+- **位置**：`android/.../Engine.java::ensureReceiver`、`ensureChannelReceiver`、`setVolume`；`AudioRecv.java::Stats/stats`；`Diagnosis.java`
+- **现象**：点对点/广播/域接收器重建后“我们这一层”音量回到 1.0，滑杆与真实值不一致；现场无法确认实际输出设备与混音限幅。
+- **修复**：新建接收器立即 `setGain(clamp(volume))`；`setVolume` 同步更新 `channelReceiver`；`Stats` 增加 `mixAgc/trackGain/trackPlaying/preferSpeaker/preferredDevice/routedDevice`，诊断报告输出「播放链路」；实测 K90 域内出声实际路由为 `speaker [3]`（非听筒）。
+- **回归**：同上 Android 静态守卫测试；Android JVM 133 项 PASS。
+- **边界**：路由 `getRoutedDevice()` 需 API 24+；异常吞掉不影响播放。
+
+### BUG-20261229-06 PC 分层诊断与 Windows 每应用音量只读诊断
+- **位置**：`audiomixing/audio/backends/wasapi.py`、`process_loopback.py`、`capture.py::stats`、`wasapi_com.py::audio_session_snapshot`、`webui.py::diagnose`
+- **现象/实测**：K90 现场实测 QQ 音乐 Windows 应用音量 24%、B 站 13%；B 站调到 100% 后采集峰值 0.08→0.5222；测试音应用音量 1.0→0.1 采集峰值 0.0601→0.0060 → **PC 采集包含 Windows 每应用音量，QQ/B 站差异主因是 Windows 音量合成器 + 内容响度，不是手机路由**。
+- **修复（只读诊断）**：采集 `source_info` 记录端点格式/声道映射前后峰值 RMS；进程回环同样记录格式与采样峰值；诊断报告新增「Windows 音频会话（只读：每应用音量 / 静音）」段，绝不写会话音量/静音；报告补充采集格式与映射前/后峰值。
+- **回归**：`test_pc_downmix_diagnostics_and_windows_session_snapshot_wired`；`audio_session_snapshot()` 需 COM 初始化已在函数内补 `CoInitialize`；本次未改任何 Windows 系统/应用音量。
+- **兼容**：PC 诊断报告字段只增不改；不修改默认音量、不自动调整用户系统设置。
+
+### 打包落地（2026-12-30，PC 2.60.3 + 手机 2.120）
+- **版本**：PC `2.60.2`→**`2.60.3`**；手机 `2.119`→**`2.120`**（versionCode `148`→**`149`**，BUILD_TAG `b20261229b`→**`b20261229c`**）；`tools/check_apk.py` 路径/版本同步 2.120，并把 `_manifest_has_version` 从子串匹配改为整串边界匹配（修复 2.120 误命中旧版本 "2.12" 导致的旧包拦截测试假阳性）。
+- **手机**：Android 本地 Gradle 8.7 `testDebugUnitTest assembleDebug --offline` BUILD SUCCESSFUL，7 类纯 JVM **133 项 PASS**；`check_apk --release` **PASS**（2.120 / versionCode 149 / 18 项权限 / 六处同 SHA256 **`87B1494CD5BB33A5EB0EB28717F97668DD1157542ACA4F89EE1D7A230093DDC4`**，4,920,140 字节）；APK 六处一致（构建输出 / `tools\installer_payload` / `audiomixing\ui` / 桌面 / `release` / `release\GOGO`）；旧桌面 2.119 APK 移入 `回收站\20261229-193553\`。
+- **PC**：全量 **808 项 OK**；静态门禁 8 项 + `node --check audiomixing-sdk.js` PASS；Nuitka `--onedir --installer --test` 成功（AVX-512 **0 条**，自检 `version='2.60.3' build_time='2026-12-30 00:14' 中文配置落盘=True => OK`）；`verify_exe` **13/13 PASS**（用户配置指纹 `sha256:fde901b2bc9a3cfb` 前后一致）；`selftest_twonode` **44/44 PASS**。
+- **交付**：PC 安装包 `AudioMixing-v2.60.3-安装版.exe` **42,572,703 字节** SHA256 **`795817FD9764DD70834872145F1CF8FCD8DFB501EB4113A43436391739DCABB9`**，`release\` / `release\GOGO\` / 桌面 / `dist_nuitka\` / 版本归档五处一致；归档 `版本备份\电脑端\v2.60.3-20261230-002054-修复电脑向手机传声多声道与安卓静音状态机\成品\`（含安装包与手机 2.120 APK）；旧桌面 2.60.2 安装包移入 `回收站\20261230-002054\`；未关闭运行中的 `E:\AudioMixing\AudioMixing.exe`、未改真实配置；未导出源码包。
+
+## 2026-12-30 手机给电脑传声白噪底噪修复（PC 2.60.4 / 手机 2.121 已打包）
+
+### BUG-20261230-01 手机低音量经无线调试送声放大底噪
+- **现象**：手机给电脑传声音，手机音量不为 0 但越低时电脑听到的白噪底噪越明显；手机音量 >50% 底噪消失；静音/停止时无底噪；电脑音量 100% 时底噪最大，<60% 听不见（人耳阈值）。确认不是 PC 下混改动或网络问题。
+- **根因**：`AudioSend.applyVolumePolicy` 在无线调试 REMOTE_SUBMIX 发送路径用 `elevatedSendQ14 = linear / (k × 曲线)`（上限 256×）补偿低音量，REMOTE_SUBMIX 采集里的固定微小噪声/量化噪声随补偿一起被放大；`elevatedNormGain = 1/(k×曲线)` 又把静音门控的 `sourcePeak` 归一化放大，使底噪不被当静音；`applyGain` 用 `>>14` 截断还会增加整数量化噪声与直流偏移。
+- **修复（用户选择方案 1：优先消底噪）**：`AudioSend.applyVolumePolicy` 无线调试发送不再按曲线放大，`elevatedSendQ14 = Proto.GAIN_ONE`（手机音量降低时电脑听到自然变小；0 音量仍置 0 静音）；本机监听 `elevatedMonQ14` 保持原有折算（后面仍受真实设备音量缩放）；`applyGain` 改为四舍五入 `((long)v * gainQ14 + 8192L) >> 14` 降低量化噪声。协议/默认值/音量键送声增益不变。
+- **回归**：`tests/test_audiomixing.py::Test20261228Win7TrayGainAndUsage::test_android_elevated_send_no_low_volume_noise_boost` 断言不再存在 `sendG = linear / denom`、发送增益为 1.0、applyGain 四舍五入；PC 全量 **809 项 OK**；Android 7 类纯 JVM **133 项 PASS**；静态门禁 8 项 + `node --check` PASS。
+- **打包落地（2026-12-30）**：PC `2.60.3`→**`2.60.4`**；手机 `2.120`→**`2.121`**（versionCode 149→**150**，BUILD_TAG `b20261229c`→**`b20261230a`**）；`check_apk --release` PASS（2.121 / versionCode 150 / 18 项权限 / 六处同 SHA256 **`348AEC60BA8DCF2708AE0568019A1E112471215AA26163C88E1A848EA93723DF`**，4,920,140 字节）；旧桌面 2.120 APK 移入 `回收站\20261230-015517\`。Nuitka `--onedir --installer --test` 成功（AVX-512 **0 条**，自检 `version='2.60.4' build_time='2026-12-30 01:57' 中文配置落盘=True => OK`）；`verify_exe` **13/13 PASS**（配置指纹 `sha256:fde901b2bc9a3cfb` 前后一致）；`selftest_twonode` **44/44 PASS**。PC 安装包 `AudioMixing-v2.60.4-安装版.exe` **42,572,619 字节** SHA256 **`B84D01D9838CCDAE9514A9212B68E07DFBA138E2891DC093238866AE106D91F4`**（release / release\GOGO / 桌面 / dist_nuitka / 版本归档五处一致）；归档 `版本备份\电脑端\v2.60.4-20261230-020447-修复手机低音量送PC白噪底噪\成品\`；旧桌面 2.60.3 安装包移入 `回收站\20261230-020447\`；未关闭运行中的 `E:\AudioMixing\AudioMixing.exe`、未改真实配置、未导出源码包。
+- **待真机确认**：手机低音量（如 10%~30%）发送时电脑端底噪应明显消失，同时电脑听到的音量会比旧版低（按自然音量），手机音量 >50% 听感应与旧版接近。
+
+## 2026-12-30 Android 更新缓存旧 APK 累计修复（仅手机 2.122 已打包；PC 2.60.4 未重做）
+
+### BUG-20261230-02 手机 App 用户数据里旧 APK 不自动清理
+- **实测证据**：通过 K90 无线调试只读进入应用私有目录，`du` 总占用约 **112 MB**，其中 `files/updates/` 约 **112 MB**，堆了 **24 个历史 APK**（v2.77、v2.81…v2.120、v2.121），每个约 4.8 MB；`shared_prefs/audiomixing_update.xml` 为空；其余配置/密钥只有几 KB。
+- **根因**：`Updater.loadPending()` 在 pending 记录为空时只调用 `cleanStrayFiles()`，旧实现只删除 `.part` 临时文件、不删 `.apk`；`downloadCandidate()` 只有 `old != null` 时才删旧包；prefs 为空后每次更新都会留下新的 APK，越堆越多。
+- **修复**：新增 `Updater.cleanUpdatesDir(String keepFilename)`，统一扫描 `files/updates/`：始终删 `.part`，删除所有 `.apk` 但保留当前有效待安装 `keepFilename`；`cleanStrayFiles()` 改为 `cleanUpdatesDir(null)`；`loadPending()` 恢复有效包后 `cleanUpdatesDir(filename)`；`clearPendingLocked()` 末尾 `cleanUpdatesDir(null)`；`downloadCandidate()` 下载成功改名后 `cleanUpdatesDir(filename)`。首次启动新版会自动清掉已堆积的 24 个历史 APK。
+- **回归**：`test_android_updater_cleans_old_apks` 断言 `cleanUpdatesDir`、`.apk` 非保留项删除、`cleanUpdatesDir(null)`/`cleanUpdatesDir(filename)` 调用；PC 目标测试类 **12 项 OK**；Android 7 类纯 JVM **133 项 PASS**。
+- **打包落地（仅手机 APK 2.122；PC 2.60.4 不升版/不重做）**：versionCode 150→**151**，versionName 2.121→**2.122**，BUILD_TAG `b20261230a`→**`b20261230b`**；`audiomixing/__init__.py` `__phone_version__=2.122`；`check_apk.py` 路径/版本同步 2.122。`check_apk --release` PASS（2.122 / versionCode 151 / 18 项权限 / 六处同 SHA256 **`512D19E044FEFA4A0656931C555D7CE5214B1D44B5B5476788E3BEC1D38996F9`**，4,920,140 字节）；APK 六处一致；旧桌面 2.121 APK 移入 `回收站\20261230-023709\`；PC 2.60.4 安装包未重做（内置仍为 2.121 APK，下次 PC 打包会自动带入 2.122）。
+
+## 2026-12-31 路由同步一致性审计与修复（PC 3.0.0 / 手机 3.0.0）
+
+### BUG-20261231-01 路由严格保存失败后仍然生效
+- **位置**：`audiomixing/route_service.py::RouteService.set_routes`、`audiomixing/webui.py::AudioMixingApi.set_routes/update_route/delete_route`
+- **现象/实测**：模拟 `config.save(strict=True)` 抛 `OSError("disk full")` 时，接口返回 500，但 `node.routes` 已从 `r-old` 变为 `r-new`、`route_epoch` 递增、`config.routes`/`config.route_epoch` 已变，且 `apply_routes()`、`push_peer_stats_now()` 都被调用；带 `drop` 的失败保存还会把路由 ID 留在 `dropped_ids` 120 秒。
+- **原因**：旧实现先修改内存/配置对象，再捕获保存异常，之后仍执行路由应用与通知，最后才抛出异常。
+- **修复**：整个 `set_routes` 路由计算、保存与失败回滚放入 `self.lock` 内；严格保存失败时恢复 `self.routes`、`self.route_epoch`、`node.config.routes`、`node.config.route_epoch` 与 `dropped_ids` 快照，直接抛出 `OSError`，不调用 `apply_routes()` / `push_peer_stats_now()`；非严格保存保留原有“内存继续生效”的兼容行为。`WebUI` 保存前已执行的 `_note_manual_auto_close()`（智连名单）与 `note_local_gain_change()`（增益时间戳）在失败时一并回滚。
+- **回归**：`tests/test_route_regressions.py::RoutePersistenceAtomicityTests::test_strict_save_failure_rolls_back_routes_epoch_and_dropped_ids`、`test_webui_route_api_failure_restores_smart_link_and_gain_stamp`（均实测通过）。
+
+### BUG-20261231-02 对端删除最后一条路由后本机残留
+- **位置**：`audiomixing/route_service.py::RouteService.pull_peer_routes_sync`
+- **现象/实测**：本机有 `r-self`（origin=self）与 `r-peer`（origin=peer-a），对端 `/api/routes` 成功返回 `{"routes": []}` 后，拉取直接 `continue`，`r-peer` 仍留在本机；预期只清理 peer-a 份额，保留 `r-self`。
+- **原因**：`if not isinstance(routes, list) or not routes: continue` 把“合法空列表”和“请求失败/格式错误”混为一谈；过滤 `dropped_ids` 后为空也直接跳过。
+- **修复**：形状非法（非列表、含非 dict 元素）仍跳过并保留旧状态；合法列表即使为空也调用 `set_routes(peer_routes, persist=False, author_id=peer_id, ...)`，由既有“替换该作者份额”逻辑清理该对端旧路由，本机与其他设备路由不受影响。
+- **回归**：`RoutePullSyncTests::test_pull_empty_routes_clears_only_peer_owned_share`、`test_pull_invalid_shape_keeps_existing_peer_route`。
+
+### BUG-20261231-03 多设备拉取只处理前两台，后续设备永久饿死
+- **位置**：`audiomixing/route_service.py::RouteService.pull_peer_routes_sync`、`RouteService.__init__`（`pull_attempt_seq/pull_attempts`）
+- **现象/实测**：三台对端连续三轮实际顺序均为 `A、B`，C 的 `/api/routes` 请求次数为 0。
+- **原因**：每轮都从 `peers_json()` 列表头开始并按 `pulled >= 2` 截断，列表顺序稳定时前两台永远占满配额。
+- **修复**：记录每台对端最近一次尝试序号，候选按“最久未尝试”优先排序；尝试前即推进序号，失败/超时/异常响应的设备同样轮转，避免离线设备长期占住队首；保留每轮最多两台成功限制。
+- **回归**：`RoutePullSyncTests::test_pull_rotates_across_more_than_two_peers`（3 轮覆盖全部 3 台，首轮 A/B、次轮 C 进入）。
+
+### BUG-20261231-04 已建立 epoch 水位后，无 epoch 旧推送仍能回滚路由
+- **位置**：`audiomixing/route_service.py::RouteService.apply_pushed_routes`
+- **现象/实测**：同一作者先推送 `epoch=5` 被接受（`_push_epochs['node-b']=5`），随后推送 `epoch=0`、较新 `ts` 的旧式消息仍被接受，路由从 `r-epoch` 回滚为 `r-legacy`。
+- **原因**：`epoch == 0` 分支只与 `push_timestamps[origin]` 比较，而该字典在该作者此前只用 epoch 推送时为空（默认 0），旧包直接通过。
+- **修复**：只要该作者 `_push_epochs.get(origin, 0) > 0`，后续 `epoch == 0` 消息直接忽略，不再进入旧时间戳比较分支。
+- **回归**：`RoutePushEpochCooldownTests::test_legacy_push_rejected_after_epoch_push_from_same_author`。
+
+### BUG-20261231-05 拉取整表时对端旧副本覆盖本机/其他作者路由
+- **位置**：`audiomixing/route_service.py::RouteService.pull_peer_routes_sync`
+- **现象/实测**：本机路由 `r-self` 增益 0.3；对端 `/api/routes` 返回内含 `r-self` 旧副本（origin=self，gain=1.0）的整表，拉取后本机 `r-self` 被改回 1.0。
+- **原因**：拉取把对端整张合并表交给 `set_routes(..., author_id=peer_id)`，`set_routes` 的 `incoming_ids` 会把本机同 ID 路由移出 `kept`，由对端传来的旧副本覆盖。
+- **修复**：拉取只筛选并合并归属该对端（`origin` 为空按该对端处理；历史别名经 `canonical_route_token` 归一比较）的份额；本机与其他设备作者的路由不在拉取覆盖范围，跨端调整其他作者路由仍由正常控制推送路径同步。
+- **回归**：`RoutePullSyncTests::test_pull_does_not_overwrite_other_owner_with_stale_copy`。
+
+### 回归与验证汇总
+- 新增路由回归：`tests/test_route_regressions.py` 新增 `RoutePersistenceAtomicityTests`（2 项）、`RoutePullSyncTests`（4 项）、`RoutePushEpochCooldownTests`（1 项）；该文件 13 项全部 OK。
+- 审计阶段已用临时脚本实际复现 5 项（严格保存失败副作用、A/B 饿死 C、空表残留、epoch 降级回滚、拉取旧副本覆盖 0.3→1.0），临时脚本已删除；用户真实配置未触碰，工作区 clean。
+- PC/Android 全量门禁与打包哈希见下方“打包落地”。
+
+### 打包落地（2026-12-31，PC 3.0.0 + 手机 3.0.0）
+- **版本**：PC `2.60.4`→**`3.0.0`**；手机 `2.122`→**`3.0.0`**（versionCode `151`→**`152`**，BUILD_TAG `b20261230b`→**`b20261231a`**）；`audiomixing/__init__.py` `__version__="3.0.0"`、`__phone_version__="3.0.0"`；`android/app/build.gradle` 同步；`tools/check_apk.py` 路径/版本同步到 3.0.0（手机无代码改动，仅同步版本进入 V3）。
+- **PC 门禁**：`python -m compileall -q audiomixing tests tools` OK；静态门禁 `check_ui_syntax/check_page_js/check_ui_residue/check_android_proto/check_volume_chain/check_quality_curves/check_self_loop` + `node --check audiomixing/ui/audiomixing-sdk.js` 全 PASS；PC 全量单测 **817 项 OK**（118.3s）；路由回归 `tests/test_route_regressions.py` 13 项 OK。
+- **Android 门禁与 APK**：本地 Gradle 8.7 `testDebugUnitTest assembleDebug --offline` BUILD SUCCESSFUL，7 类纯 JVM **133 项 PASS**（AutomationSharePolicy 9 / CapturePolicy 9 / HostGate 12 / NetPick 28 / Proto 21 / UsageNotice 34 / WifiAutomationTracker 20，含 `CapturePolicyTest` 9 项）；`check_apk --release` **PASS**（3.0.0 / versionCode 152 / 18 项权限 / 六处同 SHA256 **`2987AF7F725AAC34727B154D0DB2DC48D0555FDFA2F58F45FDB700B4FE0EED31`**，4,920,140 字节）；APK 六处一致（构建输出 / `tools\installer_payload` / `audiomixing\ui` / 桌面 / `release` / `release\GOGO`）。
+- **PC 构建与验收**：Nuitka `--onedir --installer --test` 成功（AVX-512 **0 条**；自检 `channel='exe' version='3.0.0' build_time='2026-12-31 02:20' 中文配置落盘=True => OK`）；`verify_exe --exe dist_nuitka\audiomixing_launcher.dist\AudioMixing.exe` **13/13 PASS**（用户配置指纹 `sha256:02957431a4965b69` 前后一致）；`selftest_twonode` **44/44 PASS**。
+- **交付**：PC 安装包 `AudioMixing-v3.0.0-安装版.exe` **42,580,089 字节** SHA256 **`C427D96D1FE48902CA63E3150AB9F4DC127CAF11B40CC50286085071F72450E7`**，`release\` / `release\GOGO\` / 桌面 / `dist_nuitka\` / 版本归档五处一致；归档 `版本备份\电脑端\v3.0.0-20261231-022710-路由同步一致性修复与V3阶段\成品\`（含安装包与手机 3.0.0 APK）；旧桌面 2.60.4 安装包、2.122 APK、`AudioMixing-源码-2.60-2.116.zip` 移入 `回收站\20261231-022710\`；未关闭运行中的旧 exe、未改真实 `%APPDATA%\AudioMixing\config.json`；源码包 `AudioMixing-源码-3.0.0-3.0.0.zip` 由 `tools/make_source_zip.py` 生成。

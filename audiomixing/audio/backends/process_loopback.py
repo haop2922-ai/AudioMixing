@@ -18,7 +18,7 @@ import time
 from array import array
 from typing import Any
 
-from ..format import CHANNELS, SAMPLE_RATE, Resampler
+from ..format import CHANNELS, SAMPLE_RATE, Resampler, peak_and_rms
 from . import wasapi_com as wc
 from .wasapi import (
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
@@ -64,6 +64,21 @@ class ProcessLoopbackSource:
         self._resampler: Resampler | None = None
         self.frames_captured = 0
         self.glitches = 0
+        self._diag_blocks = 0
+        self._diag: dict[str, Any] = {
+            "backend": "process_loopback",
+            "mode": "exclude-self" if self.exclude_self else ("pid:%d" % self.pid),
+            "device_channels": 0,
+            "device_sample_rate": 0,
+            "device_bits": 0,
+            "device_sample_format": "",
+            "channel_mask": 0,
+            "pre_map_peak": 0.0,
+            "pre_map_rms": 0.0,
+            "post_map_peak": 0.0,
+            "post_map_rms": 0.0,
+            "resampler": False,
+        }
 
     def start(self) -> None:
         # ★ 2.54.26：stop() 后同一对象再次 start 时清掉停止标记。
@@ -115,6 +130,14 @@ class ProcessLoopbackSource:
                 self._client.get_service(wc.IID_IAudioCaptureClient)
             )
             self._client.start()
+            self._diag.update({
+                "device_channels": int(self._info.get("channels", CHANNELS) or CHANNELS),
+                "device_sample_rate": int(self._info.get("sample_rate", SAMPLE_RATE) or SAMPLE_RATE),
+                "device_bits": int(self._info.get("bits", 16) or 16),
+                "device_sample_format": str(self._info.get("sample_format") or "pcm_s16le"),
+                "channel_mask": int(self._info.get("channel_mask", 0) or 0),
+                "resampler": self._resampler is not None,
+            })
         except OSError as exc:
             self.stop()
             raise OSError("按 App 采音启动失败：%s" % exc)
@@ -156,6 +179,13 @@ class ProcessLoopbackSource:
                         block = _decode_device_bytes(raw, frames, self._info)
                     if self._resampler is not None:
                         block = self._resampler.process(block)
+                    if (self._diag_blocks % 8) == 0:
+                        pk, rm = peak_and_rms(block)
+                        self._diag["pre_map_peak"] = round(pk, 4)
+                        self._diag["pre_map_rms"] = round(rm, 4)
+                        self._diag["post_map_peak"] = round(pk, 4)
+                        self._diag["post_map_rms"] = round(rm, 4)
+                    self._diag_blocks += 1
                     out.extend(block)
                     self.frames_captured += len(block) // CHANNELS
             finally:
@@ -164,6 +194,12 @@ class ProcessLoopbackSource:
                 except OSError:
                     pass
         return out
+
+    def diagnostic_info(self) -> dict[str, Any]:
+        info = dict(self._diag)
+        info["frames_captured"] = self.frames_captured
+        info["glitches"] = self.glitches
+        return info
 
     def stop(self) -> None:
         self._stop.set()

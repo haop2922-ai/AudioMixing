@@ -10,11 +10,13 @@
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import pathlib
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 import unittest.mock
@@ -64,6 +66,20 @@ def make_node(name: str = "本机", node_id: str = "node-self") -> AudioMixingNo
 
 def route(rid: str, src: str = "node-a", dst: str = "node-b") -> dict:
     return {"id": rid, "from": [src], "to": [dst], "gain": 1.0}
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload) -> None:
+        self._data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class RouteOwnershipTests(unittest.TestCase):
@@ -201,6 +217,205 @@ class StaleSourceDeviceTests(unittest.TestCase):
         spec = self.node.default_source_spec()
         self.assertEqual(spec.get("device"), "耳机 (还在的)",
                          "用户选定的采集设备还在，却被换掉了")
+
+
+class RoutePersistenceAtomicityTests(unittest.TestCase):
+    """★ V3.0.0：严格保存路由失败时，运行态和磁盘状态都不能“半生效”。"""
+
+    def setUp(self) -> None:
+        self.node = make_node("本机", "node-self")
+        self.addCleanup(self.node.stop)
+
+    def test_strict_save_failure_rolls_back_routes_epoch_and_dropped_ids(self) -> None:
+        self.node.set_routes([route("r-old", "node-self", "node-a")], persist=False)
+        old_routes = [dict(r) for r in self.node.routes]
+        old_epoch = self.node.route_epoch()
+        old_cfg_routes = [dict(r) for r in self.node.config.routes]
+        old_cfg_epoch = self.node.config.route_epoch
+        old_dropped = dict(self.node._dropped_ids)
+
+        with unittest.mock.patch.object(self.node.config, "save", side_effect=OSError("disk full")), \
+                unittest.mock.patch.object(self.node, "apply_routes") as apply_mock, \
+                unittest.mock.patch.object(self.node, "push_peer_stats_now") as push_mock:
+            with self.assertRaises(OSError):
+                self.node.set_routes([route("r-new", "node-self", "node-a")], strict=True)
+
+        self.assertEqual([r["id"] for r in self.node.routes], [r["id"] for r in old_routes])
+        self.assertEqual(self.node.route_epoch(), old_epoch)
+        self.assertEqual([r["id"] for r in self.node.config.routes],
+                         [r["id"] for r in old_cfg_routes])
+        self.assertEqual(self.node.config.route_epoch, old_cfg_epoch)
+        self.assertEqual(self.node._dropped_ids, old_dropped)
+        apply_mock.assert_not_called()
+        push_mock.assert_not_called()
+
+        # 带 drop 的严格保存失败同样不能把路由删掉，也不能把 id 留在删除名单里
+        with unittest.mock.patch.object(self.node.config, "save", side_effect=OSError("disk full")), \
+                unittest.mock.patch.object(self.node, "apply_routes") as apply_mock, \
+                unittest.mock.patch.object(self.node, "push_peer_stats_now") as push_mock:
+            with self.assertRaises(OSError):
+                self.node.set_routes([], drop=["r-old"], strict=True)
+
+        self.assertEqual([r["id"] for r in self.node.routes], ["r-old"])
+        self.assertNotIn("r-old", self.node._dropped_ids)
+        self.assertEqual(self.node.route_epoch(), old_epoch)
+        apply_mock.assert_not_called()
+        push_mock.assert_not_called()
+
+    def test_webui_route_api_failure_restores_smart_link_and_gain_stamp(self) -> None:
+        from audiomixing.webui import AudioMixingApi, ApiError
+
+        self.node.config.smart_link = ["peer-1"]
+        self.node.set_routes([route("r-listen", "peer-1", "node-self")],
+                             persist=False, author_id="peer-1", author_name="手机")
+        self.node.set_routes([route("r-out", "node-self", "peer-1",)],
+                             persist=False)
+        api = AudioMixingApi(self.node)
+
+        with unittest.mock.patch.object(self.node.config, "save", side_effect=OSError("disk full")), \
+                unittest.mock.patch.object(self.node, "apply_routes") as apply_mock, \
+                unittest.mock.patch.object(self.node, "push_peer_stats_now") as push_mock:
+            with self.assertRaises(ApiError):
+                api.delete_route({"id": "r-listen"})
+
+        self.assertIn("r-listen", [r["id"] for r in self.node.routes])
+        self.assertIn("peer-1", self.node.config.smart_link)
+        apply_mock.assert_not_called()
+        push_mock.assert_not_called()
+
+        with unittest.mock.patch.object(self.node.config, "save", side_effect=OSError("disk full")), \
+                unittest.mock.patch.object(self.node, "apply_routes") as apply_mock, \
+                unittest.mock.patch.object(self.node, "push_peer_stats_now") as push_mock:
+            with self.assertRaises(ApiError):
+                api.update_route({"id": "r-out", "gain": 0.5})
+
+        out = [r for r in self.node.routes if r["id"] == "r-out"][0]
+        self.assertAlmostEqual(float(out["gain"]), 1.0, places=3)
+        self.assertNotIn("r-out", self.node._gain_local_at)
+        apply_mock.assert_not_called()
+        push_mock.assert_not_called()
+
+
+class RoutePullSyncTests(unittest.TestCase):
+    """★ V3.0.0：主动拉取的路由轮询、空表清理和所有权边界。"""
+
+    def setUp(self) -> None:
+        self.node = make_node("本机", "node-self")
+        self.addCleanup(self.node.stop)
+        self.node.apply_routes = lambda: None
+        self.node.push_peer_stats_now = lambda: None
+        self.node.config.save = lambda *a, **k: None
+
+    def _patch_urlopen(self, routes_by_host: dict):
+        def _open(url, timeout=None):
+            host = url.split("://", 1)[1].split(":", 1)[0]
+            info = routes_by_host[host]
+            if url.endswith("/api/status"):
+                return _FakeHttpResponse({"node": {"id": info["id"], "name": info["id"]}})
+            if url.endswith("/api/routes"):
+                return _FakeHttpResponse({"routes": info["routes"]})
+            raise AssertionError(url)
+        return unittest.mock.patch("audiomixing.route_service.urllib.request.urlopen", _open)
+
+    def test_pull_rotates_across_more_than_two_peers(self) -> None:
+        peers = [
+            {"node_id": "peer-a", "name": "A", "host": "10.0.0.1", "web_port": 18001},
+            {"node_id": "peer-b", "name": "B", "host": "10.0.0.2", "web_port": 18002},
+            {"node_id": "peer-c", "name": "C", "host": "10.0.0.3", "web_port": 18003},
+        ]
+        self.node.peers_json = lambda: peers
+        routes_by_host = {
+            p["host"]: {"id": p["node_id"],
+                        "routes": [route("r-" + p["node_id"], p["node_id"], "node-self")]}
+            for p in peers
+        }
+        pulled: list[str] = []
+        original_set_routes = self.node.set_routes
+
+        def recording_set_routes(routes, **kwargs):
+            pulled.append(str(kwargs.get("author_id") or ""))
+            return original_set_routes(routes, **kwargs)
+
+        self.node.set_routes = recording_set_routes
+        rounds: list[list[str]] = []
+        with self._patch_urlopen(routes_by_host):
+            for _ in range(3):
+                pulled.clear()
+                self.node._pull_peer_routes_sync()
+                rounds.append(list(pulled))
+
+        self.assertEqual([len(r) for r in rounds], [2, 2, 2])
+        self.assertEqual(rounds[0], ["peer-a", "peer-b"])
+        self.assertIn("peer-c", rounds[1], "第三台对端不能永远排不到")
+        self.assertEqual(set(sum(rounds, [])), {"peer-a", "peer-b", "peer-c"})
+
+    def test_pull_empty_routes_clears_only_peer_owned_share(self) -> None:
+        self.node.set_routes([route("r-self", "node-self", "peer-a")], persist=False)
+        self.node.set_routes([route("r-peer", "peer-a", "node-self")],
+                             persist=False, author_id="peer-a", author_name="A")
+        self.node.peers_json = lambda: [
+            {"node_id": "peer-a", "name": "A", "host": "10.0.0.1", "web_port": 18001}]
+        with self._patch_urlopen({"10.0.0.1": {"id": "peer-a", "routes": []}}):
+            self.node._pull_peer_routes_sync()
+        self.assertEqual([r["id"] for r in self.node.routes], ["r-self"])
+        self.assertEqual(self.node.routes[0].get("origin"), "node-self")
+
+    def test_pull_invalid_shape_keeps_existing_peer_route(self) -> None:
+        self.node.set_routes([route("r-peer", "peer-a", "node-self")],
+                             persist=False, author_id="peer-a", author_name="A")
+        self.node.peers_json = lambda: [
+            {"node_id": "peer-a", "name": "A", "host": "10.0.0.1", "web_port": 18001}]
+        with self._patch_urlopen({"10.0.0.1": {"id": "peer-a", "routes": "bad-shape"}}):
+            self.node._pull_peer_routes_sync()
+        self.assertEqual([r["id"] for r in self.node.routes], ["r-peer"])
+
+    def test_pull_does_not_overwrite_other_owner_with_stale_copy(self) -> None:
+        self.node.set_routes([
+            {"id": "r-self", "from": ["node-self"], "to": ["peer-a"], "gain": 0.3,
+             "origin": "node-self"},
+        ], persist=False)
+        stale = {"id": "r-self", "from": ["node-self"], "to": ["peer-a"],
+                 "gain": 1.0, "origin": "node-self"}
+        peer_owned = {"id": "r-peer", "from": ["peer-a"], "to": ["node-self"],
+                      "gain": 1.0, "origin": "peer-a"}
+        self.node.peers_json = lambda: [
+            {"node_id": "peer-a", "name": "A", "host": "10.0.0.1", "web_port": 18001}]
+        with self._patch_urlopen({"10.0.0.1": {"id": "peer-a", "routes": [stale, peer_owned]}}):
+            self.node._pull_peer_routes_sync()
+        by_id = {r["id"]: r for r in self.node.routes}
+        self.assertAlmostEqual(float(by_id["r-self"]["gain"]), 0.3, places=3,
+                               msg="对端的旧整表副本不能覆盖本机路由")
+        self.assertIn("r-peer", by_id)
+
+
+class RoutePushEpochCooldownTests(unittest.TestCase):
+    """★ V3.0.0：作者的 epoch 水位建立后，无 epoch 旧包不能再把路由倒回去。"""
+
+    def test_legacy_push_rejected_after_epoch_push_from_same_author(self) -> None:
+        node = make_node("A机", "node-a")
+        self.addCleanup(node.stop)
+        node.config.save = lambda *a, **k: None
+        node.apply_routes = lambda: None
+        node.push_peer_stats_now = lambda: None
+        node.registry.update({"wl": 1, "id": "node-b", "name": "B机",
+                              "audio_port": 47990, "web_port": 1}, "192.168.1.50")
+        now = time.time()
+        node.receiver.control_messages.append({
+            "_type": "ROUTE", "from": "node-b", "_from": "192.168.1.50:54321",
+            "epoch": 5, "ts": now + 100,
+            "routes": [route("r-epoch", "node-b", "node-a")],
+        })
+        node._apply_pushed_routes()
+        self.assertEqual([r["id"] for r in node.routes], ["r-epoch"])
+
+        node.receiver.control_messages.append({
+            "_type": "ROUTE", "from": "node-b", "_from": "192.168.1.50:54321",
+            "epoch": 0, "ts": now + 200,
+            "routes": [route("r-legacy", "node-b", "node-a")],
+        })
+        node._apply_pushed_routes()
+        self.assertEqual([r["id"] for r in node.routes], ["r-epoch"],
+                         "已建立 epoch 水位的作者不能用无 epoch 旧包回滚路由")
 
 
 if __name__ == "__main__":

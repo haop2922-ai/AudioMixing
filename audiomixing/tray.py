@@ -27,7 +27,12 @@ WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
 WM_CONTEXTMENU = 0x007B
 WM_NULL = 0x0000
+WM_TIMER = 0x0113
 WM_APP = 0x8000
+# ★ 2026-12-28：托盘图标添加失败/任务栏重建后的重试定时器
+TRAY_RETRY_TIMER_ID = 0x4D58
+TRAY_RETRY_INTERVAL_MS = 2000
+TRAY_RETRY_LOG_EVERY = 15
 WM_TRAY = WM_APP + 1
 # ★ 2.59.13：第二次双击 exe 时，由新进程给正在运行的托盘窗口发这条消息，把原生窗口提到前台
 WM_SHOW_PANEL = WM_APP + 2
@@ -573,7 +578,7 @@ class Tray:
 
     def __init__(self, address: str, on_quit, on_toggle_overlay=None,
                  overlay_enabled=None, on_toggle_overlay_move=None,
-                 overlay_move_enabled=None, on_ready=None) -> None:
+                 overlay_move_enabled=None, on_ready=None, log=None) -> None:
         self.address = address.rstrip("/")
         self.on_quit = on_quit
         self.on_toggle_overlay = on_toggle_overlay
@@ -581,6 +586,12 @@ class Tray:
         self.on_toggle_overlay_move = on_toggle_overlay_move
         self.overlay_move_enabled = overlay_move_enabled
         self.on_ready = on_ready
+        # ★ 2026-12-28：日志回调（cli 注入 _service_log 写 launcher.log）；自检/单测可不传。
+        self._log = log if callable(log) else None
+        self._taskbar_created = 0
+        self._icon_added = False
+        self._retry_timer_on = False
+        self._retry_count = 0
         self.user32 = ctypes.windll.user32
         self.shell32 = ctypes.windll.shell32
         self.kernel32 = ctypes.windll.kernel32
@@ -634,6 +645,13 @@ class Tray:
         u.IsWindowVisible.argtypes = [wintypes.HWND]
         u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, c_int]
         u.EnumWindows.argtypes = [c_void_p, wintypes.LPARAM]
+        # ★ 2026-12-28：托盘重试定时器 + 任务栏重建广播消息
+        u.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, c_void_p]
+        u.SetTimer.restype = ctypes.c_size_t
+        u.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+        u.KillTimer.restype = wintypes.BOOL
+        u.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        u.RegisterWindowMessageW.restype = wintypes.UINT
 
         s = self.shell32
         s.Shell_NotifyIconW.argtypes = [wintypes.DWORD, c_void_p]
@@ -648,10 +666,27 @@ class Tray:
         WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
                                      wintypes.WPARAM, wintypes.LPARAM)
 
+        # ★ 2026-12-28：explorer 启动晚于本进程、或 explorer 崩溃重启后会广播
+        #   "TaskbarCreated"；不处理它，托盘图标被清掉就永远不回来（Win7 现场）。
+        try:
+            self._taskbar_created = int(
+                self.user32.RegisterWindowMessageW("TaskbarCreated") or 0)
+        except Exception:
+            self._taskbar_created = 0
+
         def handler(hwnd, msg, wparam, lparam):
             if msg == WM_SHOW_PANEL:
                 # ★ 2.59.13：第二次双击 exe → 运行中的实例把自己的原生窗口提到最前面。
                 _open_panel(self.address, "")
+                return 0
+            if self._taskbar_created and msg == self._taskbar_created:
+                # 任务栏重建：系统已清掉所有托盘图标，立即重新添加，失败自动重试。
+                self._icon_added = False
+                self._retry_count = 0
+                self._add_icon_or_retry("任务栏重建")
+                return 0
+            if msg == WM_TIMER and int(wparam) == TRAY_RETRY_TIMER_ID:
+                self._add_icon_or_retry("重试")
                 return 0
             if msg == WM_TRAY:
                 event = int(lparam) & 0xFFFF
@@ -729,6 +764,52 @@ class Tray:
             pass
         return self.user32.LoadIconW(None, 32512)     # IDI_APPLICATION
 
+    def _note(self, message: str) -> None:
+        """写进程日志（cli 注入 _service_log；没注入时静默）。"""
+        if self._log is None:
+            return
+        try:
+            self._log(message)
+        except Exception:
+            pass
+
+    def _schedule_retry(self) -> None:
+        if self._retry_timer_on or not self.hwnd:
+            return
+        try:
+            timer_id = int(self.user32.SetTimer(
+                self.hwnd, TRAY_RETRY_TIMER_ID, TRAY_RETRY_INTERVAL_MS, None))
+        except Exception:
+            timer_id = 0
+        self._retry_timer_on = bool(timer_id)
+
+    def _stop_retry(self) -> None:
+        if not self._retry_timer_on or not self.hwnd:
+            return
+        try:
+            self.user32.KillTimer(self.hwnd, TRAY_RETRY_TIMER_ID)
+        except Exception:
+            pass
+        self._retry_timer_on = False
+
+    def _add_icon_or_retry(self, reason: str = "") -> bool:
+        """加图标；失败就挂上 2 秒定时器重试，绝不直接放弃托盘。"""
+        if self._add_icon():
+            had_retry = self._retry_count > 0 or self._retry_timer_on
+            self._icon_added = True
+            self._stop_retry()
+            if had_retry:
+                self._note("托盘图标添加成功（重试 %d 次后恢复）" % max(1, self._retry_count))
+            self._retry_count = 0
+            return True
+        self._icon_added = False
+        self._retry_count += 1
+        if self._retry_count == 1 or self._retry_count % TRAY_RETRY_LOG_EVERY == 0:
+            self._note("托盘图标添加失败（%s，第 %d 次），%d 毫秒后重试"
+                       % (reason or "启动", self._retry_count, TRAY_RETRY_INTERVAL_MS))
+        self._schedule_retry()
+        return False
+
     def _add_icon(self) -> bool:
         data = NOTIFYICONDATA()
         data.cbSize = ctypes.sizeof(NOTIFYICONDATA)
@@ -738,9 +819,20 @@ class Tray:
         data.uCallbackMessage = WM_TRAY
         data.hIcon = self._icon()
         data.szTip = "Audio Mixing 正在运行，双击打开监控"
-        return bool(self.shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(data)))
+        try:
+            if self.shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(data)):
+                return True
+        except Exception:
+            return False
+        # 图标已存在时 NIM_ADD 会返回 FALSE（例如重复收到 TaskbarCreated），改用它刷新。
+        try:
+            return bool(self.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(data)))
+        except Exception:
+            return False
 
     def _remove_icon(self) -> None:
+        self._stop_retry()
+        self._icon_added = False
         try:
             data = NOTIFYICONDATA()
             data.cbSize = ctypes.sizeof(NOTIFYICONDATA)
@@ -794,8 +886,10 @@ class Tray:
             return False
         if not self._create_window():
             return False
-        if not self._add_icon():
-            return False
+        # ★ 2026-12-28：首次加图标失败不再直接返回 False（那会退化成“无界面常驻”，
+        #   托盘从此消失）。改为进入消息循环、定时重试，并处理 TaskbarCreated。
+        self._retry_count = 0
+        self._add_icon_or_retry("启动")
         if callable(self.on_ready):
             try:
                 self.on_ready()

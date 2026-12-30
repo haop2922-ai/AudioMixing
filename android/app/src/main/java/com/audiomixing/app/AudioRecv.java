@@ -2,6 +2,7 @@ package com.audiomixing.app;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
@@ -170,6 +171,13 @@ public final class AudioRecv {
         public float jitterMs;
         /** 混音输出峰值 0~1（不受本机音量滑杆影响）。 */
         public float peak;
+        /** ★ 2026-12-30：播放链路诊断：混音限幅系数、AudioTrack 增益与真实路由。 */
+        public float mixAgc = 1f;
+        public float trackGain = 1f;
+        public boolean trackPlaying;
+        public boolean preferSpeaker;
+        public String preferredDevice = "";
+        public String routedDevice = "";
         public List<StreamStats> streams = Collections.emptyList();
 
         // ── ★ 坏包按原因分类（2026-10-12 真机反馈）──
@@ -702,6 +710,18 @@ public final class AudioRecv {
         return lastError;
     }
 
+    private static String deviceLabel(AudioDeviceInfo d) {
+        if (d == null) {
+            return "（无）";
+        }
+        try {
+            CharSequence name = d.getProductName();
+            return "type=" + d.getType() + " name=" + (name == null ? "" : name.toString());
+        } catch (Throwable t) {
+            return "type=" + d.getType();
+        }
+    }
+
     /** 收包/丢包/缓冲深度的快照。界面按 10Hz 调也没问题（只在堆上拼一个小对象）。 */
     public Stats stats() {
         Stats st = new Stats();
@@ -768,6 +788,18 @@ public final class AudioRecv {
         st.baseTargetMs = baseTargetMs;
         st.autoGrowMs = autoGrowMs;
         st.peak = peak;
+        st.mixAgc = mixAgc;
+        st.trackGain = gain;
+        st.trackPlaying = trackPlaying;
+        st.preferSpeaker = preferSpeaker;
+        try {
+            AudioTrack t = track;
+            if (t != null) {
+                st.preferredDevice = deviceLabel(t.getPreferredDevice());
+                st.routedDevice = deviceLabel(t.getRoutedDevice());
+            }
+        } catch (Throwable ignored) {
+        }
         long now = SystemClock.elapsedRealtime();
         List<StreamStats> list = new ArrayList<>(streams.size());
         int maxBuf = 0;

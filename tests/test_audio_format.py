@@ -89,6 +89,38 @@ class TestAudioFormat(unittest.TestCase):
             for c in range(2, 6):
                 self.assertEqual(out[i * 6 + c], 0.0)
 
+    def test_multichannel_to_stereo_downmixes_center_and_surround(self):
+        """★ 2026-12-30：6 声道只有中置有声音时，转立体声不能再变成全 0。"""
+        frames = 10
+        block = array("f", [0.0] * (frames * 6))
+        for i in range(frames):
+            block[i * 6 + 2] = 0.5   # FC（中置）
+        out = channel_map(block, 6, 2, src_mask=0x3F)
+        self.assertEqual(len(out), frames * 2)
+        for i in range(frames):
+            self.assertAlmostEqual(out[i * 2], 0.5 * 0.70710678, places=4)
+            self.assertAlmostEqual(out[i * 2 + 1], 0.5 * 0.70710678, places=4)
+        # 不传 src_mask 时按标准 5.1 顺序推理，同样不能丢中置
+        out2 = channel_map(block, 6, 2)
+        self.assertAlmostEqual(out2[0], 0.5 * 0.70710678, places=4)
+        self.assertAlmostEqual(out2[1], 0.5 * 0.70710678, places=4)
+
+    def test_multichannel_to_mono_and_seven_point_one_downmix(self):
+        frames = 8
+        block = array("f", [0.0] * (frames * 8))
+        for i in range(frames):
+            block[i * 8 + 4] = 0.4   # BL（左环绕）
+        stereo = channel_map(block, 8, 2, src_mask=0x63F)
+        self.assertAlmostEqual(stereo[0], 0.4 * 0.70710678, places=4)
+        self.assertAlmostEqual(stereo[1], 0.0, places=4)
+        mono = channel_map(block, 8, 1, src_mask=0x63F)
+        self.assertAlmostEqual(mono[0], 0.4 * 0.70710678 * 0.5, places=4)
+        # 满幅中置+环绕相加后必须限幅，不能溢出 > 1.0
+        loud = array("f", [1.0]) * (frames * 6)
+        out = channel_map(loud, 6, 2, src_mask=0x3F)
+        self.assertLessEqual(max(out), 1.0)
+        self.assertGreaterEqual(min(out), -1.0)
+
     def test_saturating_mix(self):
         a = make_tone(1000.0, 480, 0.6, CHANNELS)
         dst = array("f", bytes(4 * len(a)))

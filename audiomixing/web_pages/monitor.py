@@ -57,12 +57,21 @@ def monitor_html() -> str:
     这里用 8 方向折线（横/竖/45°斜）画实时流向，线上标实时速率与累计数据量。 */
  .monrel{margin:12px 20px 16px;padding:12px 14px;background:var(--card);
          border:1px solid var(--line);border-radius:12px}
- .monrel-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+ .monrel-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
  .monrel-head b{font-size:13px}
  .monrel-head .monrel-note{color:var(--dim);font-size:11.5px;flex:1;min-width:180px}
- #monRelFit{padding:3px 10px;border-radius:6px;border:1px solid var(--line);
-            background:rgba(var(--surf-rgb),.07);color:var(--fg);cursor:pointer;font-size:11.5px}
- #monRelFit:hover{border-color:var(--acc)}
+ .monbtn{padding:3px 10px;border-radius:6px;border:1px solid var(--line);
+         background:rgba(var(--surf-rgb),.07);color:var(--fg);cursor:pointer;font-size:11.5px}
+ .monbtn:hover{border-color:var(--acc)}
+ #monMergeHint{position:fixed;z-index:60;display:none;pointer-events:none;padding:5px 9px;
+   border-radius:8px;background:var(--card);border:1px solid var(--warn);color:var(--warn);
+   font-size:12px;white-space:nowrap}
+ #monToast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,10px);z-index:80;
+   padding:8px 14px;border-radius:10px;background:var(--card);border:1px solid var(--line);
+   color:var(--fg);font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s}
+ #monToast.show{opacity:1;transform:translate(-50%,0)}
+ #monToast.ok{border-color:rgba(var(--ok-rgb),.55)}
+ #monToast.err{border-color:rgba(var(--err-rgb),.55)}
  #monRelWrap{position:relative;height:388px;overflow:hidden;border:1px solid var(--line);
    border-radius:12px;cursor:grab;
    background:
@@ -84,7 +93,7 @@ def monitor_html() -> str:
  .mon-zone-head span{color:var(--dim);font-size:10px;font-weight:400}
  .monrel-node{position:absolute;width:190px;height:104px;padding:7px 10px;border-radius:12px;
    background:var(--card);border:1px solid var(--line);pointer-events:auto;cursor:grab;
-   user-select:none;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.10);
+   user-select:none;overflow:visible;box-shadow:0 2px 8px rgba(0,0,0,.10);
    transition:border-color .15s,box-shadow .15s}
  .monrel-node:hover{border-color:var(--line2,var(--acc2));box-shadow:0 3px 14px rgba(0,0,0,.18)}
  .monrel-node.self{border-color:rgba(var(--acc-rgb),.55);
@@ -93,6 +102,20 @@ def monitor_html() -> str:
  .monrel-node.zonemem{border-color:rgba(176,108,255,.58)}
  .monrel-node.off{opacity:.55}
  .monrel-node.dragging{cursor:grabbing;z-index:4;box-shadow:0 6px 20px rgba(0,0,0,.28)}
+ .monrel-node.merge-ready{border-color:var(--warn);
+   box-shadow:0 0 0 3px rgba(var(--warn-rgb),.25),0 0 18px rgba(var(--warn-rgb),.35)}
+ /* 连线圆点：只有本机那两个能当拖拽起点（送在右、收在左）；其它可路由设备的圆点只是落点提示。 */
+ .monrel-node .rk{position:absolute;top:50%;width:12px;height:12px;margin-top:-6px;border-radius:50%;
+   background:var(--bg);border:2px solid var(--line2);pointer-events:auto;z-index:3}
+ .monrel-node .rk.send{right:-7px;cursor:crosshair}
+ .monrel-node .rk.recv{left:-7px;cursor:crosshair}
+ .monrel-node .rk.drop{left:-7px;background:rgba(var(--surf-rgb),.05);border-color:var(--line)}
+ .monrel-node .rk:hover{border-color:var(--acc);background:var(--acc)}
+ .monrel-node.bt .rk,.monrel-node.zone .rk{display:none}
+ .monrel-node.linking{cursor:crosshair}
+ .mon-split{flex:0 0 auto;font-size:10px;line-height:1.4;padding:1px 6px;border-radius:7px;
+   border:1px solid var(--line2);background:rgba(var(--surf-rgb),.06);color:var(--dim);cursor:pointer}
+ .mon-split:hover{color:var(--warn);border-color:var(--warn)}
  .mn-top{display:flex;align-items:center;gap:8px;min-width:0}
  .mon-ico{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;flex:0 0 auto}
  .mon-ico svg{width:18px;height:18px;display:block}
@@ -117,7 +140,9 @@ def monitor_html() -> str:
  .mn-meter{height:3px;margin-top:4px;border-radius:2px;background:rgba(var(--surf-rgb),.12);overflow:hidden}
  .mn-meter i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--ok));transition:width .25s}
  #monRelSvg .monln{fill:none;stroke-width:2.4;stroke-linecap:square;stroke-linejoin:miter;
-   pointer-events:stroke;cursor:default}
+   pointer-events:stroke;cursor:pointer}
+ #monRelSvg .mon-ghost{fill:none;stroke:var(--accent);stroke-width:2.4;stroke-dasharray:5 5;
+   pointer-events:none;opacity:.85}
  #monRelSvg .monln.wifi{stroke:var(--acc)}
  #monRelSvg .monln.bt{stroke:var(--ok)}
  #monRelSvg .monln.bc{stroke:var(--warn)}
@@ -126,6 +151,7 @@ def monitor_html() -> str:
  #monRelSvg .monln.dashed{stroke-dasharray:7 5;opacity:.5}
  #monRelSvg .monln.nodata{opacity:.42}
  #monRelSvg .monln:hover{opacity:1;filter:brightness(1.25)}
+ .monlabel{cursor:pointer}
  .monlabel rect{fill:var(--card);stroke:var(--line);stroke-width:1}
  .monlabel text{font-size:10px;fill:var(--fg);font-weight:600;font-family:"Microsoft YaHei UI",system-ui,sans-serif}
  .monlabel text.sub{font-size:9.5px;fill:var(--dim);font-weight:400}
@@ -189,10 +215,12 @@ def monitor_html() -> str:
 <section class="monrel" id="monRelCard">
   <div class="monrel-head">
     <b>设备关系图</b>
-    <span class="monrel-note" id="monRelNote">图标 = 设备，8 方向折线 = 声音流向，线上 = 实时速率 + 累计数据量；Ctrl+滚轮缩放，空白处拖动平移，拖卡片可摆位</span>
-    <button id="monRelFit" title="恢复自动排布并把视图重置为完整显示">重排</button>
+    <span class="monrel-note" id="monRelNote">拖本机圆点连到设备 = 建路由 · 点线删路由 · 拖两张设备卡重叠 = 合并 · Ctrl+滚轮缩放 / 空白处平移</span>
+    <button id="monRelPurge" class="monbtn" title="删除对端身份确实不存在（旧 id / 脏数据）的路由；两端在线的活路由不受影响">清理失效路由</button>
+    <button id="monRelFit" class="monbtn" title="恢复自动排布并把视图重置为完整显示">重排</button>
   </div>
   <div id="monRelWrap">
+    <div id="monMergeHint">松开即合并为同一台设备</div>
     <div id="monRelStage">
       <div class="mon-zone" id="monRelZone" style="display:none"></div>
       <svg id="monRelSvg" xmlns="http://www.w3.org/2000/svg"></svg>
@@ -204,10 +232,11 @@ def monitor_html() -> str:
     <span><i class="sw bt"></i>蓝牙</span>
     <span><i class="sw bc"></i>广播 / 收听</span>
     <span><i class="sw zone"></i>域（全双工）</span>
-    <span><i class="sw dash"></i>暂无数据 / 等待中</span>
-    <span class="dim">折线只走横、竖、45°斜（8 个方向）· 线越粗表示实时速率越高</span>
+    <span><i class="sw dash"></i>暂无数据</span>
+    <span class="dim">线越粗 · 实时速率越高</span>
   </div>
 </section>
+<div id="monToast"></div>
 <table>
   <thead><tr><th>从谁</th><th>给谁</th><th>通道</th><th>状态</th>
   <th>数据量</th><th>速率</th><th>延迟</th><th></th></tr></thead>
@@ -278,6 +307,7 @@ monApplyViewMode(monViewMode);
 var MON_W = 190, MON_H = 104, MON_GX = 170, MON_GY = 26, MON_PAD = 28;
 var monModel = null, monUserPos = {}, monView = {x:0, y:0, k:1};
 var monDrag = null, monPan = null, monHasView = false, monLastSig = '';
+var monDragRoute = null, monMergeTarget = null, monEls = {}, monToastTimer = null;
 var MON_COLOR = {wifi:'var(--acc)', bt:'var(--ok)', bc:'var(--warn)', zone:'#b06cff', clock:'var(--dim)'};
 
 function monNorm(v){
@@ -289,6 +319,22 @@ function monFmtRate(v){
   return (Math.abs(n) >= 100 ? Math.round(n) : n.toFixed(1)) + ' KB/s';
 }
 function monEsc(v){ return escHtml(v == null ? '' : v); }
+function monToast(msg, kind){
+  var el = document.getElementById('monToast');
+  if(!el) return;
+  el.textContent = msg || '';
+  el.className = 'show' + (kind ? ' ' + kind : '');
+  clearTimeout(monToastTimer);
+  monToastTimer = setTimeout(function(){ el.className = ''; }, 2800);
+}
+async function monApi(path, body){
+  var r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body || {})});
+  var j = {};
+  try { j = await r.json(); } catch(e){}
+  if(!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
+}
 function monTextW(text, size){
   var w = 0, s = String(text || '');
   for(var i = 0; i < s.length; i++){
@@ -306,7 +352,8 @@ function monIcon(kind){
 
 function monBuildGraph(d, rows){
   var g = (d && d.graph && typeof d.graph === 'object') ? d.graph : {};
-  var model = {nodes:{}, edges:[], pos:{}, zone:null, aliases:{}, peak:Number((d && d.local_peak) || 0)};
+  var model = {nodes:{}, edges:[], routes:(g.routes || []).slice(), pos:{}, zone:null,
+    aliases:{}, selfId:String(g.node_id || 'self') || 'self', peak:Number((d && d.local_peak) || 0)};
   var aliases = model.aliases;
   function reg(key, vals){
     (vals || []).forEach(function(v){
@@ -320,12 +367,25 @@ function monBuildGraph(d, rows){
       online:opt.online !== false, host:opt.host || '', zoneRole:'', zoneMember:false,
       zoneState:0, bt:false, btLink:'', observedBt:'', inRate:0, outRate:0,
       inBytes:0, outBytes:0, hasInBytes:false, hasOutBytes:false,
-      activeIn:false, activeOut:false};
+      activeIn:false, activeOut:false, id:'', mergeable:false, aliases:[],
+      relationMerged:false, identityMerged:false};
     model.nodes[key] = n;
     return n;
   }
+  function rememberAlias(key, vals){
+    var n = model.nodes[key];
+    if(!n) return;
+    if(!n.aliases) n.aliases = [];
+    var base = monNorm(n.name);
+    (vals || []).forEach(function(v){
+      var s = String(v == null ? '' : v).trim();
+      if(!s || monNorm(s) === base) return;
+      if(!n.aliases.some(function(a){ return monNorm(a) === monNorm(s); })) n.aliases.push(s);
+    });
+  }
   var selfName = String((g && g.name) || (d && d.node) || '本机');
-  addNode('self', 'self', selfName, '本机', {online:true});
+  var selfNode = addNode('self', 'self', selfName, '本机', {online:true});
+  selfNode.id = String(g.node_id || 'self');
   reg('self', [selfName, d && d.node, g && g.node_id, '本机', '本机声音', 'self']);
 
   (g.peers || []).forEach(function(p){
@@ -336,6 +396,8 @@ function monBuildGraph(d, rows){
       (p.host || '') + (p.online === false ? ' · 离线' : ''), {online:p.online !== false, host:p.host || ''});
     n.online = p.online !== false;
     n.host = p.host || '';
+    n.id = String(p.node_id || p.device_id || p.host || '');
+    n.mergeable = true;
     n.zoneOn = !!p.zone_on;
     n.zoneState = Number(p.zone_state || 0);
     n.zoneMode = String(p.zone_mode || '');
@@ -346,6 +408,30 @@ function monBuildGraph(d, rows){
              .concat(p.bt_aliases || []).concat(p.alias_ids || []));
   });
 
+  // ★ 2026-12-28：设置页关系图并入监控页 —— 人工合并（蓝牙 ↔ 局域网）记录必须在这里生效，
+  //   否则在监控图里把蓝牙卡拖到设备卡上合并后刷新，还是两张卡。
+  var relMergeBt = {};
+  (g.relation_merges || []).forEach(function(m){
+    if(!m) return;
+    var bt = String(m.bt || '').trim();
+    var pid = String(m.peer || '').trim();
+    var ownerKey = pid ? (aliases[monNorm(pid)] || '') : '';
+    if((!ownerKey || !model.nodes[ownerKey]) && pid){
+      Object.keys(model.nodes).some(function(k){
+        var n = model.nodes[k];
+        if(n && n.id && String(n.id) === pid){ ownerKey = k; return true; }
+        return false;
+      });
+    }
+    if(!ownerKey || !model.nodes[ownerKey]) return;
+    model.nodes[ownerKey].relationMerged = true;
+    if(bt){
+      relMergeBt[monNorm(bt)] = ownerKey;
+      rememberAlias(ownerKey, [bt]);
+      reg(ownerKey, [bt]);
+    }
+  });
+
   (g.bt || []).forEach(function(b){
     if(!b || !b.name) return;
     // ★ 2.59.23：蓝牙缓存里会有很多早已断开的配对记录（名字像设备但不在当前链路），
@@ -353,7 +439,7 @@ function monBuildGraph(d, rows){
     var blink = String(b.link || '');
     if(blink !== 'connected' && blink !== 'hfp' && blink !== 'waiting') return;
     var nm = monNorm(b.name);
-    var key = aliases[nm];
+    var key = relMergeBt[nm] || aliases[nm];
     if(!key){
       Object.keys(model.nodes).some(function(k){
         var n = model.nodes[k];
@@ -367,6 +453,7 @@ function monBuildGraph(d, rows){
       owner.bt = true;
       owner.btLink = String(b.link || '');
       if(b.link === 'connected') owner.online = true;
+      rememberAlias(key, [b.name].concat(b.aliases || []));
       reg(key, [b.name].concat(b.aliases || []));
       return;
     }
@@ -376,7 +463,15 @@ function monBuildGraph(d, rows){
       {online:b.link === 'connected'});
     bn.bt = true;
     bn.btLink = String(b.link || '');
+    bn.mergeable = true;
     reg(bk, [b.name, b.address].concat(b.aliases || []).concat(b.ids || []));
+  });
+  (g.identity_merges || []).forEach(function(m){
+    if(!m) return;
+    [m.keep, m.drop].concat(m.drop_ids || []).forEach(function(v){
+      var k = aliases[monNorm(v)];
+      if(k && model.nodes[k]) model.nodes[k].identityMerged = true;
+    });
   });
 
   var z = (g.zone && typeof g.zone === 'object') ? g.zone : {};
@@ -411,9 +506,10 @@ function monBuildGraph(d, rows){
       if(!key || !model.nodes[key]){
         key = 'zone:' + monNorm(r.node_id || r.name || r.host);
         if(!model.nodes[key]){
-          addNode(key, 'lan', r.name || r.node_id || '域内设备',
+          var zn = addNode(key, 'lan', r.name || r.node_id || '域内设备',
             (r.host || '') + (r.online === false ? ' · 离线' : ''),
             {online:r.online !== false, host:r.host || ''});
+          zn.id = String(r.node_id || r.host || '');
           reg(key, [r.node_id, r.name, r.host]);
         }
       }
@@ -484,7 +580,14 @@ function monBuildGraph(d, rows){
     var e = grouped[gk];
     if(!e){
       e = grouped[gk] = {from:a.key, to:b.key, cls:cls, channel:ch,
-        rate:0, bytes:0, hasRate:false, hasBytes:false, states:[], details:[], stopped:false};
+        rate:0, bytes:0, hasRate:false, hasBytes:false, states:[], details:[], stopped:false,
+        routes:[]};
+    }
+    if(f.route_id){
+      String(f.route_id).split(',').forEach(function(rid){
+        rid = rid.trim();
+        if(rid && e.routes.indexOf(rid) < 0) e.routes.push(rid);
+      });
     }
     if(f.rate_kbps != null && f.rate_kbps !== ''){ e.hasRate = true; e.rate += Number(f.rate_kbps) || 0; }
     if(f.bytes != null && f.bytes !== ''){ e.hasBytes = true; e.bytes += Number(f.bytes) || 0; }
@@ -600,11 +703,15 @@ function monBuildGraph(d, rows){
     if(e.active){ a.activeOut = true; b.activeIn = true; }
   });
   model.edges.forEach(function(e){
-    if(e.both) return;
+    if(e.both){
+      if(e.routes && e.routes.length) e.tip = (e.tip || '') + ' ｜ 点这条线可删路由';
+      return;
+    }
     var an = model.nodes[e.from], bn = model.nodes[e.to];
     e.tip = (an ? an.name : e.from) + ' → ' + (bn ? bn.name : e.to)
       + ' ｜ ' + e.l1 + (e.l2 ? (' ｜ ' + e.l2) : '')
-      + (e.details.length ? (' ｜ ' + e.details[0]) : '');
+      + (e.details.length ? (' ｜ ' + e.details[0]) : '')
+      + ((e.routes && e.routes.length) ? ' ｜ 点这条线可删路由' : '');
   });
   return model;
 }
@@ -866,7 +973,7 @@ function monArrowDefs(){
   return defs + '</defs>';
 }
 
-function monEdgeSvg(model, e){
+function monEdgeSvg(model, e, idx){
   var path = monEdgePath(model, e);
   if(!path || !path.pts || path.pts.length < 2) return '';
   e.pts = path.pts;
@@ -875,7 +982,7 @@ function monEdgeSvg(model, e){
   }).join(' ');
   var cls = 'monln ' + e.cls + (e.dashed ? ' dashed nodata' : '');
   var width = Number(e.width || 2.4);
-  var out = '<path d="' + d + '" class="' + cls + '" stroke-width="' + width.toFixed(1)
+  var out = '<path data-i="' + idx + '" d="' + d + '" class="' + cls + '" stroke-width="' + width.toFixed(1)
     + '" marker-end="url(#mon-arr-' + e.cls + ')"'
     + (e.both ? (' marker-start="url(#mon-arr-' + e.cls + ')"') : '')
     + '><title>' + monEsc(e.tip || '') + '</title></path>';
@@ -893,7 +1000,7 @@ function monEdgeSvg(model, e){
   var cx = mid.x + ox, cy = mid.y + oy;
   var rx = Math.round(Math.max(4, Math.min(model.W - lw - 4, cx - lw / 2)));
   var ry = Math.round(Math.max(4, Math.min(model.H - lh - 4, cy - lh / 2)));
-  out += '<g class="monlabel"><rect x="' + rx + '" y="' + ry + '" width="' + lw + '" height="' + lh + '" rx="6"></rect>';
+  out += '<g class="monlabel" data-i="' + idx + '"><rect x="' + rx + '" y="' + ry + '" width="' + lw + '" height="' + lh + '" rx="6"></rect>';
   out += '<text x="' + (rx + lw / 2) + '" y="' + (ry + 13) + '" text-anchor="middle">' + monEsc(e.l1 || '') + '</text>';
   if(e.l2) out += '<text class="sub" x="' + (rx + lw / 2) + '" y="' + (ry + 25.5) + '" text-anchor="middle">' + monEsc(e.l2) + '</text>';
   out += '</g>';
@@ -921,7 +1028,7 @@ function monPaintEdges(model){
   var svg = document.getElementById('monRelSvg');
   if(!svg) return;
   var parts = [monArrowDefs()];
-  model.edges.forEach(function(e){ parts.push(monEdgeSvg(model, e)); });
+  model.edges.forEach(function(e, i){ parts.push(monEdgeSvg(model, e, i)); });
   svg.innerHTML = parts.join('');
   monPaintZone(model);
 }
@@ -967,12 +1074,33 @@ function monPaintNodes(model){
     var meter = n.kind === 'self'
       ? '<div class="mn-meter" title="本机输出电平"><i style="width:'
         + Math.max(0, Math.min(100, Math.round(Number(model.peak || 0) * 100))) + '%"></i></div>' : '';
+    var ports = '';
+    if(n.kind === 'self'){
+      ports = '<span class="rk send" title="从这儿拖到某台设备 = 把这台电脑的声音送给它（主动发）"></span>'
+        + '<span class="rk recv" title="从这儿拖到某台设备 = 收听那台设备送来的声音"></span>';
+    } else if(n.mergeable && n.kind !== 'bt' && k.indexOf('zone:') !== 0){
+      ports = '<span class="rk drop" title="把本机圆点拖到这儿 = 建路由；把另一张设备卡拖到这儿 = 合并"></span>';
+    }
+    var splitBtn = '';
+    if(n.kind !== 'self' && (n.relationMerged || n.identityMerged)){
+      splitBtn = '<button class="mon-split" data-split-key="' + monEsc(k) + '" data-split-name="'
+        + monEsc(n.name) + '" title="把合并过的两半恢复成两张卡">拆开</button>';
+    }
+    var shownNames = [n.name].concat(n.aliases || []).filter(Boolean);
+    var fullName = shownNames.join(' / ');
+    var subText = n.relationMerged
+      ? ((sub ? sub + ' · ' : '') + '含蓝牙链路')
+      : (sub || '');
     return '<div class="' + cls + '" data-key="' + monEsc(k) + '" style="left:' + p.x + 'px;top:' + p.y + 'px" title="'
-      + monEsc(n.name + (sub ? ' · ' + sub : '')) + '">'
+      + monEsc(fullName + (subText ? ' · ' + subText : '')) + '">'
       + '<div class="mn-top">' + monIcon(n.kind) + '<div class="mn-name"><b>' + monEsc(n.name)
-      + '</b><span>' + monEsc(sub) + '</span></div></div>'
-      + '<div class="mn-badges">' + badges + '</div>' + statHtml + meter + '</div>';
+      + '</b><span>' + monEsc(subText) + '</span></div>' + splitBtn + '</div>'
+      + '<div class="mn-badges">' + badges + '</div>' + statHtml + meter + ports + '</div>';
   }).join('');
+  monEls = {};
+  Array.prototype.forEach.call(box.querySelectorAll('.monrel-node'), function(el){
+    monEls[el.getAttribute('data-key')] = el;
+  });
 }
 function monApplyView(){
   var stage = document.getElementById('monRelStage');
@@ -990,7 +1118,7 @@ function monFitView(){
   monApplyView();
 }
 function renderMonRel(d, rows){
-  if(monDrag || monPan) return;
+  if(monDrag || monPan || monDragRoute) return;
   try{
     var model = monBuildGraph(d, rows);
     monAssignLanes(model);
@@ -1008,6 +1136,208 @@ function renderMonRel(d, rows){
   }catch(err){
     var note = document.getElementById('monRelNote');
     if(note) note.textContent = '关系图渲染失败：' + err;
+  }
+}
+function monRepaint(){
+  if(!monModel) return;
+  monPaintStage(monModel);
+  monPaintNodes(monModel);
+  monPaintEdges(monModel);
+}
+async function monRefreshSoon(){
+  try { await tick(); } catch(e){}
+}
+function monNodeName(key){
+  var n = monModel && monModel.nodes[key];
+  return n ? (n.name || key) : key;
+}
+function monCanMergeNode(n){
+  return !!(n && n.mergeable && n.key !== 'self');
+}
+function monClearMergeHighlight(){
+  monMergeTarget = null;
+  Object.keys(monEls).forEach(function(k){
+    if(monEls[k]) monEls[k].classList.remove('merge-ready');
+  });
+  var hint = document.getElementById('monMergeHint');
+  if(hint) hint.style.display = 'none';
+}
+function monFindMergeTarget(key){
+  var src = monEls[key];
+  if(!src || !monModel) return '';
+  var a = src.getBoundingClientRect();
+  if(!a.width || !a.height) return '';
+  var best = '', bestRatio = 0;
+  Object.keys(monModel.nodes).forEach(function(k){
+    if(k === key) return;
+    var n = monModel.nodes[k];
+    if(!monCanMergeNode(n)) return;
+    var el = monEls[k];
+    if(!el || !el.getBoundingClientRect) return;
+    var b = el.getBoundingClientRect();
+    if(!b.width || !b.height) return;
+    var w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+    var h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+    var area = w * h;
+    var smaller = Math.max(1, Math.min(a.width * a.height, b.width * b.height));
+    var ratio = area / smaller;
+    if(ratio >= 0.25 && ratio > bestRatio){ best = k; bestRatio = ratio; }
+  });
+  return best;
+}
+function monHitNode(clientX, clientY){
+  var best = '', bestD = Infinity;
+  Object.keys(monEls).forEach(function(k){
+    var el = monEls[k];
+    if(!el || !el.getBoundingClientRect) return;
+    var r = el.getBoundingClientRect();
+    if(!r.width || !r.height) return;
+    var dx = Math.max(r.left - clientX, 0, clientX - r.right);
+    var dy = Math.max(r.top - clientY, 0, clientY - r.bottom);
+    if(dx === 0 && dy === 0){ best = k; bestD = 0; return; }
+    if(bestD === 0) return;
+    var d = Math.sqrt(dx * dx + dy * dy);
+    if(d < bestD){ bestD = d; best = k; }
+  });
+  return bestD <= 36 ? best : '';
+}
+function monDrawGhost(){
+  var svg = document.getElementById('monRelSvg');
+  if(!svg || !monModel) return;
+  var old = svg.querySelector('.mon-ghost');
+  if(old && old.parentNode) old.parentNode.removeChild(old);
+  if(!monDragRoute) return;
+  var p = monModel.pos.self;
+  if(!p) return;
+  var y = p.y + MON_H / 2;
+  var x1 = monDragRoute.mode === 'send' ? (p.x + MON_W) : p.x;
+  var pts = monOctPoints(x1, y, monDragRoute.x, monDragRoute.y);
+  if(!pts || pts.length < 2) return;
+  var d = pts.map(function(q, i){
+    return (i ? 'L' : 'M') + q[0].toFixed(1) + ' ' + q[1].toFixed(1);
+  }).join(' ');
+  var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('class', 'mon-ghost');
+  path.setAttribute('d', d);
+  svg.appendChild(path);
+}
+async function monCreateRoute(fromKey, toKey){
+  if(!monModel) return;
+  var a = monModel.nodes[fromKey], b = monModel.nodes[toKey];
+  if(!a || !b || fromKey === toKey) return;
+  if(monModel.zone && monModel.zone.box){
+    monToast('域内设备自动互通，不需要点对点路由；请先到「域」页退出或关闭域', 'err');
+    return;
+  }
+  if(a.kind === 'bt' || b.kind === 'bt'){
+    monToast('蓝牙是点对点的物理链路，不能当路由端点：请到蓝牙卡片操作', 'err');
+    return;
+  }
+  if(!a.id || !b.id || String(fromKey).indexOf('virtual:') === 0
+      || String(toKey).indexOf('virtual:') === 0
+      || String(fromKey).indexOf('dyn:') === 0 || String(toKey).indexOf('dyn:') === 0){
+    monToast('这台设备还没上报过节点 id（等它发一次信标再来拖）', 'err');
+    return;
+  }
+  function endMatch(node, v){
+    v = String(v);
+    if(v === '*' || !v) return false;
+    if(node.key === 'self') return v === 'self' || v === String(node.id);
+    return !!node.id && v === String(node.id);
+  }
+  var already = (monModel.routes || []).some(function(r){
+    var f = [].concat(r.from || []).map(String), t = [].concat(r.to || []).map(String);
+    return f.length === 1 && t.length === 1 && endMatch(a, f[0]) && endMatch(b, t[0]);
+  });
+  if(already){
+    monToast(a.name + ' → ' + b.name + ' 这条线已经有了', 'ok');
+    return;
+  }
+  try{
+    var r = await monApi('/api/routes/add', {route:{from:[a.id], to:[b.id], codec:'pcm_s16', gain:1.0}});
+    if(r && r.ok === false) throw new Error(r.error || r.reason || '建路由失败');
+    monToast('已建路由：' + a.name + ' 送给 ' + b.name, 'ok');
+    await monRefreshSoon();
+  }catch(e){
+    monToast('建路由失败：' + (e && e.message || e), 'err');
+  }
+}
+async function monDeleteEdge(e){
+  if(!e) return;
+  var text = monNodeName(e.from) + ' → ' + monNodeName(e.to);
+  if(e.cls === 'bt'){
+    monToast('蓝牙是物理链路，不能当路由删除；请到蓝牙卡片断开或关闭', 'err');
+    return;
+  }
+  if(e.cls === 'bc'){
+    monToast('这条是广播 / 收听关系：请到「广播」那页把开关关掉', 'err');
+    return;
+  }
+  if(e.cls === 'zone'){
+    monToast('这条是域成员关系：请到「域」页退出私域或关闭域', 'err');
+    return;
+  }
+  var rids = (e.routes || []).slice();
+  if(!rids.length){
+    monToast('这条线不是本机建的路由，删不掉（它由对方那台管）', 'err');
+    return;
+  }
+  var NL = String.fromCharCode(10);
+  var msg = rids.length > 1 ? ('删掉这条线上的 ' + rids.length + ' 条路由吗？' + NL + text)
+    : ('删掉这条路由吗？' + NL + text);
+  if(!window.confirm(msg)) return;
+  try{
+    for(var i = 0; i < rids.length; i++){
+      var r = await monApi('/api/routes/delete', {id: rids[i]});
+      if(r && r.ok === false) throw new Error(r.error || r.reason || '删除失败');
+    }
+    monToast(rids.length > 1 ? ('已删掉 ' + rids.length + ' 条路由') : ('已删掉 ' + text), 'ok');
+    await monRefreshSoon();
+  }catch(e2){
+    monToast('删除失败：' + (e2 && e2.message || e2), 'err');
+  }
+}
+async function monMergeDrop(aKey, bKey){
+  var a = monModel && monModel.nodes[aKey];
+  var b = monModel && monModel.nodes[bKey];
+  if(!a || !b){ monRepaint(); return; }
+  if(!monCanMergeNode(a) || !monCanMergeNode(b)){ monRepaint(); return; }
+  var NL = String.fromCharCode(10, 10);
+  var msg = '把「' + a.name + '」和「' + b.name + '」合并为同一台设备？' + NL
+    + '合并后：图上一张卡、共用路由入口；不会再出现"同一台手机两条线"。' + String.fromCharCode(10)
+    + '随时可以在卡片上的「拆开」恢复成两张卡。' + NL + '确定合并吗？';
+  if(!window.confirm(msg)){ monRepaint(); return; }
+  try{
+    var r = await monApi('/api/relation/merge', {a:aKey, b:bKey, a_name:a.name, b_name:b.name});
+    if(r && r.ok === false) throw new Error(r.reason || '合并失败');
+    monToast('已合并：' + a.name + ' ↔ ' + b.name, 'ok');
+    await monRefreshSoon();
+  }catch(e){
+    monToast('合并失败：' + (e && e.message || e), 'err');
+    monRepaint();
+  }
+}
+async function monSplitIdentity(key, name){
+  if(!window.confirm('把「' + (name || key) + '」拆开成独立的设备？'
+      + String.fromCharCode(10, 10) + '只撤销面板上的合并；路由一条都不会删。')) return;
+  try{
+    var r = await monApi('/api/relation/split', {key:key, name:name || ''});
+    if(r && r.ok === false) throw new Error(r.reason || '没有找到这条合并记录');
+    delete monUserPos[key];
+    monToast('已拆开：' + (name || key), 'ok');
+    await monRefreshSoon();
+  }catch(e){
+    monToast('拆开失败：' + (e && e.message || e), 'err');
+  }
+}
+async function monPurgeStale(){
+  try{
+    var r = await monApi('/api/routes/purge-stale', {});
+    var n = Number((r && r.count) || 0);
+    monToast(n ? ('已清理 ' + n + ' 条失效路由') : '没有失效路由需要清理', 'ok');
+    await monRefreshSoon();
+  }catch(e){
+    monToast('清理失效路由失败：' + (e && e.message || e), 'err');
   }
 }
 function monInitEvents(){
@@ -1033,12 +1363,22 @@ function monInitEvents(){
   }, {passive:false});
   wrap.addEventListener('mousedown', function(ev){
     if(ev.button !== 0) return;
+    if(ev.target.closest && ev.target.closest('.mon-split')) return;
     var nodeEl = ev.target.closest ? ev.target.closest('.monrel-node') : null;
     if(nodeEl && monModel){
       var key = nodeEl.getAttribute('data-key');
+      var port = ev.target.closest ? ev.target.closest('.rk') : null;
+      var sp = stagePoint(ev);
+      if(port && key === 'self' && (port.classList.contains('send') || port.classList.contains('recv'))){
+        monDragRoute = {mode: port.classList.contains('send') ? 'send' : 'recv', x:sp.x, y:sp.y};
+        nodeEl.classList.add('linking');
+        monDrawGhost();
+        ev.preventDefault();
+        return;
+      }
+      if(port) return;   // 落点圆点只做提示，不拖动卡片
       var p = monModel.pos[key];
       if(!p) return;
-      var sp = stagePoint(ev);
       monDrag = {key:key, ox:sp.x - p.x, oy:sp.y - p.y, el:nodeEl};
       nodeEl.classList.add('dragging');
       ev.preventDefault();
@@ -1055,6 +1395,13 @@ function monInitEvents(){
       monApplyView();
       return;
     }
+    if(monDragRoute && monModel){
+      var sr = stagePoint(ev);
+      monDragRoute.x = sr.x;
+      monDragRoute.y = sr.y;
+      monDrawGhost();
+      return;
+    }
     if(!monDrag || !monModel) return;
     var sp = stagePoint(ev);
     var x = Math.max(2, Math.min(monModel.W - MON_W - 2, sp.x - monDrag.ox));
@@ -1067,10 +1414,54 @@ function monInitEvents(){
     monLayout(monModel);
     monPaintStage(monModel);
     monPaintEdges(monModel);
+    var dragged = monModel.nodes[monDrag.key];
+    var mt = monCanMergeNode(dragged) ? monFindMergeTarget(monDrag.key) : '';
+    if(mt !== monMergeTarget){
+      monClearMergeHighlight();
+      monMergeTarget = mt;
+      if(mt && monEls[mt]) monEls[mt].classList.add('merge-ready');
+    }
+    var hint = document.getElementById('monMergeHint');
+    if(hint){
+      if(monMergeTarget){
+        hint.textContent = '松开即把「' + monNodeName(monMergeTarget) + '」合并为同一台设备';
+        hint.style.display = 'block';
+        hint.style.left = (ev.clientX + 12) + 'px';
+        hint.style.top = (ev.clientY + 12) + 'px';
+      } else {
+        hint.style.display = 'none';
+      }
+    }
   });
-  document.addEventListener('mouseup', function(){
-    if(monPan){ monPan = null; wrap.classList.remove('panning'); }
-    if(monDrag){ if(monDrag.el) monDrag.el.classList.remove('dragging'); monDrag = null; }
+  document.addEventListener('mouseup', function(ev){
+    if(monPan){ monPan = null; wrap.classList.remove('panning'); return; }
+    if(monDragRoute){
+      var dr = monDragRoute;
+      monDragRoute = null;
+      var svg = document.getElementById('monRelSvg');
+      var ghost = svg ? svg.querySelector('.mon-ghost') : null;
+      if(ghost && ghost.parentNode) ghost.parentNode.removeChild(ghost);
+      Object.keys(monEls).forEach(function(k){ if(monEls[k]) monEls[k].classList.remove('linking'); });
+      var toKey = monHitNode(ev.clientX, ev.clientY);
+      if(toKey && toKey !== 'self'){
+        if(dr.mode === 'recv') monCreateRoute(toKey, 'self'); else monCreateRoute('self', toKey);
+      } else {
+        monPaintEdges(monModel);
+      }
+      return;
+    }
+    if(monDrag){
+      var fromKey = monDrag.key;
+      var target = monMergeTarget;
+      if(monDrag.el) monDrag.el.classList.remove('dragging');
+      monDrag = null;
+      monClearMergeHighlight();
+      if(target && target !== fromKey){
+        monMergeDrop(fromKey, target);
+      } else {
+        monRepaint();
+      }
+    }
   });
   var fit = document.getElementById('monRelFit');
   if(fit) fit.addEventListener('click', function(){
@@ -1081,6 +1472,23 @@ function monInitEvents(){
     monPaintNodes(monModel);
     monPaintEdges(monModel);
     monFitView();
+  });
+  var purge = document.getElementById('monRelPurge');
+  if(purge) purge.addEventListener('click', function(){ monPurgeStale(); });
+  var svgBox = document.getElementById('monRelSvg');
+  if(svgBox) svgBox.addEventListener('click', function(ev){
+    var hit = ev.target.closest ? ev.target.closest('[data-i]') : null;
+    if(!hit || !monModel) return;
+    var idx = parseInt(hit.getAttribute('data-i'), 10);
+    if(isFinite(idx) && monModel.edges[idx]) monDeleteEdge(monModel.edges[idx]);
+  });
+  var nodeBox = document.getElementById('monRelNodes');
+  if(nodeBox) nodeBox.addEventListener('click', function(ev){
+    var btn = ev.target.closest ? ev.target.closest('.mon-split') : null;
+    if(!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    monSplitIdentity(btn.getAttribute('data-split-key'), btn.getAttribute('data-split-name'));
   });
 }
 monInitEvents();
